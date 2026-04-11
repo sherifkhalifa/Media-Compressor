@@ -10,6 +10,7 @@
 
     <application
         android:label="DICOM Converter"
+        android:icon="@android:drawable/ic_menu_gallery"
         android:requestLegacyExternalStorage="true"
         android:theme="@android:style/Theme.DeviceDefault.DayNight">
         
