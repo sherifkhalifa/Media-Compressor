@@ -6,9 +6,11 @@
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
 
     <application
         android:label="DICOM Converter"
+        android:icon="@android:drawable/sym_def_app_icon"
         android:requestLegacyExternalStorage="true"
         android:theme="@android:style/Theme.DeviceDefault.DayNight">
         
@@ -26,12 +28,14 @@
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.action.DEFAULT" />
                 <data android:mimeType="video/*" />
+                <data android:mimeType="image/webp" />
             </intent-filter>
             
             <intent-filter>
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.action.DEFAULT" />
                 <data android:mimeType="video/*" />
+                <data android:mimeType="image/webp" />
             </intent-filter>
         </activity>
     </application>
