@@ -38,19 +38,17 @@ public class MainActivity extends Activity {
         String action = intent.getAction();
         String type = intent.getType();
 
-        // --- NEW LOGIC: DID THE USER TAP THE APP ICON? ---
+        // 1. Home Screen Icon Tapped
         if (Intent.ACTION_MAIN.equals(action)) {
             String waPath = Environment.getExternalStorageDirectory() + "/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video";
             Intent openFolder = new Intent(Intent.ACTION_VIEW);
             
-            // "resource/folder" specifically targets file manager apps
             openFolder.setDataAndType(Uri.parse("file://" + waPath), "resource/folder");
             openFolder.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             
             try {
                 startActivity(Intent.createChooser(openFolder, "Open WhatsApp Folder"));
             } catch (Exception e) {
-                // Fallback just in case "resource/folder" isn't recognized by your specific file manager
                 openFolder.setDataAndType(Uri.parse("file://" + waPath), "*/*");
                 try {
                     startActivity(Intent.createChooser(openFolder, "Open WhatsApp Folder"));
@@ -59,17 +57,17 @@ public class MainActivity extends Activity {
                 }
             }
             finish();
-            return; // Stop the code here so FFmpeg doesn't run
+            return; 
         }
-        // --------------------------------------------------
 
-        // --- OLD LOGIC: DID THE USER SHARE A FILE? ---
+        // 2. File Shared to App
         ArrayList<Uri> urisToProcess = new ArrayList<>();
 
-        if (Intent.ACTION_SEND.equals(action) && type != null && type.startsWith("video/")) {
+        // Updated logic: Accept both "video/" and "image/" (for WebP)
+        if (Intent.ACTION_SEND.equals(action) && type != null && (type.startsWith("video/") || type.startsWith("image/"))) {
             Uri uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
             if (uri != null) urisToProcess.add(uri);
-        } else if (Intent.ACTION_SEND_MULTIPLE.equals(action) && type != null && type.startsWith("video/")) {
+        } else if (Intent.ACTION_SEND_MULTIPLE.equals(action) && type != null && (type.startsWith("video/") || type.startsWith("image/"))) {
             ArrayList<Uri> uris = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
             if (uris != null) urisToProcess.addAll(uris);
         }
@@ -79,7 +77,7 @@ public class MainActivity extends Activity {
             return;
         }
 
-        Toast.makeText(this, "Converting " + urisToProcess.size() + " scan(s)...", Toast.LENGTH_LONG).show();
+        Toast.makeText(this, "Converting " + urisToProcess.size() + " file(s)...", Toast.LENGTH_LONG).show();
         
         new Thread(() -> {
             String lastOutputPath = "";
