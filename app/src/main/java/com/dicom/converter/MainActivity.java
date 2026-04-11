@@ -26,17 +26,15 @@ public class MainActivity extends Activity {
         StrictMode.VmPolicy.Builder builder = new StrictMode.VmPolicy.Builder();
         StrictMode.setVmPolicy(builder.build());
 
-        // 1. Check for proper storage permissions
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
             Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
             intent.setData(Uri.parse("package:" + getPackageName()));
             startActivity(intent);
-            Toast.makeText(this, "Please toggle the switch to allow access, then try again.", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "Please allow access, then try again.", Toast.LENGTH_LONG).show();
             finish();
             return;
         }
 
-        // 2. Setup the output directory
         File dir = new File(Environment.getExternalStorageDirectory(), "Movies/Scans");
         if (!dir.exists()) dir.mkdirs();
 
@@ -44,7 +42,6 @@ public class MainActivity extends Activity {
         String action = intent.getAction();
         String type = intent.getType();
 
-        // 3. Tapping the App Icon opens the WhatsApp folder
         if (Intent.ACTION_MAIN.equals(action)) {
             String waPath = Environment.getExternalStorageDirectory() + "/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video";
             Intent openFolder = new Intent(Intent.ACTION_VIEW);
@@ -64,7 +61,6 @@ public class MainActivity extends Activity {
             return; 
         }
 
-        // 4. Catching files from the Share Menu
         ArrayList<Uri> urisToProcess = new ArrayList<>();
         if (Intent.ACTION_SEND.equals(action) && type != null && (type.startsWith("video/") || type.startsWith("image/"))) {
             Uri uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
@@ -81,13 +77,11 @@ public class MainActivity extends Activity {
 
         Toast.makeText(this, "Converting " + urisToProcess.size() + " file(s)...", Toast.LENGTH_LONG).show();
         
-        // 5. The Conversion Engine
         new Thread(() -> {
             String lastOutputPath = "";
             boolean hasError = false;
             
             for (Uri uri : urisToProcess) {
-                // Bypass Android security by copying to private cache first
                 String inputPath = copyToCache(uri);
                 if (inputPath == null) {
                     hasError = true;
@@ -97,11 +91,10 @@ public class MainActivity extends Activity {
                 String outPath = dir.getAbsolutePath() + "/scan_" + System.currentTimeMillis() + ".mp4";
                 lastOutputPath = outPath;
                 
-                // Run FFmpeg on the secure local copy
-                String cmd = "-y -i \"" + inputPath + "\" -c:v libx264 -g 1 -bf 0 -profile:v baseline -level 3.0 -tune fastdecode -pix_fmt yuv420p -an \"" + outPath + "\"";
+                // Switched to the open-source libopenh264 engine
+                String cmd = "-y -i \"" + inputPath + "\" -c:v libopenh264 -pix_fmt yuv420p -an \"" + outPath + "\"";
                 FFmpegSession session = FFmpegKit.execute(cmd);
                 
-                // Check if FFmpeg actually succeeded
                 if (!ReturnCode.isSuccess(session.getReturnCode())) {
                     hasError = true;
                     try {
@@ -112,14 +105,12 @@ public class MainActivity extends Activity {
                     } catch (Exception e) {}
                 }
                 
-                // Delete the temporary file
                 new File(inputPath).delete();
             }
             
             final String finalOutPath = lastOutputPath;
             final boolean finalError = hasError;
             
-            // 6. Report back to the user
             runOnUiThread(() -> {
                 if (finalError) {
                     Toast.makeText(this, "Error! Check error_log.txt in Movies/Scans", Toast.LENGTH_LONG).show();
@@ -142,7 +133,6 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    // Helper function to pull the file into internal memory
     private String copyToCache(Uri uri) {
         try {
             InputStream in = getContentResolver().openInputStream(uri);
