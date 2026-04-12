@@ -91,9 +91,9 @@ public class MainActivity extends Activity {
                 String outPath = dir.getAbsolutePath() + "/scan_" + System.currentTimeMillis() + ".mp4";
                 lastOutputPath = outPath;
                 
-                // REMOVED: -profile:v baseline (libopenh264 doesn't support that exact word). 
-                // KEPT: High bitrate (5M) and forced keyframes (g 1) for perfectly smooth scrubbing.
-                String cmd = "-y -i \"" + inputPath + "\" -c:v libopenh264 -b:v 5M -maxrate 5M -bufsize 5M -g 1 -pix_fmt yuv420p -an \"" + outPath + "\"";
+                // ADJUSTED: Dropped the bitrate from 5M down to 2M. 
+                // This drastically reduces file size while keeping the buttery smooth keyframes (-g 1).
+                String cmd = "-y -i \"" + inputPath + "\" -c:v libopenh264 -b:v 2M -maxrate 2M -bufsize 2M -g 1 -pix_fmt yuv420p -an \"" + outPath + "\"";
                 FFmpegSession session = FFmpegKit.execute(cmd);
                 
                 if (!ReturnCode.isSuccess(session.getReturnCode())) {
