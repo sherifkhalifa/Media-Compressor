@@ -2,12 +2,14 @@ package com.media.compressor;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.ProgressDialog;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
@@ -240,28 +242,48 @@ public class MainActivity extends Activity {
                     Toast.makeText(this, "Success! Saved to DCIM/Compressed", Toast.LENGTH_SHORT).show();
                 }
                 
-                // BULLETPROOF DELETION LOGIC
                 if (!successfulUris.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     try {
                         // Step 1: Try the strict 30-Day Trash Request
                         PendingIntent trashIntent = MediaStore.createTrashRequest(getContentResolver(), successfulUris, true);
                         startIntentSenderForResult(trashIntent.getIntentSender(), 123, null, 0, 0, 0);
                     } catch (Exception e) {
-                        // Step 2: Fallback. If Trash rejected it (Raw File link), permanently delete it directly.
-                        int deletedCount = 0;
-                        for (Uri u : successfulUris) {
-                            String realPath = getRealPathFromURI(u);
-                            if (realPath != null) {
-                                File fileToDelete = new File(realPath);
-                                if (fileToDelete.exists() && fileToDelete.delete()) {
-                                    deletedCount++;
+                        // Step 2: Fallback. Ask for confirmation before permanent deletion.
+                        new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("Permanent Deletion")
+                            .setMessage("Could not move original file(s) to Trash.\n\nDo you want to permanently delete them now?")
+                            .setPositiveButton("Delete", new DialogInterface.OnClickListener() {
+                                public void onClick(DialogInterface dialog, int which) {
+                                    int deletedCount = 0;
+                                    for (Uri u : successfulUris) {
+                                        String realPath = getRealPathFromURI(u);
+                                        if (realPath != null) {
+                                            File fileToDelete = new File(realPath);
+                                            if (fileToDelete.exists() && fileToDelete.delete()) {
+                                                deletedCount++;
+                                            }
+                                        }
+                                    }
+                                    if (deletedCount > 0) {
+                                        Toast.makeText(MainActivity.this, "Original file(s) permanently deleted.", Toast.LENGTH_SHORT).show();
+                                    }
+                                    finish(); 
                                 }
-                            }
-                        }
-                        if (deletedCount > 0) {
-                            Toast.makeText(this, "Original file(s) permanently deleted.", Toast.LENGTH_SHORT).show();
-                        }
-                        finish(); 
+                            })
+                            .setNegativeButton("Keep", new DialogInterface.OnClickListener() {
+                                public void onClick(DialogInterface dialog, int which) {
+                                    Toast.makeText(MainActivity.this, "Original file(s) kept safely.", Toast.LENGTH_SHORT).show();
+                                    finish();
+                                }
+                            })
+                            .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                                @Override
+                                public void onCancel(DialogInterface dialog) {
+                                    finish();
+                                }
+                            })
+                            .setIcon(android.R.drawable.ic_dialog_alert)
+                            .show();
                     }
                 } else {
                     finish();
@@ -270,7 +292,6 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    // New Helper method to find the raw file path for the fallback deletion
     private String getRealPathFromURI(Uri uri) {
         String result = null;
         if ("content".equals(uri.getScheme())) {
