@@ -1,12 +1,16 @@
-package com.dicom.converter;
+package com.media.compressor;
 
 import android.app.Activity;
+import android.app.PendingIntent;
 import android.content.Intent;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.StrictMode;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.widget.Toast;
 import com.arthenica.ffmpegkit.FFmpegKit;
@@ -35,24 +39,26 @@ public class MainActivity extends Activity {
             return;
         }
 
-        File dir = new File(Environment.getExternalStorageDirectory(), "Movies/Scans");
+        // 1. Setup the new DCIM/Compressed directory
+        File dir = new File(Environment.getExternalStorageDirectory(), "DCIM/Compressed");
         if (!dir.exists()) dir.mkdirs();
 
         Intent intent = getIntent();
         String action = intent.getAction();
         String type = intent.getType();
 
+        // 2. Open DCIM/Camera when tapping the app icon
         if (Intent.ACTION_MAIN.equals(action)) {
-            String waPath = Environment.getExternalStorageDirectory() + "/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video";
+            String camPath = Environment.getExternalStorageDirectory() + "/DCIM/Camera";
             Intent openFolder = new Intent(Intent.ACTION_VIEW);
-            openFolder.setDataAndType(Uri.parse("file://" + waPath), "resource/folder");
+            openFolder.setDataAndType(Uri.parse("file://" + camPath), "resource/folder");
             openFolder.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             try {
-                startActivity(Intent.createChooser(openFolder, "Open WhatsApp Folder"));
+                startActivity(Intent.createChooser(openFolder, "Open Camera Folder"));
             } catch (Exception e) {
-                openFolder.setDataAndType(Uri.parse("file://" + waPath), "*/*");
+                openFolder.setDataAndType(Uri.parse("file://" + camPath), "*/*");
                 try {
-                    startActivity(Intent.createChooser(openFolder, "Open WhatsApp Folder"));
+                    startActivity(Intent.createChooser(openFolder, "Open Camera Folder"));
                 } catch (Exception e2) {
                     Toast.makeText(this, "No file manager found.", Toast.LENGTH_SHORT).show();
                 }
@@ -75,11 +81,11 @@ public class MainActivity extends Activity {
             return;
         }
 
-        Toast.makeText(this, "Converting " + urisToProcess.size() + " file(s)...", Toast.LENGTH_LONG).show();
+        Toast.makeText(this, "Compressing " + urisToProcess.size() + " file(s)...", Toast.LENGTH_LONG).show();
         
         new Thread(() -> {
-            String lastOutputPath = "";
             boolean hasError = false;
+            ArrayList<Uri> successfulUris = new ArrayList<>();
             
             for (Uri uri : urisToProcess) {
                 String inputPath = copyToCache(uri);
@@ -88,12 +94,31 @@ public class MainActivity extends Activity {
                     continue;
                 }
 
-                String outPath = dir.getAbsolutePath() + "/scan_" + System.currentTimeMillis() + ".mp4";
-                lastOutputPath = outPath;
+                // 3. Determine if Video or Image
+                String mime = getContentResolver().getType(uri);
+                boolean isVideo = mime != null && mime.startsWith("video");
                 
-                // ADJUSTED: Dropped the bitrate from 5M down to 2M. 
-                // This drastically reduces file size while keeping the buttery smooth keyframes (-g 1).
-                String cmd = "-y -i \"" + inputPath + "\" -c:v libopenh264 -b:v 2M -maxrate 2M -bufsize 2M -g 1 -pix_fmt yuv420p -an \"" + outPath + "\"";
+                // 4. Extract Original File Name
+                String origName = getFileName(uri);
+                String baseName = "compressed_" + System.currentTimeMillis();
+                if (origName != null) {
+                    int dot = origName.lastIndexOf(".");
+                    if (dot > 0) baseName = origName.substring(0, dot);
+                    else baseName = origName;
+                }
+
+                String outPath = dir.getAbsolutePath() + "/" + baseName + (isVideo ? ".mp4" : ".webp");
+                String cmd;
+                
+                // 5. The Smart Engine Routing
+                if (isVideo) {
+                    // Uses hardware HEVC encoding to compress video, keeps original audio
+                    cmd = "-y -i \"" + inputPath + "\" -c:v hevc_mediacodec -b:v 3M -c:a copy \"" + outPath + "\"";
+                } else {
+                    // Compresses Images to WebP at 80% quality
+                    cmd = "-y -i \"" + inputPath + "\" -c:v libwebp -q:v 80 \"" + outPath + "\"";
+                }
+
                 FFmpegSession session = FFmpegKit.execute(cmd);
                 
                 if (!ReturnCode.isSuccess(session.getReturnCode())) {
@@ -104,34 +129,55 @@ public class MainActivity extends Activity {
                         fos.write(session.getLogsAsString().getBytes());
                         fos.close();
                     } catch (Exception e) {}
+                } else {
+                    // If successful, flag the original file to be sent to the Trash
+                    successfulUris.add(uri);
                 }
                 
                 new File(inputPath).delete();
             }
             
-            final String finalOutPath = lastOutputPath;
             final boolean finalError = hasError;
             
             runOnUiThread(() -> {
                 if (finalError) {
-                    Toast.makeText(this, "Error! Check error_log.txt in Movies/Scans", Toast.LENGTH_LONG).show();
-                    finish();
-                    return;
+                    Toast.makeText(this, "Completed with some errors. Check error_log.txt in DCIM/Compressed", Toast.LENGTH_LONG).show();
+                } else {
+                    Toast.makeText(this, "Success! Saved to DCIM/Compressed", Toast.LENGTH_SHORT).show();
                 }
                 
-                Toast.makeText(this, "Done! Saved to Movies/Scans", Toast.LENGTH_SHORT).show();
-                Intent openIntent = new Intent(Intent.ACTION_VIEW);
-                if (urisToProcess.size() == 1) {
-                    openIntent.setDataAndType(Uri.parse("file://" + finalOutPath), "video/mp4");
+                // 6. The 30-Day Trash Request
+                if (!successfulUris.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try {
+                        PendingIntent trashIntent = MediaStore.createTrashRequest(getContentResolver(), successfulUris, true);
+                        startIntentSenderForResult(trashIntent.getIntentSender(), 123, null, 0, 0, 0);
+                    } catch (Exception e) {
+                        finish(); // Failsafe if the URI doesn't support trashing (e.g., from a strange file manager)
+                    }
                 } else {
-                    openIntent.setDataAndType(Uri.parse("file://" + dir.getAbsolutePath()), "*/*");
+                    finish();
                 }
-                try {
-                    startActivity(Intent.createChooser(openIntent, "Open scan with..."));
-                } catch (Exception e) {}
-                finish(); 
             });
         }).start();
+    }
+
+    // Helper to get the original file name
+    private String getFileName(Uri uri) {
+        String result = null;
+        if (uri.getScheme() != null && uri.getScheme().equals("content")) {
+            try (Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
+                if (cursor != null && cursor.moveToFirst()) {
+                    int index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                    if (index >= 0) result = cursor.getString(index);
+                }
+            }
+        }
+        if (result == null) {
+            result = uri.getPath();
+            int cut = result.lastIndexOf('/');
+            if (cut != -1) result = result.substring(cut + 1);
+        }
+        return result;
     }
 
     private String copyToCache(Uri uri) {
@@ -149,6 +195,15 @@ public class MainActivity extends Activity {
             return tempFile.getAbsolutePath();
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    // This closes the app automatically after you tap "Allow" on the trash popup
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == 123) {
+            finish();
         }
     }
 }
