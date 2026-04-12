@@ -74,21 +74,7 @@ public class MainActivity extends Activity {
         String type = intent.getType();
 
         if (Intent.ACTION_MAIN.equals(action)) {
-            String camPath = Environment.getExternalStorageDirectory() + "/DCIM/Camera";
-            Intent openFolder = new Intent(Intent.ACTION_VIEW);
-            openFolder.setDataAndType(Uri.parse("file://" + camPath), "resource/folder");
-            openFolder.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            try {
-                startActivity(Intent.createChooser(openFolder, "Open Camera Folder"));
-            } catch (Exception e) {
-                openFolder.setDataAndType(Uri.parse("file://" + camPath), "*/*");
-                try {
-                    startActivity(Intent.createChooser(openFolder, "Open Camera Folder"));
-                } catch (Exception e2) {
-                    Toast.makeText(this, "No file manager found.", Toast.LENGTH_SHORT).show();
-                }
-            }
-            finish();
+            openCompressedFolderAndFinish();
             return; 
         }
 
@@ -244,52 +230,63 @@ public class MainActivity extends Activity {
                 
                 if (!successfulUris.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     try {
-                        // Step 1: Try the strict 30-Day Trash Request
                         PendingIntent trashIntent = MediaStore.createTrashRequest(getContentResolver(), successfulUris, true);
                         startIntentSenderForResult(trashIntent.getIntentSender(), 123, null, 0, 0, 0);
                     } catch (Exception e) {
-                        // Step 2: Fallback. Ask for confirmation before permanent deletion.
                         new AlertDialog.Builder(MainActivity.this)
                             .setTitle("Permanent Deletion")
                             .setMessage("Could not move original file(s) to Trash.\n\nDo you want to permanently delete them now?")
                             .setPositiveButton("Delete", new DialogInterface.OnClickListener() {
                                 public void onClick(DialogInterface dialog, int which) {
-                                    int deletedCount = 0;
                                     for (Uri u : successfulUris) {
                                         String realPath = getRealPathFromURI(u);
                                         if (realPath != null) {
-                                            File fileToDelete = new File(realPath);
-                                            if (fileToDelete.exists() && fileToDelete.delete()) {
-                                                deletedCount++;
-                                            }
+                                            new File(realPath).delete();
                                         }
                                     }
-                                    if (deletedCount > 0) {
-                                        Toast.makeText(MainActivity.this, "Original file(s) permanently deleted.", Toast.LENGTH_SHORT).show();
-                                    }
-                                    finish(); 
+                                    Toast.makeText(MainActivity.this, "Original file(s) permanently deleted.", Toast.LENGTH_SHORT).show();
+                                    openCompressedFolderAndFinish(); 
                                 }
                             })
                             .setNegativeButton("Keep", new DialogInterface.OnClickListener() {
                                 public void onClick(DialogInterface dialog, int which) {
                                     Toast.makeText(MainActivity.this, "Original file(s) kept safely.", Toast.LENGTH_SHORT).show();
-                                    finish();
+                                    openCompressedFolderAndFinish();
                                 }
                             })
                             .setOnCancelListener(new DialogInterface.OnCancelListener() {
                                 @Override
                                 public void onCancel(DialogInterface dialog) {
-                                    finish();
+                                    openCompressedFolderAndFinish();
                                 }
                             })
                             .setIcon(android.R.drawable.ic_dialog_alert)
                             .show();
                     }
                 } else {
-                    finish();
+                    openCompressedFolderAndFinish();
                 }
             });
         }).start();
+    }
+
+    // --- NEW HELPER METHOD TO OPEN FOLDER ---
+    private void openCompressedFolderAndFinish() {
+        String folderPath = Environment.getExternalStorageDirectory() + "/DCIM/Compressed";
+        Intent intent = new Intent(Intent.ACTION_VIEW);
+        intent.setDataAndType(Uri.parse("file://" + folderPath), "resource/folder");
+        intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(Intent.createChooser(intent, "Open Compressed Folder"));
+        } catch (Exception e) {
+            intent.setDataAndType(Uri.parse("file://" + folderPath), "*/*");
+            try {
+                startActivity(Intent.createChooser(intent, "Open Compressed Folder"));
+            } catch (Exception e2) {
+                Toast.makeText(this, "No file manager found.", Toast.LENGTH_SHORT).show();
+            }
+        }
+        finish();
     }
 
     private String getRealPathFromURI(Uri uri) {
@@ -347,7 +344,8 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == 123) {
-            finish();
+            // Trigger the auto-open after the 30-day trash popup is handled
+            openCompressedFolderAndFinish();
         }
     }
 }
