@@ -2,6 +2,7 @@ package com.media.compressor;
 
 import android.app.Activity;
 import android.app.PendingIntent;
+import android.app.ProgressDialog;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
@@ -13,9 +14,14 @@ import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.widget.Toast;
+
 import com.arthenica.ffmpegkit.FFmpegKit;
+import com.arthenica.ffmpegkit.FFmpegKitConfig;
 import com.arthenica.ffmpegkit.FFmpegSession;
+import com.arthenica.ffmpegkit.FFprobeKit;
+import com.arthenica.ffmpegkit.MediaInformationSession;
 import com.arthenica.ffmpegkit.ReturnCode;
+
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -23,6 +29,9 @@ import java.io.OutputStream;
 import java.util.ArrayList;
 
 public class MainActivity extends Activity {
+    
+    private ProgressDialog progressDialog;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -39,7 +48,6 @@ public class MainActivity extends Activity {
             return;
         }
 
-        // 1. Setup the new DCIM/Compressed directory
         File dir = new File(Environment.getExternalStorageDirectory(), "DCIM/Compressed");
         if (!dir.exists()) dir.mkdirs();
 
@@ -47,7 +55,6 @@ public class MainActivity extends Activity {
         String action = intent.getAction();
         String type = intent.getType();
 
-        // 2. Open DCIM/Camera when tapping the app icon
         if (Intent.ACTION_MAIN.equals(action)) {
             String camPath = Environment.getExternalStorageDirectory() + "/DCIM/Camera";
             Intent openFolder = new Intent(Intent.ACTION_VIEW);
@@ -81,24 +88,38 @@ public class MainActivity extends Activity {
             return;
         }
 
-        Toast.makeText(this, "Compressing " + urisToProcess.size() + " file(s)...", Toast.LENGTH_LONG).show();
+        // Setup the Progress Dialog UI
+        progressDialog = new ProgressDialog(this);
+        progressDialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+        progressDialog.setTitle("Super Compressor");
+        progressDialog.setMessage("Preparing files...");
+        progressDialog.setMax(100);
+        progressDialog.setCancelable(false);
+        progressDialog.show();
         
         new Thread(() -> {
             boolean hasError = false;
             ArrayList<Uri> successfulUris = new ArrayList<>();
+            int totalFiles = urisToProcess.size();
             
-            for (Uri uri : urisToProcess) {
+            for (int i = 0; i < totalFiles; i++) {
+                Uri uri = urisToProcess.get(i);
+                int currentFileNum = i + 1;
+                
+                runOnUiThread(() -> {
+                    progressDialog.setProgress(0);
+                    progressDialog.setMessage("Copying file " + currentFileNum + " of " + totalFiles + "...");
+                });
+
                 String inputPath = copyToCache(uri);
                 if (inputPath == null) {
                     hasError = true;
                     continue;
                 }
 
-                // 3. Determine if Video or Image
                 String mime = getContentResolver().getType(uri);
                 boolean isVideo = mime != null && mime.startsWith("video");
                 
-                // 4. Extract Original File Name
                 String origName = getFileName(uri);
                 String baseName = "compressed_" + System.currentTimeMillis();
                 if (origName != null) {
@@ -109,28 +130,59 @@ public class MainActivity extends Activity {
 
                 String outPath = dir.getAbsolutePath() + "/" + baseName + (isVideo ? ".mp4" : ".webp");
                 String cmd;
+                long totalDurationMs = 0;
                 
-                // 5. The Smart Engine Routing
                 if (isVideo) {
-                    // Uses hardware HEVC encoding to compress video, keeps original audio
+                    // Use FFprobe to get exact video duration for the percentage calculation
+                    MediaInformationSession infoSession = FFprobeKit.getMediaInformation(inputPath);
+                    if (infoSession != null && infoSession.getMediaInformation() != null && infoSession.getMediaInformation().getDuration() != null) {
+                        try {
+                            totalDurationMs = (long) (Double.parseDouble(infoSession.getMediaInformation().getDuration()) * 1000);
+                        } catch (Exception e) {}
+                    }
                     cmd = "-y -i \"" + inputPath + "\" -c:v hevc_mediacodec -b:v 3M -c:a copy \"" + outPath + "\"";
                 } else {
-                    // Compresses Images to WebP at 80% quality
                     cmd = "-y -i \"" + inputPath + "\" -c:v libwebp -q:v 80 \"" + outPath + "\"";
                 }
 
+                final long finalDuration = totalDurationMs;
+                
+                // Attach the live progress tracker
+                FFmpegKitConfig.enableStatisticsCallback(statistics -> {
+                    if (finalDuration > 0) {
+                        int percent = (int) (((float) statistics.getTime() / finalDuration) * 100);
+                        if (percent > 100) percent = 100;
+                        if (percent < 0) percent = 0;
+                        final int p = percent;
+                        runOnUiThread(() -> {
+                            progressDialog.setProgress(p);
+                            progressDialog.setMessage("Compressing video " + currentFileNum + " of " + totalFiles + " (" + p + "%)");
+                        });
+                    } else if (!isVideo) {
+                        runOnUiThread(() -> {
+                            progressDialog.setIndeterminate(true);
+                            progressDialog.setMessage("Compressing image " + currentFileNum + " of " + totalFiles + "...");
+                        });
+                    }
+                });
+
+                // Run the engine
                 FFmpegSession session = FFmpegKit.execute(cmd);
+                
+                // Clear the tracker for the next file
+                FFmpegKitConfig.enableStatisticsCallback(null);
+                runOnUiThread(() -> progressDialog.setIndeterminate(false));
                 
                 if (!ReturnCode.isSuccess(session.getReturnCode())) {
                     hasError = true;
                     try {
                         File errorFile = new File(dir, "error_log.txt");
-                        FileOutputStream fos = new FileOutputStream(errorFile);
+                        FileOutputStream fos = new FileOutputStream(errorFile, true);
+                        fos.write(("\n--- Error on " + origName + " ---\n").getBytes());
                         fos.write(session.getLogsAsString().getBytes());
                         fos.close();
                     } catch (Exception e) {}
                 } else {
-                    // If successful, flag the original file to be sent to the Trash
                     successfulUris.add(uri);
                 }
                 
@@ -140,19 +192,23 @@ public class MainActivity extends Activity {
             final boolean finalError = hasError;
             
             runOnUiThread(() -> {
+                // Safely close the UI window
+                if (progressDialog != null && progressDialog.isShowing()) {
+                    progressDialog.dismiss();
+                }
+
                 if (finalError) {
-                    Toast.makeText(this, "Completed with some errors. Check error_log.txt in DCIM/Compressed", Toast.LENGTH_LONG).show();
+                    Toast.makeText(this, "Completed with some errors. Check error_log.txt", Toast.LENGTH_LONG).show();
                 } else {
                     Toast.makeText(this, "Success! Saved to DCIM/Compressed", Toast.LENGTH_SHORT).show();
                 }
                 
-                // 6. The 30-Day Trash Request
                 if (!successfulUris.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     try {
                         PendingIntent trashIntent = MediaStore.createTrashRequest(getContentResolver(), successfulUris, true);
                         startIntentSenderForResult(trashIntent.getIntentSender(), 123, null, 0, 0, 0);
                     } catch (Exception e) {
-                        finish(); // Failsafe if the URI doesn't support trashing (e.g., from a strange file manager)
+                        finish(); 
                     }
                 } else {
                     finish();
@@ -161,7 +217,6 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    // Helper to get the original file name
     private String getFileName(Uri uri) {
         String result = null;
         if (uri.getScheme() != null && uri.getScheme().equals("content")) {
@@ -198,7 +253,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    // This closes the app automatically after you tap "Allow" on the trash popup
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
