@@ -1,9 +1,15 @@
 package com.media.compressor;
 
+import android.Manifest;
 import android.app.Activity;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.ProgressDialog;
+import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
@@ -31,6 +37,10 @@ import java.util.ArrayList;
 public class MainActivity extends Activity {
     
     private ProgressDialog progressDialog;
+    private NotificationManager notificationManager;
+    private Notification.Builder notificationBuilder;
+    private static final int NOTIFY_ID = 1;
+    private static final String CHANNEL_ID = "CompressorChannel";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -39,13 +49,20 @@ public class MainActivity extends Activity {
         StrictMode.VmPolicy.Builder builder = new StrictMode.VmPolicy.Builder();
         StrictMode.setVmPolicy(builder.build());
 
+        // Ask for modern Android Permissions (Storage & Notifications)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
             Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
             intent.setData(Uri.parse("package:" + getPackageName()));
             startActivity(intent);
-            Toast.makeText(this, "Please allow access, then try again.", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "Please allow storage access, then try again.", Toast.LENGTH_LONG).show();
             finish();
             return;
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 101);
+            }
         }
 
         File dir = new File(Environment.getExternalStorageDirectory(), "DCIM/Compressed");
@@ -88,7 +105,7 @@ public class MainActivity extends Activity {
             return;
         }
 
-        // Setup the Progress Dialog UI
+        // Setup Screen Dialog
         progressDialog = new ProgressDialog(this);
         progressDialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
         progressDialog.setTitle("Super Compressor");
@@ -96,6 +113,23 @@ public class MainActivity extends Activity {
         progressDialog.setMax(100);
         progressDialog.setCancelable(false);
         progressDialog.show();
+
+        // Setup System Notification Bar
+        notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel channel = new NotificationChannel(CHANNEL_ID, "Compression Progress", NotificationManager.IMPORTANCE_LOW);
+            notificationManager.createNotificationChannel(channel);
+            notificationBuilder = new Notification.Builder(this, CHANNEL_ID);
+        } else {
+            notificationBuilder = new Notification.Builder(this);
+        }
+        
+        notificationBuilder.setContentTitle("Super Compressor")
+                .setContentText("Preparing files...")
+                .setSmallIcon(android.R.drawable.ic_menu_camera)
+                .setOngoing(true)
+                .setProgress(100, 0, true);
+        notificationManager.notify(NOTIFY_ID, notificationBuilder.build());
         
         new Thread(() -> {
             boolean hasError = false;
@@ -109,6 +143,10 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     progressDialog.setProgress(0);
                     progressDialog.setMessage("Copying file " + currentFileNum + " of " + totalFiles + "...");
+                    
+                    notificationBuilder.setContentText("Copying file " + currentFileNum + " of " + totalFiles + "...")
+                                       .setProgress(100, 0, true);
+                    notificationManager.notify(NOTIFY_ID, notificationBuilder.build());
                 });
 
                 String inputPath = copyToCache(uri);
@@ -133,7 +171,6 @@ public class MainActivity extends Activity {
                 long totalDurationMs = 0;
                 
                 if (isVideo) {
-                    // Use FFprobe to get exact video duration for the percentage calculation
                     MediaInformationSession infoSession = FFprobeKit.getMediaInformation(inputPath);
                     if (infoSession != null && infoSession.getMediaInformation() != null && infoSession.getMediaInformation().getDuration() != null) {
                         try {
@@ -147,31 +184,40 @@ public class MainActivity extends Activity {
 
                 final long finalDuration = totalDurationMs;
                 
-                // Attach the live progress tracker
+                // Push live updates to BOTH the Dialog and the Notification Bar
                 FFmpegKitConfig.enableStatisticsCallback(statistics -> {
                     if (finalDuration > 0) {
                         int percent = (int) (((float) statistics.getTime() / finalDuration) * 100);
                         if (percent > 100) percent = 100;
                         if (percent < 0) percent = 0;
                         final int p = percent;
+                        
                         runOnUiThread(() -> {
                             progressDialog.setProgress(p);
                             progressDialog.setMessage("Compressing video " + currentFileNum + " of " + totalFiles + " (" + p + "%)");
+                            
+                            notificationBuilder.setContentText("Compressing video " + currentFileNum + " of " + totalFiles + " (" + p + "%)")
+                                               .setProgress(100, p, false);
+                            notificationManager.notify(NOTIFY_ID, notificationBuilder.build());
                         });
                     } else if (!isVideo) {
                         runOnUiThread(() -> {
                             progressDialog.setIndeterminate(true);
                             progressDialog.setMessage("Compressing image " + currentFileNum + " of " + totalFiles + "...");
+                            
+                            notificationBuilder.setContentText("Compressing image " + currentFileNum + " of " + totalFiles + "...")
+                                               .setProgress(100, 0, true);
+                            notificationManager.notify(NOTIFY_ID, notificationBuilder.build());
                         });
                     }
                 });
 
-                // Run the engine
                 FFmpegSession session = FFmpegKit.execute(cmd);
-                
-                // Clear the tracker for the next file
                 FFmpegKitConfig.enableStatisticsCallback(null);
-                runOnUiThread(() -> progressDialog.setIndeterminate(false));
+                
+                runOnUiThread(() -> {
+                    progressDialog.setIndeterminate(false);
+                });
                 
                 if (!ReturnCode.isSuccess(session.getReturnCode())) {
                     hasError = true;
@@ -192,10 +238,11 @@ public class MainActivity extends Activity {
             final boolean finalError = hasError;
             
             runOnUiThread(() -> {
-                // Safely close the UI window
                 if (progressDialog != null && progressDialog.isShowing()) {
                     progressDialog.dismiss();
                 }
+                // Erase the notification from the top bar when completely done
+                notificationManager.cancel(NOTIFY_ID);
 
                 if (finalError) {
                     Toast.makeText(this, "Completed with some errors. Check error_log.txt", Toast.LENGTH_LONG).show();
