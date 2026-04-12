@@ -3,11 +3,11 @@ plugins {
 }
 
 android {
-    namespace 'com.dicom.converter'
+    namespace 'com.media.compressor'
     compileSdk 34
 
     defaultConfig {
-        applicationId "com.dicom.converter"
+        applicationId "com.media.compressor"
         minSdk 24
         targetSdk 34
         versionCode 1
