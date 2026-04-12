@@ -49,7 +49,6 @@ public class MainActivity extends Activity {
         StrictMode.VmPolicy.Builder builder = new StrictMode.VmPolicy.Builder();
         StrictMode.setVmPolicy(builder.build());
 
-        // Ask for modern Android Permissions (Storage & Notifications)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
             Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
             intent.setData(Uri.parse("package:" + getPackageName()));
@@ -105,7 +104,6 @@ public class MainActivity extends Activity {
             return;
         }
 
-        // Setup Screen Dialog
         progressDialog = new ProgressDialog(this);
         progressDialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
         progressDialog.setTitle("Super Compressor");
@@ -114,7 +112,6 @@ public class MainActivity extends Activity {
         progressDialog.setCancelable(false);
         progressDialog.show();
 
-        // Setup System Notification Bar
         notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(CHANNEL_ID, "Compression Progress", NotificationManager.IMPORTANCE_LOW);
@@ -143,7 +140,6 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     progressDialog.setProgress(0);
                     progressDialog.setMessage("Copying file " + currentFileNum + " of " + totalFiles + "...");
-                    
                     notificationBuilder.setContentText("Copying file " + currentFileNum + " of " + totalFiles + "...")
                                        .setProgress(100, 0, true);
                     notificationManager.notify(NOTIFY_ID, notificationBuilder.build());
@@ -184,7 +180,6 @@ public class MainActivity extends Activity {
 
                 final long finalDuration = totalDurationMs;
                 
-                // Push live updates to BOTH the Dialog and the Notification Bar
                 FFmpegKitConfig.enableStatisticsCallback(statistics -> {
                     if (finalDuration > 0) {
                         int percent = (int) (((float) statistics.getTime() / finalDuration) * 100);
@@ -195,7 +190,6 @@ public class MainActivity extends Activity {
                         runOnUiThread(() -> {
                             progressDialog.setProgress(p);
                             progressDialog.setMessage("Compressing video " + currentFileNum + " of " + totalFiles + " (" + p + "%)");
-                            
                             notificationBuilder.setContentText("Compressing video " + currentFileNum + " of " + totalFiles + " (" + p + "%)")
                                                .setProgress(100, p, false);
                             notificationManager.notify(NOTIFY_ID, notificationBuilder.build());
@@ -204,7 +198,6 @@ public class MainActivity extends Activity {
                         runOnUiThread(() -> {
                             progressDialog.setIndeterminate(true);
                             progressDialog.setMessage("Compressing image " + currentFileNum + " of " + totalFiles + "...");
-                            
                             notificationBuilder.setContentText("Compressing image " + currentFileNum + " of " + totalFiles + "...")
                                                .setProgress(100, 0, true);
                             notificationManager.notify(NOTIFY_ID, notificationBuilder.build());
@@ -215,9 +208,7 @@ public class MainActivity extends Activity {
                 FFmpegSession session = FFmpegKit.execute(cmd);
                 FFmpegKitConfig.enableStatisticsCallback(null);
                 
-                runOnUiThread(() -> {
-                    progressDialog.setIndeterminate(false);
-                });
+                runOnUiThread(() -> progressDialog.setIndeterminate(false));
                 
                 if (!ReturnCode.isSuccess(session.getReturnCode())) {
                     hasError = true;
@@ -241,20 +232,35 @@ public class MainActivity extends Activity {
                 if (progressDialog != null && progressDialog.isShowing()) {
                     progressDialog.dismiss();
                 }
-                // Erase the notification from the top bar when completely done
                 notificationManager.cancel(NOTIFY_ID);
 
                 if (finalError) {
-                    Toast.makeText(this, "Completed with some errors. Check error_log.txt", Toast.LENGTH_LONG).show();
+                    Toast.makeText(this, "Completed with errors. Check error_log.txt", Toast.LENGTH_LONG).show();
                 } else {
                     Toast.makeText(this, "Success! Saved to DCIM/Compressed", Toast.LENGTH_SHORT).show();
                 }
                 
+                // BULLETPROOF DELETION LOGIC
                 if (!successfulUris.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     try {
+                        // Step 1: Try the strict 30-Day Trash Request
                         PendingIntent trashIntent = MediaStore.createTrashRequest(getContentResolver(), successfulUris, true);
                         startIntentSenderForResult(trashIntent.getIntentSender(), 123, null, 0, 0, 0);
                     } catch (Exception e) {
+                        // Step 2: Fallback. If Trash rejected it (Raw File link), permanently delete it directly.
+                        int deletedCount = 0;
+                        for (Uri u : successfulUris) {
+                            String realPath = getRealPathFromURI(u);
+                            if (realPath != null) {
+                                File fileToDelete = new File(realPath);
+                                if (fileToDelete.exists() && fileToDelete.delete()) {
+                                    deletedCount++;
+                                }
+                            }
+                        }
+                        if (deletedCount > 0) {
+                            Toast.makeText(this, "Original file(s) permanently deleted.", Toast.LENGTH_SHORT).show();
+                        }
                         finish(); 
                     }
                 } else {
@@ -262,6 +268,22 @@ public class MainActivity extends Activity {
                 }
             });
         }).start();
+    }
+
+    // New Helper method to find the raw file path for the fallback deletion
+    private String getRealPathFromURI(Uri uri) {
+        String result = null;
+        if ("content".equals(uri.getScheme())) {
+            try (Cursor cursor = getContentResolver().query(uri, new String[]{MediaStore.MediaColumns.DATA}, null, null, null)) {
+                if (cursor != null && cursor.moveToFirst()) {
+                    int index = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATA);
+                    result = cursor.getString(index);
+                }
+            } catch (Exception e) { /* Ignore */ }
+        } else if ("file".equals(uri.getScheme())) {
+            result = uri.getPath();
+        }
+        return result;
     }
 
     private String getFileName(Uri uri) {
