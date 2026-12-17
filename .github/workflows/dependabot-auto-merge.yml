@@ -7,6 +7,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  actions: write
 
 jobs:
   auto-merge:
@@ -53,11 +54,17 @@ jobs:
         if: steps.check.outputs.allowed == 'true'
         run: gradle clean assembleDebug --no-build-cache
 
-      - name: Approve and Merge Dependabot PR
+      - name: Approve, Merge, and Trigger APK Release
         if: steps.check.outputs.allowed == 'true'
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          ECOSYSTEM: ${{ steps.metadata.outputs.package-ecosystem }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh pr review --approve "$PR_URL" || true
-          gh pr merge --merge "$PR_URL" || gh pr merge --auto --merge "$PR_URL"
+          gh pr merge --merge --delete-branch "$PR_URL"
+          if [ "$ECOSYSTEM" = "gradle" ]; then
+            sleep 3
+            gh workflow run build.yml --ref "$BASE_REF"
+          fi

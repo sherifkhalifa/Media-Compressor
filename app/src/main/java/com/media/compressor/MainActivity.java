@@ -709,12 +709,6 @@ public class MainActivity extends Activity {
             }
         });
 
-        TextView guardNote = new TextView(this);
-        guardNote.setText("Video \"Don't grow bigger\" protection is always enabled.");
-        guardNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        guardNote.setPadding(0, dp(10), 0, dp(4));
-        container.addView(guardNote);
-
         Button saveDefaultBtn = createMenuButton("Save as Default");
         saveDefaultBtn.setOnClickListener(v -> {
             working.imageFormat = fmtValues[fmtSpinner.getSelectedItemPosition()];
