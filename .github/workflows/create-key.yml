@@ -1,0 +1,48 @@
+name: Create Signing Key
+
+on:
+  workflow_dispatch:
+    inputs:
+      password:
+        description: 'Signing password (minimum 6 characters)'
+        required: true
+        type: string
+
+jobs:
+  create-key:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Generate Release Keystore and Base64
+        env:
+          KEYSTORE_PASS: ${{ inputs.password }}
+        run: |
+          if [ "${#KEYSTORE_PASS}" -lt 6 ]; then
+            echo "Error: Password must be at least 6 characters."
+            exit 1
+          fi
+
+          mkdir -p out
+          keytool -genkeypair -v \
+            -keystore out/my-release-key.jks \
+            -alias mykey \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass "$KEYSTORE_PASS" \
+            -keypass "$KEYSTORE_PASS" \
+            -dname "CN=Super Compressor, OU=Mobile, O=MediaCompressor, L=Unknown, ST=Unknown, C=US"
+
+          base64 -w 0 out/my-release-key.jks > out/keystore-base64.txt
+
+      - name: Upload Keystore Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: keystore
+          path: out/
+          retention-days: 1
