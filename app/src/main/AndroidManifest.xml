@@ -8,6 +8,24 @@
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <queries>
+        <package android:name="com.mixplorer" />
+        <package android:name="com.mixplorer.silver" />
+        <package android:name="com.mixplorer.beta" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="resource/folder" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="vnd.android.document/directory" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="file" android:mimeType="*/*" />
+        </intent>
+    </queries>
+
     <application
         android:label="Super Compressor"
         android:icon="@android:drawable/ic_menu_camera"
@@ -31,6 +49,9 @@
                 <data android:mimeType="image/*" />
                 <data android:mimeType="video/mp2ts" />
                 <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="resource/folder" />
+                <data android:mimeType="inode/directory" />
+                <data android:mimeType="vnd.android.document/directory" />
                 <data android:mimeType="*/*" />
             </intent-filter>
             
@@ -41,6 +62,9 @@
                 <data android:mimeType="image/*" />
                 <data android:mimeType="video/mp2ts" />
                 <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="resource/folder" />
+                <data android:mimeType="inode/directory" />
+                <data android:mimeType="vnd.android.document/directory" />
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity>

@@ -13,6 +13,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.res.ColorStateList;
 import android.database.Cursor;
 import android.graphics.Color;
@@ -67,6 +68,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
@@ -101,7 +103,10 @@ public class MainActivity extends Activity {
     private static final String KEY_CUSTOM_SAVE_PATH = "custom_save_path";
     private static final String KEY_AUTO_START_SHARE = "auto_start_share";
     private static final String KEY_HISTORY = "compression_history_json";
+    private static final String KEY_RECYCLE_BIN = "recycle_bin_json";
     private static final int MAX_HISTORY_ENTRIES = 200;
+    private static final long RECYCLE_RETENTION_DAYS = 30L;
+    private static final long RECYCLE_RETENTION_MS = RECYCLE_RETENTION_DAYS * 24L * 60L * 60L * 1000L;
 
     private static final long MIN_VIDEO_BITRATE_BPS = 350_000L;
 
@@ -329,6 +334,47 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static class RecycleEntry {
+        String trashId;
+        String historyItemId;
+        boolean isOriginal;
+        String origName;
+        String origPath;
+        String trashedPath;
+        long sizeBytes;
+        long deletedAt;
+
+        JSONObject toJson() {
+            JSONObject obj = new JSONObject();
+            try {
+                obj.put("trashId", trashId != null ? trashId : "");
+                obj.put("historyItemId", historyItemId != null ? historyItemId : "");
+                obj.put("isOriginal", isOriginal);
+                obj.put("origName", origName != null ? origName : "");
+                obj.put("origPath", origPath != null ? origPath : "");
+                obj.put("trashedPath", trashedPath != null ? trashedPath : "");
+                obj.put("sizeBytes", sizeBytes);
+                obj.put("deletedAt", deletedAt);
+            } catch (Exception ignored) {
+            }
+            return obj;
+        }
+
+        static RecycleEntry fromJson(JSONObject obj) {
+            RecycleEntry e = new RecycleEntry();
+            if (obj == null) return e;
+            e.trashId = obj.optString("trashId", "");
+            e.historyItemId = obj.optString("historyItemId", "");
+            e.isOriginal = obj.optBoolean("isOriginal", true);
+            e.origName = obj.optString("origName", "file");
+            e.origPath = obj.optString("origPath", "");
+            e.trashedPath = obj.optString("trashedPath", "");
+            e.sizeBytes = obj.optLong("sizeBytes", 0);
+            e.deletedAt = obj.optLong("deletedAt", 0);
+            return e;
+        }
+    }
+
     private interface PresetCallback {
         void onSelected(Preset preset);
     }
@@ -368,6 +414,7 @@ public class MainActivity extends Activity {
     private boolean isOnLauncherScreen = false;
 
     private Button permissionButton;
+    private Button mainRecycleBinBtn;
     private TextView statusText;
     private TextView activeConfigText;
     private Switch mainAutoStartSwitch;
@@ -383,6 +430,7 @@ public class MainActivity extends Activity {
 
         requestNotificationPermissionIfNeeded();
         ensureSaveBaseDir();
+        new Thread(this::purgeExpiredRecycleBin).start();
 
         Intent intent = getIntent();
         String action = intent != null ? intent.getAction() : null;
@@ -423,6 +471,10 @@ public class MainActivity extends Activity {
             }
             if (mainAutoStartSwitch != null) {
                 mainAutoStartSwitch.setChecked(isAutoStartOnShare());
+            }
+            if (mainRecycleBinBtn != null) {
+                int binCount = getRecycleBinCount();
+                mainRecycleBinBtn.setText("Recycle Bin (" + binCount + " • 30d Auto-Delete)");
             }
             updateMainConfigSummary();
         }
@@ -638,6 +690,16 @@ public class MainActivity extends Activity {
         Button historyBtn = createStyledButton("Compression History", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
         historyBtn.setOnClickListener(v -> showHistoryScreen(0));
         root.addView(historyBtn, createButtonLayoutParams());
+
+        int binCount = getRecycleBinCount();
+        mainRecycleBinBtn = createStyledButton(
+                "Recycle Bin (" + binCount + " • 30d Auto-Delete)",
+                BTN_WARNING_ORANGE,
+                BTN_WARNING_ORANGE_PRESSED,
+                Color.WHITE
+        );
+        mainRecycleBinBtn.setOnClickListener(v -> showHistoryScreen(3));
+        root.addView(mainRecycleBinBtn, createButtonLayoutParams());
 
         Button backupBtn = createStyledButton("Backup / Restore Settings", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
         backupBtn.setOnClickListener(v -> showBackupRestoreScreen());
@@ -1503,30 +1565,52 @@ public class MainActivity extends Activity {
         return results;
     }
 
-    // --- SCREEN 6: COMPRESSION HISTORY (BATCHES / OLD FILES / NEW FILES TABS) ---
+    // --- SCREEN 6: COMPRESSION HISTORY (BATCHES / OLD FILES / NEW FILES / RECYCLE BIN TABS) ---
     private void showHistoryScreen(int initialTab) {
-        final int activeTab = (initialTab >= 0 && initialTab <= 2) ? initialTab : 0;
+        final int activeTab = (initialTab >= 0 && initialTab <= 3) ? initialTab : 0;
         LinearLayout content = new LinearLayout(this);
-        LinearLayout screen = createSubScreenBase("Compression History", this::buildLauncherMenu, content);
+        String screenTitle = activeTab == 3 ? "Recycle Bin (30-Day)" : "Compression History";
+        LinearLayout screen = createSubScreenBase(screenTitle, this::buildLauncherMenu, content);
 
-        // 3 Tab Buttons: Batches | Old Files | New Files
-        LinearLayout tabRow = new LinearLayout(this);
-        tabRow.setOrientation(LinearLayout.HORIZONTAL);
-        String[] tabNames = new String[]{"Batches", "Old Files", "New Files"};
-        for (int t = 0; t < 3; t++) {
+        int binCount = getRecycleBinCount();
+
+        // 2x2 Tab Grid so all 4 tab labels fit completely with zero clipping on any screen
+        LinearLayout tabRow1 = new LinearLayout(this);
+        tabRow1.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout tabRow2 = new LinearLayout(this);
+        tabRow2.setOrientation(LinearLayout.HORIZONTAL);
+
+        String[] tabNames = new String[]{"Batches", "Old Files", "New Files", "Recycle Bin (" + binCount + ")"};
+        for (int t = 0; t < 4; t++) {
             final int tabIdx = t;
             boolean isActive = (t == activeTab);
+            int activeColor = (t == 3) ? BTN_WARNING_ORANGE : BTN_PRIMARY_BLUE;
+            int activePressed = (t == 3) ? BTN_WARNING_ORANGE_PRESSED : BTN_PRIMARY_BLUE_PRESSED;
             Button tabBtn = isActive
-                    ? createStyledButton(tabNames[t], BTN_PRIMARY_BLUE, BTN_PRIMARY_BLUE_PRESSED, Color.WHITE)
+                    ? createStyledButton(tabNames[t], activeColor, activePressed, Color.WHITE)
                     : createOutlineButton(tabNames[t], BTN_CARD_BORDER, BTN_CARD_BG, BTN_CARD_PRESSED, BTN_CARD_TEXT);
-            tabBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            tabBtn.setPadding(dp(8), dp(10), dp(8), dp(10));
+            tabBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            tabBtn.setPadding(dp(8), dp(9), dp(8), dp(9));
             tabBtn.setOnClickListener(v -> showHistoryScreen(tabIdx));
+
             LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
-            if (t > 0) tlp.leftMargin = dp(6);
-            tabRow.addView(tabBtn, tlp);
+            if (t % 2 == 1) tlp.leftMargin = dp(6);
+            else tlp.rightMargin = dp(6);
+
+            if (t < 2) {
+                tabRow1.addView(tabBtn, tlp);
+            } else {
+                tabRow2.addView(tabBtn, tlp);
+            }
         }
-        content.addView(tabRow, createMatchWrapParams(dp(12)));
+        content.addView(tabRow1, createMatchWrapParams(dp(6)));
+        content.addView(tabRow2, createMatchWrapParams(dp(12)));
+
+        if (activeTab == 3) {
+            buildHistoryRecycleBinTab(content);
+            setContentView(screen);
+            return;
+        }
 
         JSONArray arr = loadHistoryArray();
         if (arr.length() == 0) {
@@ -1645,13 +1729,13 @@ public class MainActivity extends Activity {
         final Map<String, CheckBox> itemCheckBoxes = new HashMap<>();
 
         TextView info = new TextView(this);
-        info.setText("Original source files grouped by conversion date/batch. Select individual files, entire batches, or all existing originals to delete.");
+        info.setText("Original source files grouped by conversion date/batch. Deleting moves files to this app's Recycle Bin and permanently removes them after 30 days.");
         info.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         info.setSingleLine(false);
         info.setPadding(0, 0, 0, dp(8));
         content.addView(info);
 
-        Button deleteSelectedBtn = createStyledButton("Delete Selected Old Files (0)", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
+        Button deleteSelectedBtn = createStyledButton("Move Selected Old Files to Recycle Bin (0)", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
         deleteSelectedBtn.setEnabled(false);
         content.addView(deleteSelectedBtn, createButtonLayoutParams());
 
@@ -1671,7 +1755,7 @@ public class MainActivity extends Activity {
 
         final Runnable updateButtons = () -> {
             deleteSelectedBtn.setEnabled(!selectedItemIds.isEmpty());
-            deleteSelectedBtn.setText("Delete Selected Old Files (" + selectedItemIds.size() + ")");
+            deleteSelectedBtn.setText("Move Selected Old Files to Recycle Bin (" + selectedItemIds.size() + ")");
             clearSelBtn.setEnabled(!selectedItemIds.isEmpty());
         };
 
@@ -1845,9 +1929,9 @@ public class MainActivity extends Activity {
             if (toDelete.isEmpty()) return;
 
             new AlertDialog.Builder(this)
-                    .setTitle("Delete Original Files")
-                    .setMessage("Permanently delete " + toDelete.size() + " selected original file(s)?")
-                    .setPositiveButton("Delete", (d, w) -> deleteOriginalRecordsWithFallback(toDelete, () -> showHistoryScreen(1)))
+                    .setTitle("Move Originals to Recycle Bin")
+                    .setMessage("Move " + toDelete.size() + " selected original file(s) to the Recycle Bin? They will be permanently deleted after 30 days.")
+                    .setPositiveButton("Move to Bin", (d, w) -> deleteOriginalRecordsWithFallback(toDelete, () -> showHistoryScreen(1)))
                     .setNegativeButton("Cancel", null)
                     .show();
         });
@@ -1859,7 +1943,7 @@ public class MainActivity extends Activity {
         final Map<String, CheckBox> itemCheckBoxes = new HashMap<>();
 
         TextView info = new TextView(this);
-        info.setText("Newly compressed files grouped by conversion date/batch. Select files to move them to each original file's folder and replace the original, or delete selected new files.");
+        info.setText("Newly compressed files grouped by conversion date/batch. Move selected files to replace originals, or move unwanted compressed files to the 30-day Recycle Bin.");
         info.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         info.setSingleLine(false);
         info.setPadding(0, 0, 0, dp(8));
@@ -1869,7 +1953,7 @@ public class MainActivity extends Activity {
         moveReplaceBtn.setEnabled(false);
         content.addView(moveReplaceBtn, createButtonLayoutParams());
 
-        Button deleteNewBtn = createStyledButton("Delete Selected New Files (0)", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
+        Button deleteNewBtn = createStyledButton("Move Selected New Files to Recycle Bin (0)", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
         deleteNewBtn.setEnabled(false);
         content.addView(deleteNewBtn, createButtonLayoutParams());
 
@@ -1892,7 +1976,7 @@ public class MainActivity extends Activity {
             moveReplaceBtn.setEnabled(count > 0);
             moveReplaceBtn.setText("Move Selected & Replace Originals (" + count + ")");
             deleteNewBtn.setEnabled(count > 0);
-            deleteNewBtn.setText("Delete Selected New Files (" + count + ")");
+            deleteNewBtn.setText("Move Selected New Files to Recycle Bin (" + count + ")");
             clearSelBtn.setEnabled(count > 0);
         };
 
@@ -2091,7 +2175,7 @@ public class MainActivity extends Activity {
 
             new AlertDialog.Builder(this)
                     .setTitle("Move & Replace Originals")
-                    .setMessage("Move " + toMove.size() + " compressed file(s) back to their original folders and delete the original files?")
+                    .setMessage("Move " + toMove.size() + " compressed file(s) back to their original folders and move the original files to the 30-day Recycle Bin?")
                     .setPositiveButton("Move & Replace", (d, w) -> moveNewRecordsToOriginalAndReplace(toMove, () -> showHistoryScreen(2)))
                     .setNegativeButton("Cancel", null)
                     .show();
@@ -2106,25 +2190,200 @@ public class MainActivity extends Activity {
             if (toDel.isEmpty()) return;
 
             new AlertDialog.Builder(this)
-                    .setTitle("Delete Compressed Files")
-                    .setMessage("Delete " + toDel.size() + " selected compressed file(s)?")
-                    .setPositiveButton("Delete", (d, w) -> {
-                        int count = 0;
-                        for (ProcessedRecord r : toDel) {
-                            if (r.newPath != null && !r.newPath.isEmpty()) {
-                                File nf = new File(r.newPath);
-                                if (nf.exists() && nf.delete()) {
-                                    MediaScannerConnection.scanFile(this, new String[]{nf.getAbsolutePath()}, null, null);
-                                    count++;
-                                }
-                            }
-                        }
-                        Toast.makeText(this, "Deleted " + count + " compressed file(s).", Toast.LENGTH_SHORT).show();
-                        showHistoryScreen(2);
-                    })
+                    .setTitle("Move Compressed Files to Recycle Bin")
+                    .setMessage("Move " + toDel.size() + " selected compressed file(s) to the Recycle Bin? They will be permanently deleted after 30 days.")
+                    .setPositiveButton("Move to Bin", (d, w) -> moveNewRecordsToRecycleBin(toDel, () -> showHistoryScreen(2)))
                     .setNegativeButton("Cancel", null)
                     .show();
         });
+    }
+
+    private void buildHistoryRecycleBinTab(LinearLayout content) {
+        purgeExpiredRecycleBin();
+        final List<RecycleEntry> entries = loadActiveRecycleEntries();
+        final Set<String> selectedTrashIds = new LinkedHashSet<>();
+        final Map<String, CheckBox> itemCheckBoxes = new HashMap<>();
+
+        long totalBytes = 0;
+        for (RecycleEntry e : entries) {
+            totalBytes += Math.max(0, e.sizeBytes);
+        }
+
+        LinearLayout infoBox = new LinearLayout(this);
+        infoBox.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable ib = new GradientDrawable();
+        ib.setCornerRadius(dp(10));
+        ib.setColor(0xFFFFF7ED);
+        ib.setStroke(dp(1), 0xFFFDBA74);
+        infoBox.setBackground(ib);
+        infoBox.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        TextView info = new TextView(this);
+        info.setText("App Recycle Bin: " + entries.size() + " file(s) (" + formatSizeMb(totalBytes) + ")\n"
+                + "Files deleted in Super Compressor are stored in DCIM/Compressed/.RecycleBin and automatically deleted permanently after 30 days.\n"
+                + "(Android does not share one global bin across apps—Gallery and MiXplorer keep separate bins.)");
+        info.setTextColor(0xFF7C2D12);
+        info.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        info.setSingleLine(false);
+        infoBox.addView(info);
+        content.addView(infoBox, createMatchWrapParams(dp(12)));
+
+        if (entries.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("Recycle Bin is empty.");
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            empty.setPadding(0, dp(16), 0, dp(16));
+            content.addView(empty);
+            return;
+        }
+
+        Button restoreBtn = createStyledButton("Restore Selected (0)", BTN_SUCCESS_GREEN, BTN_SUCCESS_GREEN_PRESSED, Color.WHITE);
+        restoreBtn.setEnabled(false);
+        content.addView(restoreBtn, createButtonLayoutParams());
+
+        Button permDeleteBtn = createStyledButton("Delete Permanently (0)", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
+        permDeleteBtn.setEnabled(false);
+        content.addView(permDeleteBtn, createButtonLayoutParams());
+
+        Button emptyBinBtn = createStyledButton("Empty Recycle Bin Now (" + entries.size() + ")", BTN_WARNING_ORANGE, BTN_WARNING_ORANGE_PRESSED, Color.WHITE);
+        content.addView(emptyBinBtn, createButtonLayoutParams());
+
+        LinearLayout quickBar = new LinearLayout(this);
+        quickBar.setOrientation(LinearLayout.HORIZONTAL);
+        Button selectAllBtn = createStyledButton("Select All", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
+        LinearLayout.LayoutParams q1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        q1.rightMargin = dp(6);
+        quickBar.addView(selectAllBtn, q1);
+
+        Button clearSelBtn = createStyledButton("Clear Selection", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
+        clearSelBtn.setEnabled(false);
+        LinearLayout.LayoutParams q2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        q2.leftMargin = dp(6);
+        quickBar.addView(clearSelBtn, q2);
+        content.addView(quickBar, createMatchWrapParams(dp(12)));
+
+        final Runnable updateButtons = () -> {
+            int count = selectedTrashIds.size();
+            restoreBtn.setEnabled(count > 0);
+            restoreBtn.setText("Restore Selected (" + count + ")");
+            permDeleteBtn.setEnabled(count > 0);
+            permDeleteBtn.setText("Delete Permanently (" + count + ")");
+            clearSelBtn.setEnabled(count > 0);
+        };
+
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault());
+        long now = System.currentTimeMillis();
+
+        for (RecycleEntry entry : entries) {
+            long ageMs = Math.max(0L, now - entry.deletedAt);
+            long remMs = Math.max(0L, RECYCLE_RETENTION_MS - ageMs);
+            long daysLeft = (remMs + (24L * 60L * 60L * 1000L) - 1L) / (24L * 60L * 60L * 1000L);
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+
+            GradientDrawable rowBg = new GradientDrawable();
+            rowBg.setCornerRadius(dp(10));
+            rowBg.setColor(0xFFFFFBEB);
+            rowBg.setStroke(dp(1), 0xFFF59E0B);
+            row.setBackground(rowBg);
+            row.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+            CheckBox cb = new CheckBox(this);
+            cb.setChecked(false);
+            itemCheckBoxes.put(entry.trashId, cb);
+            row.addView(cb);
+
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.setPadding(dp(8), 0, dp(4), 0);
+            col.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f));
+
+            TextView nameTv = new TextView(this);
+            nameTv.setText(entry.origName + "  (" + formatSizeMb(entry.sizeBytes) + ")");
+            nameTv.setTextColor(0xFF0F172A);
+            nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+            nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            nameTv.setSingleLine(false);
+            col.addView(nameTv);
+
+            TextView subTv = new TextView(this);
+            String kindLabel = entry.isOriginal ? "Original file" : "Compressed file";
+            subTv.setText(kindLabel + " • Expires in " + daysLeft + " day(s)\nDeleted: " + sdf.format(new Date(entry.deletedAt))
+                    + "\nFrom: " + entry.origPath);
+            subTv.setTextColor(0xFF78350F);
+            subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            subTv.setSingleLine(false);
+            col.addView(subTv);
+
+            row.addView(col);
+
+            final String tid = entry.trashId;
+            cb.setOnCheckedChangeListener((bView, checked) -> {
+                if (checked) selectedTrashIds.add(tid);
+                else selectedTrashIds.remove(tid);
+                GradientDrawable updated = new GradientDrawable();
+                updated.setCornerRadius(dp(10));
+                updated.setColor(checked ? 0xFFFEE2E2 : 0xFFFFFBEB);
+                updated.setStroke(dp(1), checked ? BTN_DANGER_RED : 0xFFF59E0B);
+                row.setBackground(updated);
+                row.setPadding(dp(8), dp(8), dp(8), dp(8));
+                updateButtons.run();
+            });
+            col.setOnClickListener(v -> cb.setChecked(!cb.isChecked()));
+
+            content.addView(row, createMatchWrapParams(dp(8)));
+        }
+
+        selectAllBtn.setOnClickListener(v -> {
+            for (RecycleEntry e : entries) {
+                selectedTrashIds.add(e.trashId);
+                CheckBox cb = itemCheckBoxes.get(e.trashId);
+                if (cb != null) cb.setChecked(true);
+            }
+            updateButtons.run();
+        });
+
+        clearSelBtn.setOnClickListener(v -> {
+            selectedTrashIds.clear();
+            for (CheckBox cb : itemCheckBoxes.values()) {
+                cb.setChecked(false);
+            }
+            updateButtons.run();
+        });
+
+        restoreBtn.setOnClickListener(v -> {
+            if (selectedTrashIds.isEmpty()) return;
+            List<RecycleEntry> chosen = new ArrayList<>();
+            for (RecycleEntry e : entries) {
+                if (selectedTrashIds.contains(e.trashId)) chosen.add(e);
+            }
+            if (chosen.isEmpty()) return;
+            restoreRecycleEntries(chosen, () -> showHistoryScreen(3));
+        });
+
+        permDeleteBtn.setOnClickListener(v -> {
+            if (selectedTrashIds.isEmpty()) return;
+            List<RecycleEntry> chosen = new ArrayList<>();
+            for (RecycleEntry e : entries) {
+                if (selectedTrashIds.contains(e.trashId)) chosen.add(e);
+            }
+            if (chosen.isEmpty()) return;
+            new AlertDialog.Builder(this)
+                    .setTitle("Delete Permanently")
+                    .setMessage("Permanently delete " + chosen.size() + " file(s) from the Recycle Bin? This cannot be undone.")
+                    .setPositiveButton("Delete Forever", (d, w) -> permanentlyDeleteRecycleEntries(chosen, false, () -> showHistoryScreen(3)))
+                    .setNegativeButton("Cancel", null)
+                    .show();
+        });
+
+        emptyBinBtn.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("Empty Recycle Bin")
+                .setMessage("Permanently delete all " + entries.size() + " file(s) in the Recycle Bin? This cannot be undone.")
+                .setPositiveButton("Empty Bin", (d, w) -> permanentlyDeleteRecycleEntries(entries, true, () -> showHistoryScreen(3)))
+                .setNegativeButton("Cancel", null)
+                .show());
     }
 
     // --- SCREEN 7: BACKUP / RESTORE SETTINGS (SEPARATE WINDOW) ---
@@ -2640,47 +2899,145 @@ public class MainActivity extends Activity {
     private void handleShareIntent(Intent intent) {
         String action = intent.getAction();
         ArrayList<Uri> rawUris = new ArrayList<>();
+        Set<String> seenRaw = new HashSet<>();
 
         if (Intent.ACTION_SEND.equals(action)) {
             Uri uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
-            if (uri != null) rawUris.add(uri);
+            if (uri != null && seenRaw.add(uri.toString())) rawUris.add(uri);
         } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
             ArrayList<Uri> uris = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
-            if (uris != null) rawUris.addAll(uris);
-        }
-
-        if (rawUris.isEmpty() && intent.getClipData() != null) {
-            ClipData clip = intent.getClipData();
-            for (int i = 0; i < clip.getItemCount(); i++) {
-                Uri uri = clip.getItemAt(i).getUri();
-                if (uri != null) rawUris.add(uri);
+            if (uris != null) {
+                for (Uri uri : uris) {
+                    if (uri != null && seenRaw.add(uri.toString())) rawUris.add(uri);
+                }
             }
         }
 
-        ArrayList<MediaItem> items = buildMediaItemsFromUris(rawUris);
-        if (items.isEmpty()) {
+        if (intent.getClipData() != null) {
+            ClipData clip = intent.getClipData();
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null && seenRaw.add(uri.toString())) rawUris.add(uri);
+            }
+        }
+
+        if (rawUris.isEmpty()) {
+            String extraText = intent.getStringExtra(Intent.EXTRA_TEXT);
+            if (extraText != null && !extraText.trim().isEmpty()) {
+                for (String line : extraText.split("\\r?\\n")) {
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty()) continue;
+                    Uri parsed = null;
+                    if (trimmed.startsWith("file://") || trimmed.startsWith("content://")) {
+                        parsed = Uri.parse(trimmed);
+                    } else if (trimmed.startsWith("/")) {
+                        File f = new File(trimmed);
+                        if (f.exists()) parsed = Uri.fromFile(f);
+                    }
+                    if (parsed != null && seenRaw.add(parsed.toString())) {
+                        rawUris.add(parsed);
+                    }
+                }
+            }
+        }
+
+        if (rawUris.isEmpty()) {
             Toast.makeText(this, "No supported photo, video, or .ts files found.", Toast.LENGTH_SHORT).show();
             finish();
             return;
         }
 
-        if (isAutoStartOnShare()) {
-            startCompression(items, activePreset, true);
-        } else {
-            showShareConfirmationScreen(items, activePreset.copy());
-        }
+        ProgressDialog scanDialog = new ProgressDialog(this);
+        scanDialog.setTitle("Super Compressor");
+        scanDialog.setMessage("Scanning shared files and folders...");
+        scanDialog.setIndeterminate(true);
+        scanDialog.setCancelable(false);
+        scanDialog.show();
+
+        final File saveBaseDir = ensureSaveBaseDir();
+
+        new Thread(() -> {
+            ArrayList<MediaItem> items = buildMediaItemsFromUris(rawUris, saveBaseDir);
+
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed() && scanDialog.isShowing()) {
+                    scanDialog.dismiss();
+                }
+                if (isFinishing() || isDestroyed()) return;
+
+                if (items.isEmpty()) {
+                    Toast.makeText(this, "No supported photo, video, or .ts files found.", Toast.LENGTH_LONG).show();
+                    finish();
+                    return;
+                }
+
+                if (isAutoStartOnShare()) {
+                    startCompression(items, activePreset, true);
+                } else {
+                    showShareConfirmationScreen(items, activePreset.copy());
+                }
+            });
+        }).start();
     }
 
     private ArrayList<MediaItem> buildMediaItemsFromUris(List<Uri> uris) {
+        return buildMediaItemsFromUris(uris, ensureSaveBaseDir());
+    }
+
+    private ArrayList<MediaItem> buildMediaItemsFromUris(List<Uri> uris, File saveBaseDir) {
         ArrayList<MediaItem> items = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
+        Set<String> seenUris = new HashSet<>();
+        Set<String> seenFiles = new HashSet<>();
+
         for (Uri uri : uris) {
             if (uri == null) continue;
             String key = uri.toString();
-            if (!seen.add(key)) continue;
+            if (!seenUris.add(key)) continue;
+
+            String realPath = getRealPathFromURI(uri);
+            File realFile = (realPath != null && !realPath.isEmpty()) ? new File(realPath) : null;
+
+            if (realFile != null && realFile.exists() && realFile.isDirectory()) {
+                String folderName = sanitizeFolderName(realFile.getName());
+                if (folderName.isEmpty()) folderName = "Folder";
+                scanDirectoryRecursive(realFile, folderName, saveBaseDir, items, seenFiles);
+                continue;
+            }
+
+            if (DocumentsContract.isTreeUri(uri)) {
+                try {
+                    String rootDocId = DocumentsContract.getTreeDocumentId(uri);
+                    String folderName = getTreeFolderName(uri, rootDocId);
+                    scanSafRecursive(uri, rootDocId, folderName, items, seenUris);
+                    continue;
+                } catch (Exception ignored) {
+                }
+            }
+
+            String mime = getMimeTypeSafe(uri);
+            if (isFolderMimeType(mime)) {
+                if (DocumentsContract.isDocumentUri(this, uri)) {
+                    try {
+                        String docId = DocumentsContract.getDocumentId(uri);
+                        String folderName = sanitizeFolderName(getFileName(uri));
+                        if (folderName.isEmpty()) folderName = "Folder";
+                        scanSafRecursive(uri, docId, folderName, items, seenUris);
+                        continue;
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+
+            if (realFile != null && realFile.exists() && realFile.isFile() && realFile.canRead()) {
+                MediaType type = detectMediaType(realFile.getName(), mime);
+                if (type != MediaType.UNSUPPORTED && seenFiles.add(realFile.getAbsolutePath())) {
+                    String parentFolder = extractParentFolderFromUri(uri);
+                    items.add(new MediaItem(realFile, type, parentFolder));
+                    continue;
+                }
+            }
 
             String name = getFileName(uri);
-            String mime = getMimeTypeSafe(uri);
             MediaType type = detectMediaType(name, mime);
             if (type != MediaType.UNSUPPORTED) {
                 String parentFolder = extractParentFolderFromUri(uri);
@@ -2688,6 +3045,14 @@ public class MainActivity extends Activity {
             }
         }
         return items;
+    }
+
+    private boolean isFolderMimeType(String mime) {
+        if (mime == null) return false;
+        String lower = mime.toLowerCase(Locale.US);
+        return "resource/folder".equals(lower)
+                || "inode/directory".equals(lower)
+                || DocumentsContract.Document.MIME_TYPE_DIR.equals(lower);
     }
 
     @Override
@@ -3276,8 +3641,8 @@ public class MainActivity extends Activity {
 
         Button deleteOrigBtn = createStyledButton(
                 existingOrigCount > 0
-                        ? "Delete Original Files (" + existingOrigCount + ")"
-                        : "Originals Deleted ✓",
+                        ? "Move Originals to Recycle Bin (" + existingOrigCount + ")"
+                        : "Originals Moved to Recycle Bin ✓",
                 BTN_DANGER_RED,
                 BTN_DANGER_RED_PRESSED,
                 Color.WHITE
@@ -3290,9 +3655,9 @@ public class MainActivity extends Activity {
             }
             if (existingList.isEmpty()) return;
             new AlertDialog.Builder(this)
-                    .setTitle("Delete Original Files")
-                    .setMessage("Delete " + existingList.size() + " original file(s)? Your compressed files are safely saved.")
-                    .setPositiveButton("Delete", (d, w) -> deleteOriginalRecordsWithFallback(existingList, () ->
+                    .setTitle("Move Originals to Recycle Bin")
+                    .setMessage("Move " + existingList.size() + " original file(s) to the Recycle Bin? They will be kept for 30 days before permanent removal.")
+                    .setPositiveButton("Move to Bin", (d, w) -> deleteOriginalRecordsWithFallback(existingList, () ->
                             showCompletionScreen(records, totalAttempted, totalOrigBytes, totalOutBytes, targetOpenDir, hadError, finishOnDone)
                     ))
                     .setNegativeButton("Keep", null)
@@ -3319,7 +3684,7 @@ public class MainActivity extends Activity {
             if (movableList.isEmpty()) return;
             new AlertDialog.Builder(this)
                     .setTitle("Move & Replace Originals")
-                    .setMessage("Move " + movableList.size() + " new compressed file(s) to their original folder(s) and replace the originals?")
+                    .setMessage("Move " + movableList.size() + " new compressed file(s) to their original folder(s) and move the originals to the 30-day Recycle Bin?")
                     .setPositiveButton("Move & Replace", (d, w) -> moveNewRecordsToOriginalAndReplace(movableList, () ->
                             showCompletionScreen(records, totalAttempted, totalOrigBytes, totalOutBytes, targetOpenDir, hadError, finishOnDone)
                     ))
@@ -3679,62 +4044,374 @@ public class MainActivity extends Activity {
         return origParent != null && origParent.exists() && origParent.isDirectory();
     }
 
-    private void deleteOriginalRecordsWithFallback(List<ProcessedRecord> records, Runnable onComplete) {
-        Set<String> deletedIds = new HashSet<>();
-        ArrayList<Uri> remainingMediaUris = new ArrayList<>();
-        ArrayList<ProcessedRecord> remainingMediaRecords = new ArrayList<>();
+    private final Object recycleLock = new Object();
 
-        for (ProcessedRecord rec : records) {
-            boolean deleted = false;
-            if (rec.origPath != null && !rec.origPath.isEmpty()) {
-                File f = new File(rec.origPath);
-                if (!f.exists()) {
-                    deleted = true;
-                } else if (f.delete()) {
-                    MediaScannerConnection.scanFile(this, new String[]{f.getAbsolutePath()}, null, null);
-                    deleted = true;
-                }
-            }
-            if (!deleted && rec.origUri != null && !rec.origUri.isEmpty()) {
-                Uri u = Uri.parse(rec.origUri);
-                try {
-                    if (DocumentsContract.deleteDocument(getContentResolver(), u)) {
-                        deleted = true;
-                    }
-                } catch (Exception ignored) {
-                }
-                if (!deleted && "media".equals(u.getAuthority())) {
-                    remainingMediaUris.add(u);
-                    remainingMediaRecords.add(rec);
-                }
-            }
-            if (deleted) {
-                rec.origDeleted = true;
-                deletedIds.add(rec.itemId);
-            }
+    private File getRecycleBinDir() {
+        File dir = new File(getDefaultCompressedDir(), ".RecycleBin");
+        if (!dir.exists()) {
+            dir.mkdirs();
         }
-
-        markHistoryOriginalsDeleted(deletedIds);
-
-        if (!remainingMediaUris.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        File nomedia = new File(dir, ".nomedia");
+        if (!nomedia.exists()) {
             try {
-                pendingTrashRecords = remainingMediaRecords;
-                pendingTrashCompleteCallback = onComplete;
-                PendingIntent trashIntent = MediaStore.createTrashRequest(getContentResolver(), remainingMediaUris, true);
-                startIntentSenderForResult(trashIntent.getIntentSender(), REQ_TRASH, null, 0, 0, 0);
-                return;
+                nomedia.createNewFile();
             } catch (Exception ignored) {
-                pendingTrashRecords = null;
-                pendingTrashCompleteCallback = null;
             }
         }
+        return dir;
+    }
 
-        if (!deletedIds.isEmpty()) {
-            Toast.makeText(this, "Deleted " + deletedIds.size() + " original file(s).", Toast.LENGTH_SHORT).show();
-        } else {
-            Toast.makeText(this, "Could not delete selected original file(s).", Toast.LENGTH_SHORT).show();
+    private JSONArray loadRecycleBinArray() {
+        try {
+            return new JSONArray(prefs().getString(KEY_RECYCLE_BIN, "[]"));
+        } catch (Exception e) {
+            return new JSONArray();
         }
-        if (onComplete != null) onComplete.run();
+    }
+
+    private void saveRecycleBinArray(JSONArray arr) {
+        prefs().edit().putString(KEY_RECYCLE_BIN, arr.toString()).apply();
+    }
+
+    private int getRecycleBinCount() {
+        return loadActiveRecycleEntries().size();
+    }
+
+    private List<RecycleEntry> loadActiveRecycleEntries() {
+        List<RecycleEntry> list = new ArrayList<>();
+        synchronized (recycleLock) {
+            JSONArray arr = loadRecycleBinArray();
+            long now = System.currentTimeMillis();
+            for (int i = 0; i < arr.length(); i++) {
+                RecycleEntry entry = RecycleEntry.fromJson(arr.optJSONObject(i));
+                if (entry.trashedPath.isEmpty()) continue;
+                File tf = new File(entry.trashedPath);
+                if (!tf.exists()) continue;
+                if (entry.deletedAt > 0 && (now - entry.deletedAt) >= RECYCLE_RETENTION_MS) continue;
+                list.add(entry);
+            }
+        }
+        return list;
+    }
+
+    private void purgeExpiredRecycleBin() {
+        synchronized (recycleLock) {
+            JSONArray arr = loadRecycleBinArray();
+            if (arr.length() == 0) return;
+            long now = System.currentTimeMillis();
+            JSONArray kept = new JSONArray();
+            boolean changed = false;
+
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.optJSONObject(i);
+                if (obj == null) {
+                    changed = true;
+                    continue;
+                }
+                RecycleEntry entry = RecycleEntry.fromJson(obj);
+                File tf = entry.trashedPath.isEmpty() ? null : new File(entry.trashedPath);
+                if (tf == null || !tf.exists()) {
+                    changed = true;
+                    continue;
+                }
+                if (entry.deletedAt > 0 && (now - entry.deletedAt) >= RECYCLE_RETENTION_MS) {
+                    tf.delete();
+                    changed = true;
+                    continue;
+                }
+                kept.put(obj);
+            }
+
+            if (changed) {
+                saveRecycleBinArray(kept);
+            }
+        }
+    }
+
+    private boolean moveLocalFileToRecycleBin(
+            File srcFile,
+            String origPath,
+            String origName,
+            boolean isOriginal,
+            String historyItemId,
+            JSONArray binArr,
+            int seqIndex
+    ) {
+        if (srcFile == null || !srcFile.exists()) return false;
+        File binDir = getRecycleBinDir();
+        long now = System.currentTimeMillis();
+        long size = srcFile.length();
+        String safeName = sanitizeFolderName(origName != null && !origName.isEmpty() ? origName : srcFile.getName());
+        if (safeName.isEmpty()) safeName = "file";
+        String base = stripExtension(safeName);
+        String ext = getExtensionLower(safeName);
+        File dest = getUniqueOutputFile(binDir, "bin_" + now + "_" + seqIndex + "_" + base, ext);
+
+        if (!moveOrCopyFile(srcFile, dest) || !dest.exists()) {
+            return false;
+        }
+
+        MediaScannerConnection.scanFile(this, new String[]{srcFile.getAbsolutePath()}, null, null);
+
+        RecycleEntry entry = new RecycleEntry();
+        entry.trashId = "trash_" + now + "_" + seqIndex;
+        entry.historyItemId = historyItemId != null ? historyItemId : "";
+        entry.isOriginal = isOriginal;
+        entry.origName = origName != null && !origName.isEmpty() ? origName : srcFile.getName();
+        entry.origPath = origPath != null && !origPath.isEmpty() ? origPath : srcFile.getAbsolutePath();
+        entry.trashedPath = dest.getAbsolutePath();
+        entry.sizeBytes = size;
+        entry.deletedAt = now;
+        binArr.put(entry.toJson());
+        return true;
+    }
+
+    private void unmarkHistoryOriginalsRestored(Set<String> itemIds) {
+        if (itemIds == null || itemIds.isEmpty()) return;
+        try {
+            JSONArray arr = loadHistoryArray();
+            for (int b = 0; b < arr.length(); b++) {
+                JSONObject batch = arr.optJSONObject(b);
+                if (batch == null) continue;
+                JSONArray itemsArr = batch.optJSONArray("items");
+                if (itemsArr == null) continue;
+                for (int j = 0; j < itemsArr.length(); j++) {
+                    JSONObject itemObj = itemsArr.optJSONObject(j);
+                    if (itemObj == null) continue;
+                    String id = itemObj.optString("itemId", b + "_" + j);
+                    if (itemIds.contains(id)) {
+                        itemObj.put("origDeleted", false);
+                    }
+                }
+            }
+            saveHistoryArray(arr);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void deleteOriginalRecordsWithFallback(List<ProcessedRecord> records, Runnable onComplete) {
+        ProgressDialog waitDlg = new ProgressDialog(this);
+        waitDlg.setTitle("Super Compressor");
+        waitDlg.setMessage("Moving files to 30-day Recycle Bin...");
+        waitDlg.setIndeterminate(true);
+        waitDlg.setCancelable(false);
+        waitDlg.show();
+
+        new Thread(() -> {
+            Set<String> movedIds = new HashSet<>();
+            ArrayList<Uri> remainingMediaUris = new ArrayList<>();
+            ArrayList<ProcessedRecord> remainingMediaRecords = new ArrayList<>();
+
+            synchronized (recycleLock) {
+                JSONArray binArr = loadRecycleBinArray();
+                int seq = 0;
+                for (ProcessedRecord rec : records) {
+                    boolean moved = false;
+                    if (rec.origPath != null && !rec.origPath.isEmpty()) {
+                        File f = new File(rec.origPath);
+                        if (!f.exists()) {
+                            moved = true;
+                        } else if (moveLocalFileToRecycleBin(f, f.getAbsolutePath(), rec.origName, true, rec.itemId, binArr, seq++)) {
+                            moved = true;
+                        }
+                    }
+                    if (!moved && rec.origUri != null && !rec.origUri.isEmpty()) {
+                        Uri u = Uri.parse(rec.origUri);
+                        if ("media".equals(u.getAuthority()) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            remainingMediaUris.add(u);
+                            remainingMediaRecords.add(rec);
+                        } else {
+                            try {
+                                if (DocumentsContract.deleteDocument(getContentResolver(), u)) {
+                                    moved = true;
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+                    if (moved) {
+                        rec.origDeleted = true;
+                        movedIds.add(rec.itemId);
+                    }
+                }
+                saveRecycleBinArray(binArr);
+            }
+
+            markHistoryOriginalsDeleted(movedIds);
+            final int movedCount = movedIds.size();
+
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed() && waitDlg.isShowing()) {
+                    waitDlg.dismiss();
+                }
+
+                if (!remainingMediaUris.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try {
+                        pendingTrashRecords = remainingMediaRecords;
+                        pendingTrashCompleteCallback = onComplete;
+                        PendingIntent trashIntent = MediaStore.createTrashRequest(getContentResolver(), remainingMediaUris, true);
+                        startIntentSenderForResult(trashIntent.getIntentSender(), REQ_TRASH, null, 0, 0, 0);
+                        return;
+                    } catch (Exception ignored) {
+                        pendingTrashRecords = null;
+                        pendingTrashCompleteCallback = null;
+                    }
+                }
+
+                if (movedCount > 0) {
+                    Toast.makeText(this, "Moved " + movedCount + " original file(s) to Recycle Bin (kept 30 days).", Toast.LENGTH_LONG).show();
+                } else {
+                    Toast.makeText(this, "Could not move selected original file(s) to Recycle Bin.", Toast.LENGTH_SHORT).show();
+                }
+                if (onComplete != null) onComplete.run();
+            });
+        }).start();
+    }
+
+    private void moveNewRecordsToRecycleBin(List<ProcessedRecord> records, Runnable onComplete) {
+        ProgressDialog waitDlg = new ProgressDialog(this);
+        waitDlg.setTitle("Super Compressor");
+        waitDlg.setMessage("Moving compressed files to 30-day Recycle Bin...");
+        waitDlg.setIndeterminate(true);
+        waitDlg.setCancelable(false);
+        waitDlg.show();
+
+        new Thread(() -> {
+            int count = 0;
+            synchronized (recycleLock) {
+                JSONArray binArr = loadRecycleBinArray();
+                int seq = 0;
+                for (ProcessedRecord r : records) {
+                    if (r.newPath != null && !r.newPath.isEmpty()) {
+                        File nf = new File(r.newPath);
+                        if (nf.exists() && moveLocalFileToRecycleBin(nf, nf.getAbsolutePath(), r.newName, false, r.itemId, binArr, seq++)) {
+                            count++;
+                        }
+                    }
+                }
+                saveRecycleBinArray(binArr);
+            }
+
+            final int movedCount = count;
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed() && waitDlg.isShowing()) {
+                    waitDlg.dismiss();
+                }
+                Toast.makeText(this, "Moved " + movedCount + " file(s) to Recycle Bin (kept 30 days).", Toast.LENGTH_LONG).show();
+                if (onComplete != null) onComplete.run();
+            });
+        }).start();
+    }
+
+    private void restoreRecycleEntries(List<RecycleEntry> entries, Runnable onComplete) {
+        ProgressDialog waitDlg = new ProgressDialog(this);
+        waitDlg.setTitle("Super Compressor");
+        waitDlg.setMessage("Restoring file(s)...");
+        waitDlg.setIndeterminate(true);
+        waitDlg.setCancelable(false);
+        waitDlg.show();
+
+        new Thread(() -> {
+            Set<String> restoredTrashIds = new HashSet<>();
+            Set<String> restoredHistoryIds = new HashSet<>();
+            int restoredCount = 0;
+
+            for (RecycleEntry entry : entries) {
+                File src = new File(entry.trashedPath);
+                if (!src.exists()) {
+                    restoredTrashIds.add(entry.trashId);
+                    continue;
+                }
+                File origFile = (entry.origPath != null && !entry.origPath.isEmpty())
+                        ? new File(entry.origPath)
+                        : new File(ensureSaveBaseDir(), entry.origName);
+                File destDir = origFile.getParentFile();
+                if (destDir == null) destDir = ensureSaveBaseDir();
+                if (!destDir.exists()) destDir.mkdirs();
+
+                File target = getUniqueOutputFile(destDir, stripExtension(origFile.getName()), getExtensionLower(origFile.getName()));
+                if (moveOrCopyFile(src, target) && target.exists()) {
+                    MediaScannerConnection.scanFile(this, new String[]{target.getAbsolutePath()}, null, null);
+                    restoredTrashIds.add(entry.trashId);
+                    if (entry.isOriginal && entry.historyItemId != null && !entry.historyItemId.isEmpty()) {
+                        restoredHistoryIds.add(entry.historyItemId);
+                    }
+                    restoredCount++;
+                }
+            }
+
+            synchronized (recycleLock) {
+                JSONArray arr = loadRecycleBinArray();
+                JSONArray remaining = new JSONArray();
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject obj = arr.optJSONObject(i);
+                    if (obj == null) continue;
+                    String tid = obj.optString("trashId", "");
+                    if (!restoredTrashIds.contains(tid)) {
+                        remaining.put(obj);
+                    }
+                }
+                saveRecycleBinArray(remaining);
+            }
+
+            unmarkHistoryOriginalsRestored(restoredHistoryIds);
+            final int finalCount = restoredCount;
+
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed() && waitDlg.isShowing()) {
+                    waitDlg.dismiss();
+                }
+                Toast.makeText(this, "Restored " + finalCount + " file(s).", Toast.LENGTH_SHORT).show();
+                if (onComplete != null) onComplete.run();
+            });
+        }).start();
+    }
+
+    private void permanentlyDeleteRecycleEntries(List<RecycleEntry> entries, boolean deleteAll, Runnable onComplete) {
+        ProgressDialog waitDlg = new ProgressDialog(this);
+        waitDlg.setTitle("Super Compressor");
+        waitDlg.setMessage("Deleting permanently...");
+        waitDlg.setIndeterminate(true);
+        waitDlg.setCancelable(false);
+        waitDlg.show();
+
+        new Thread(() -> {
+            Set<String> targetIds = new HashSet<>();
+            for (RecycleEntry e : entries) {
+                targetIds.add(e.trashId);
+            }
+            int deletedCount = 0;
+
+            synchronized (recycleLock) {
+                JSONArray arr = loadRecycleBinArray();
+                JSONArray remaining = new JSONArray();
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject obj = arr.optJSONObject(i);
+                    if (obj == null) continue;
+                    RecycleEntry e = RecycleEntry.fromJson(obj);
+                    if (deleteAll || targetIds.contains(e.trashId)) {
+                        if (!e.trashedPath.isEmpty()) {
+                            File tf = new File(e.trashedPath);
+                            if (!tf.exists() || tf.delete()) {
+                                deletedCount++;
+                            }
+                        }
+                    } else {
+                        remaining.put(obj);
+                    }
+                }
+                saveRecycleBinArray(deleteAll ? new JSONArray() : remaining);
+            }
+
+            final int finalCount = deletedCount;
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed() && waitDlg.isShowing()) {
+                    waitDlg.dismiss();
+                }
+                Toast.makeText(this, "Permanently deleted " + finalCount + " file(s).", Toast.LENGTH_SHORT).show();
+                if (onComplete != null) onComplete.run();
+            });
+        }).start();
     }
 
     private void moveNewRecordsToOriginalAndReplace(List<ProcessedRecord> records, Runnable onComplete) {
@@ -3749,73 +4426,77 @@ public class MainActivity extends Activity {
             Map<String, String> movedMap = new HashMap<>();
             int failed = 0;
 
-            for (ProcessedRecord rec : records) {
-                if (!isNewRecordExisting(rec) || !canMoveToOriginalFolder(rec)) {
-                    failed++;
-                    continue;
-                }
+            synchronized (recycleLock) {
+                JSONArray binArr = loadRecycleBinArray();
+                int seq = 0;
 
-                File newFile = new File(rec.newPath);
-                File origFile = new File(rec.origPath);
-                File origParent = origFile.getParentFile();
-                if (origParent == null || !origParent.exists()) {
-                    failed++;
-                    continue;
-                }
-
-                if (newFile.getParentFile() != null
-                        && newFile.getParentFile().getAbsolutePath().equals(origParent.getAbsolutePath())) {
-                    if (!newFile.getAbsolutePath().equals(origFile.getAbsolutePath()) && origFile.exists()) {
-                        origFile.delete();
-                        MediaScannerConnection.scanFile(this, new String[]{origFile.getAbsolutePath()}, null, null);
+                for (ProcessedRecord rec : records) {
+                    if (!isNewRecordExisting(rec) || !canMoveToOriginalFolder(rec)) {
+                        failed++;
+                        continue;
                     }
-                    rec.origDeleted = true;
-                    rec.movedToOriginal = true;
-                    movedMap.put(rec.itemId, newFile.getAbsolutePath());
-                    continue;
-                }
 
-                // Safe 3-step replace: stage into original folder before deleting original
-                File staged = new File(origParent, ".tmp_move_" + System.currentTimeMillis() + "_" + newFile.getName());
-                if (!copyFile(newFile, staged) || !staged.exists() || staged.length() == 0) {
-                    staged.delete();
-                    failed++;
-                    continue;
-                }
+                    File newFile = new File(rec.newPath);
+                    File origFile = new File(rec.origPath);
+                    File origParent = origFile.getParentFile();
+                    if (origParent == null || !origParent.exists()) {
+                        failed++;
+                        continue;
+                    }
 
-                if (origFile.exists()) {
-                    if (!origFile.delete()) {
+                    if (newFile.getParentFile() != null
+                            && newFile.getParentFile().getAbsolutePath().equals(origParent.getAbsolutePath())) {
+                        if (!newFile.getAbsolutePath().equals(origFile.getAbsolutePath()) && origFile.exists()) {
+                            moveLocalFileToRecycleBin(origFile, origFile.getAbsolutePath(), rec.origName, true, rec.itemId, binArr, seq++);
+                        }
+                        rec.origDeleted = true;
+                        rec.movedToOriginal = true;
+                        movedMap.put(rec.itemId, newFile.getAbsolutePath());
+                        continue;
+                    }
+
+                    // Safe 3-step replace: stage into original folder before moving original to Recycle Bin
+                    File staged = new File(origParent, ".tmp_move_" + System.currentTimeMillis() + "_" + newFile.getName());
+                    if (!copyFile(newFile, staged) || !staged.exists() || staged.length() == 0) {
                         staged.delete();
                         failed++;
                         continue;
                     }
-                    MediaScannerConnection.scanFile(this, new String[]{origFile.getAbsolutePath()}, null, null);
+
+                    if (origFile.exists()) {
+                        if (!moveLocalFileToRecycleBin(origFile, origFile.getAbsolutePath(), rec.origName, true, rec.itemId, binArr, seq++)) {
+                            staged.delete();
+                            failed++;
+                            continue;
+                        }
+                    }
+
+                    String desiredName = newFile.getName();
+                    String desiredBase = stripExtension(desiredName);
+                    String desiredExt = getExtensionLower(desiredName);
+                    File finalDest = getUniqueOutputFile(origParent, desiredBase, desiredExt);
+
+                    if (!moveOrCopyFile(staged, finalDest) || !finalDest.exists() || finalDest.length() == 0) {
+                        staged.delete();
+                        failed++;
+                        continue;
+                    }
+
+                    newFile.delete();
+                    MediaScannerConnection.scanFile(
+                            this,
+                            new String[]{newFile.getAbsolutePath(), finalDest.getAbsolutePath()},
+                            null,
+                            null
+                    );
+
+                    rec.newPath = finalDest.getAbsolutePath();
+                    rec.newName = finalDest.getName();
+                    rec.origDeleted = true;
+                    rec.movedToOriginal = true;
+                    movedMap.put(rec.itemId, finalDest.getAbsolutePath());
                 }
-
-                String desiredName = newFile.getName();
-                String desiredBase = stripExtension(desiredName);
-                String desiredExt = getExtensionLower(desiredName);
-                File finalDest = getUniqueOutputFile(origParent, desiredBase, desiredExt);
-
-                if (!moveOrCopyFile(staged, finalDest) || !finalDest.exists() || finalDest.length() == 0) {
-                    staged.delete();
-                    failed++;
-                    continue;
-                }
-
-                newFile.delete();
-                MediaScannerConnection.scanFile(
-                        this,
-                        new String[]{newFile.getAbsolutePath(), finalDest.getAbsolutePath()},
-                        null,
-                        null
-                );
-
-                rec.newPath = finalDest.getAbsolutePath();
-                rec.newName = finalDest.getName();
-                rec.origDeleted = true;
-                rec.movedToOriginal = true;
-                movedMap.put(rec.itemId, finalDest.getAbsolutePath());
+                saveRecycleBinArray(binArr);
             }
 
             markHistoryItemsMoved(movedMap);
@@ -3826,7 +4507,7 @@ public class MainActivity extends Activity {
                 if (!isFinishing() && !isDestroyed() && waitDlg.isShowing()) {
                     waitDlg.dismiss();
                 }
-                String msg = "Moved & replaced " + movedCount + " file(s)."
+                String msg = "Moved & replaced " + movedCount + " file(s). Originals kept in Recycle Bin for 30d."
                         + (failedCount > 0 ? " (" + failedCount + " skipped)" : "");
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
                 if (onComplete != null) onComplete.run();
@@ -3900,28 +4581,76 @@ public class MainActivity extends Activity {
         }
 
         String relPath = formatRelativePathForDocuments(folder);
-        String folderPath = folder.getAbsolutePath();
+        Uri fileUri = Uri.fromFile(folder);
+        PackageManager pm = getPackageManager();
         boolean opened = false;
 
+        Intent docIntent = null;
         try {
             Uri docUri = DocumentsContract.buildDocumentUri(
                     "com.android.externalstorage.documents",
                     "primary:" + relPath
             );
-            Intent docIntent = new Intent(Intent.ACTION_VIEW);
+            docIntent = new Intent(Intent.ACTION_VIEW);
             docIntent.setDataAndType(docUri, DocumentsContract.Document.MIME_TYPE_DIR);
             docIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(docIntent);
-            opened = true;
         } catch (Exception ignored) {
+        }
+
+        // Prioritize "resource/folder" (supported by MiXplorer, Solid Explorer, Total Commander, X-plore, Amaze, etc.)
+        Intent folderIntent = new Intent(Intent.ACTION_VIEW);
+        folderIntent.setDataAndType(fileUri, "resource/folder");
+        folderIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+
+        List<ResolveInfo> thirdPartyHandlers = pm.queryIntentActivities(folderIntent, PackageManager.MATCH_DEFAULT_ONLY);
+        ArrayList<Intent> extraTargets = new ArrayList<>();
+
+        // Explicitly ensure installed MiXplorer variants are offered even if ROM restricts implicit matches
+        String[] mixPackages = new String[]{"com.mixplorer", "com.mixplorer.silver", "com.mixplorer.beta"};
+        Set<String> alreadyMatchedPkgs = new HashSet<>();
+        if (thirdPartyHandlers != null) {
+            for (ResolveInfo ri : thirdPartyHandlers) {
+                if (ri != null && ri.activityInfo != null && ri.activityInfo.packageName != null) {
+                    alreadyMatchedPkgs.add(ri.activityInfo.packageName);
+                }
+            }
+        }
+        for (String pkg : mixPackages) {
+            if (!alreadyMatchedPkgs.contains(pkg) && isPackageInstalled(pm, pkg)) {
+                Intent mixIntent = new Intent(Intent.ACTION_VIEW);
+                mixIntent.setDataAndType(fileUri, "resource/folder");
+                mixIntent.setPackage(pkg);
+                mixIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                extraTargets.add(mixIntent);
+            }
+        }
+
+        if ((thirdPartyHandlers != null && !thirdPartyHandlers.isEmpty()) || !extraTargets.isEmpty()) {
+            try {
+                if (docIntent != null && docIntent.resolveActivity(pm) != null) {
+                    extraTargets.add(docIntent);
+                }
+                Intent chooser = Intent.createChooser(folderIntent, "Open Folder");
+                if (!extraTargets.isEmpty()) {
+                    chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, extraTargets.toArray(new Intent[0]));
+                }
+                startActivity(chooser);
+                opened = true;
+            } catch (Exception ignored) {
+            }
+        }
+
+        if (!opened && docIntent != null) {
+            try {
+                startActivity(Intent.createChooser(docIntent, "Open Folder"));
+                opened = true;
+            } catch (Exception ignored) {
+            }
         }
 
         if (!opened) {
             try {
-                Intent folderIntent = new Intent(Intent.ACTION_VIEW);
-                folderIntent.setDataAndType(Uri.parse("file://" + folderPath), "resource/folder");
-                folderIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(Intent.createChooser(folderIntent, "Open Compressed Folder"));
+                startActivity(Intent.createChooser(folderIntent, "Open Folder"));
                 opened = true;
             } catch (Exception ignored) {
             }
@@ -3933,6 +4662,15 @@ public class MainActivity extends Activity {
 
         if (finishAfter) {
             finish();
+        }
+    }
+
+    private boolean isPackageInstalled(PackageManager pm, String packageName) {
+        try {
+            pm.getPackageInfo(packageName, 0);
+            return true;
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -4050,16 +4788,24 @@ public class MainActivity extends Activity {
     private String getRealPathFromURI(Uri uri) {
         if (uri == null) return null;
 
-        if ("file".equals(uri.getScheme())) {
+        if ("file".equalsIgnoreCase(uri.getScheme())) {
             return uri.getPath();
         }
 
         if ("com.android.externalstorage.documents".equals(uri.getAuthority())) {
             try {
-                String docId = DocumentsContract.getDocumentId(uri);
+                String docId = DocumentsContract.isTreeUri(uri) && !DocumentsContract.isDocumentUri(this, uri)
+                        ? DocumentsContract.getTreeDocumentId(uri)
+                        : DocumentsContract.getDocumentId(uri);
                 String[] parts = docId.split(":", 2);
-                if (parts.length == 2 && "primary".equalsIgnoreCase(parts[0])) {
-                    return Environment.getExternalStorageDirectory().getAbsolutePath() + "/" + parts[1];
+                if (parts.length == 2) {
+                    if ("primary".equalsIgnoreCase(parts[0])) {
+                        return Environment.getExternalStorageDirectory().getAbsolutePath() + "/" + parts[1];
+                    }
+                    File sdCandidate = new File("/storage/" + parts[0] + "/" + parts[1]);
+                    if (sdCandidate.exists()) {
+                        return sdCandidate.getAbsolutePath();
+                    }
                 }
             } catch (Exception ignored) {
             }
@@ -4102,7 +4848,7 @@ public class MainActivity extends Activity {
             }
         }
 
-        if ("content".equals(uri.getScheme())) {
+        if ("content".equalsIgnoreCase(uri.getScheme())) {
             try (Cursor cursor = getContentResolver().query(
                     uri,
                     new String[]{MediaStore.MediaColumns.DATA},
@@ -4120,6 +4866,84 @@ public class MainActivity extends Activity {
                     }
                 }
             } catch (Exception ignored) {
+            }
+
+            // Resolve third-party file manager content URIs (e.g. MiXplorer content://com.mixplorer.file/508!/Folder)
+            String resolvedFromPath = resolvePathFromContentUriPath(uri);
+            if (resolvedFromPath != null) {
+                return resolvedFromPath;
+            }
+        }
+        return null;
+    }
+
+    private String resolvePathFromContentUriPath(Uri uri) {
+        String raw = uri.getPath();
+        if (raw == null || raw.isEmpty()) return null;
+
+        List<String> candidates = new ArrayList<>();
+        candidates.add(raw);
+        try {
+            String decoded = URLDecoder.decode(raw, "UTF-8");
+            if (!decoded.equals(raw)) {
+                candidates.add(decoded);
+            }
+        } catch (Exception ignored) {
+        }
+
+        List<File> roots = new ArrayList<>();
+        File primary = Environment.getExternalStorageDirectory();
+        if (primary != null) roots.add(primary);
+        File storageDir = new File("/storage");
+        File[] volumes = storageDir.listFiles();
+        if (volumes != null) {
+            for (File v : volumes) {
+                if (v.isDirectory() && !"self".equals(v.getName()) && !"emulated".equals(v.getName())) {
+                    roots.add(v);
+                }
+            }
+        }
+
+        for (String p : candidates) {
+            File direct = new File(p);
+            if (direct.exists()) return direct.getAbsolutePath();
+
+            int storageIdx = p.indexOf("/storage/");
+            if (storageIdx >= 0) {
+                File f = new File(p.substring(storageIdx));
+                if (f.exists()) return f.getAbsolutePath();
+            }
+
+            int sdIdx = p.indexOf("/sdcard/");
+            if (sdIdx >= 0 && primary != null) {
+                String rel = p.substring(sdIdx + "/sdcard/".length());
+                File f = new File(primary, rel);
+                if (f.exists()) return f.getAbsolutePath();
+            }
+
+            // MiXplorer pattern: /<id>!/<relative-or-storage-path>
+            int bangIdx = p.indexOf("!/");
+            if (bangIdx >= 0 && bangIdx + 2 <= p.length()) {
+                String afterBang = p.substring(bangIdx + 2);
+                File underStorage = new File("/storage/" + afterBang);
+                if (underStorage.exists()) return underStorage.getAbsolutePath();
+                for (File root : roots) {
+                    File f = new File(root, afterBang);
+                    if (f.exists()) return f.getAbsolutePath();
+                }
+            }
+
+            // Progressive leading-segment stripping for FileProvider prefixes (/external_files/..., /root/..., /508/...)
+            String trimmed = p.startsWith("/") ? p.substring(1) : p;
+            String cur = trimmed;
+            for (int depth = 0; depth < 4 && !cur.isEmpty(); depth++) {
+                for (File root : roots) {
+                    File f = new File(root, cur);
+                    if (f.exists()) return f.getAbsolutePath();
+                }
+                int slash = cur.indexOf('/');
+                if (slash < 0 || slash + 1 >= cur.length()) break;
+                cur = cur.substring(slash + 1);
             }
         }
         return null;
