@@ -13,6 +13,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -23,6 +24,8 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.StrictMode;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
@@ -37,6 +40,7 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
@@ -69,10 +73,12 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -276,8 +282,59 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static class ProcessedRecord {
+        String itemId;
+        String origName;
+        String origPath;
+        String origUri;
+        long origSize;
+        boolean origDeleted;
+        String newName;
+        String newPath;
+        long newSize;
+        boolean movedToOriginal;
+
+        JSONObject toJson() {
+            JSONObject obj = new JSONObject();
+            try {
+                obj.put("itemId", itemId);
+                obj.put("origName", origName);
+                obj.put("origPath", origPath != null ? origPath : "");
+                obj.put("origUri", origUri != null ? origUri : "");
+                obj.put("origSize", origSize);
+                obj.put("origDeleted", origDeleted);
+                obj.put("newName", newName);
+                obj.put("newPath", newPath != null ? newPath : "");
+                obj.put("newSize", newSize);
+                obj.put("movedToOriginal", movedToOriginal);
+            } catch (Exception ignored) {
+            }
+            return obj;
+        }
+
+        static ProcessedRecord fromJson(JSONObject obj) {
+            ProcessedRecord r = new ProcessedRecord();
+            if (obj == null) return r;
+            r.itemId = obj.optString("itemId", "");
+            r.origName = obj.optString("origName", "file");
+            r.origPath = obj.optString("origPath", "");
+            r.origUri = obj.optString("origUri", "");
+            r.origSize = obj.optLong("origSize", 0);
+            r.origDeleted = obj.optBoolean("origDeleted", false);
+            r.newName = obj.optString("newName", r.origName);
+            r.newPath = obj.optString("newPath", "");
+            r.newSize = obj.optLong("newSize", 0);
+            r.movedToOriginal = obj.optBoolean("movedToOriginal", false);
+            return r;
+        }
+    }
+
     private interface PresetCallback {
         void onSelected(Preset preset);
+    }
+
+    private interface ProgressCallback {
+        void onUpdate(double fileFraction, String stage, boolean fileIndeterminate);
     }
 
     private static class IndexedFolder {
@@ -292,14 +349,20 @@ public class MainActivity extends Activity {
         }
     }
 
-    private ProgressDialog progressDialog;
     private NotificationManager notificationManager;
     private Notification.Builder notificationBuilder;
 
+    private ProgressBar progressFileBar;
+    private ProgressBar progressTotalBar;
+    private TextView progressFileTitleView;
+    private TextView progressFileStageView;
+    private TextView progressTotalLabelView;
+    private TextView progressEtaView;
+
     private Preset activePreset;
-    private File pendingDestinationDir;
-    private boolean pendingFinishAfterOpen = false;
     private boolean isProcessing = false;
+    private List<ProcessedRecord> pendingTrashRecords;
+    private Runnable pendingTrashCompleteCallback;
 
     private Runnable currentBackAction;
     private boolean isOnLauncherScreen = false;
@@ -573,7 +636,7 @@ public class MainActivity extends Activity {
         root.addView(saveLocationBtn, createButtonLayoutParams());
 
         Button historyBtn = createStyledButton("Compression History", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
-        historyBtn.setOnClickListener(v -> showHistoryScreen());
+        historyBtn.setOnClickListener(v -> showHistoryScreen(0));
         root.addView(historyBtn, createButtonLayoutParams());
 
         Button backupBtn = createStyledButton("Backup / Restore Settings", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
@@ -1440,76 +1503,628 @@ public class MainActivity extends Activity {
         return results;
     }
 
-    // --- SCREEN 6: COMPRESSION HISTORY (SEPARATE WINDOW) ---
-    private void showHistoryScreen() {
+    // --- SCREEN 6: COMPRESSION HISTORY (BATCHES / OLD FILES / NEW FILES TABS) ---
+    private void showHistoryScreen(int initialTab) {
+        final int activeTab = (initialTab >= 0 && initialTab <= 2) ? initialTab : 0;
         LinearLayout content = new LinearLayout(this);
         LinearLayout screen = createSubScreenBase("Compression History", this::buildLauncherMenu, content);
 
-        JSONArray arr;
-        try {
-            arr = new JSONArray(prefs().getString(KEY_HISTORY, "[]"));
-        } catch (Exception e) {
-            arr = new JSONArray();
+        // 3 Tab Buttons: Batches | Old Files | New Files
+        LinearLayout tabRow = new LinearLayout(this);
+        tabRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] tabNames = new String[]{"Batches", "Old Files", "New Files"};
+        for (int t = 0; t < 3; t++) {
+            final int tabIdx = t;
+            boolean isActive = (t == activeTab);
+            Button tabBtn = isActive
+                    ? createStyledButton(tabNames[t], BTN_PRIMARY_BLUE, BTN_PRIMARY_BLUE_PRESSED, Color.WHITE)
+                    : createOutlineButton(tabNames[t], BTN_CARD_BORDER, BTN_CARD_BG, BTN_CARD_PRESSED, BTN_CARD_TEXT);
+            tabBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            tabBtn.setPadding(dp(8), dp(10), dp(8), dp(10));
+            tabBtn.setOnClickListener(v -> showHistoryScreen(tabIdx));
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+            if (t > 0) tlp.leftMargin = dp(6);
+            tabRow.addView(tabBtn, tlp);
         }
+        content.addView(tabRow, createMatchWrapParams(dp(12)));
 
+        JSONArray arr = loadHistoryArray();
         if (arr.length() == 0) {
             TextView empty = new TextView(this);
             empty.setText("No compression history yet.");
             empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
             empty.setPadding(0, dp(16), 0, dp(16));
             content.addView(empty);
+            setContentView(screen);
+            return;
+        }
+
+        if (activeTab == 0) {
+            buildHistoryBatchesTab(content, arr);
+        } else if (activeTab == 1) {
+            buildHistoryOldFilesTab(content, arr);
         } else {
-            Button clearBtn = createStyledButton("Clear All History", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
-            clearBtn.setOnClickListener(v -> {
-                prefs().edit().remove(KEY_HISTORY).apply();
-                Toast.makeText(this, "History cleared.", Toast.LENGTH_SHORT).show();
-                showHistoryScreen();
-            });
-            content.addView(clearBtn, createButtonLayoutParams());
-
-            SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault());
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject obj = arr.optJSONObject(i);
-                if (obj == null) continue;
-                long time = obj.optLong("time", 0);
-                String preset = obj.optString("preset", "Default");
-                int ok = obj.optInt("succeeded", 0);
-                int tot = obj.optInt("total", 0);
-                long origB = obj.optLong("origBytes", 0);
-                long outB = obj.optLong("outBytes", 0);
-                String dest = obj.optString("destPath", "");
-
-                double origMb = origB / (1024.0 * 1024.0);
-                double outMb = outB / (1024.0 * 1024.0);
-                int savedPct = origB > 0 ? (int) Math.round(((origB - outB) * 100.0) / origB) : 0;
-
-                TextView card = new TextView(this);
-                card.setText(String.format(
-                        Locale.getDefault(),
-                        "%s  •  %d/%d file(s)\nPreset: %s\n%.2f MB → %.2f MB (%d%% saved)\nFolder: %s",
-                        sdf.format(new Date(time)),
-                        ok,
-                        tot,
-                        preset,
-                        origMb,
-                        outMb,
-                        savedPct,
-                        dest
-                ));
-                card.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-                card.setSingleLine(false);
-                card.setPadding(dp(8), dp(10), dp(8), dp(4));
-                content.addView(card);
-
-                if (!dest.isEmpty()) {
-                    Button openBtn = createStyledButton("Open Folder", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
-                    openBtn.setOnClickListener(v -> openFolder(new File(dest), false));
-                    content.addView(openBtn, createButtonLayoutParams());
-                }
-            }
+            buildHistoryNewFilesTab(content, arr);
         }
 
         setContentView(screen);
+    }
+
+    private void buildHistoryBatchesTab(LinearLayout content, JSONArray arr) {
+        Button clearBtn = createStyledButton("Clear All History", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
+        clearBtn.setOnClickListener(v -> {
+            new AlertDialog.Builder(this)
+                    .setTitle("Clear History")
+                    .setMessage("Remove all history records? (This will not delete your files.)")
+                    .setPositiveButton("Clear", (d, w) -> {
+                        prefs().edit().remove(KEY_HISTORY).apply();
+                        Toast.makeText(this, "History cleared.", Toast.LENGTH_SHORT).show();
+                        showHistoryScreen(0);
+                    })
+                    .setNegativeButton("Cancel", null)
+                    .show();
+        });
+        content.addView(clearBtn, createButtonLayoutParams());
+
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault());
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject obj = arr.optJSONObject(i);
+            if (obj == null) continue;
+            long time = obj.optLong("time", 0);
+            String preset = obj.optString("preset", "Default");
+            int ok = obj.optInt("succeeded", 0);
+            int tot = obj.optInt("total", 0);
+            long origB = obj.optLong("origBytes", 0);
+            long outB = obj.optLong("outBytes", 0);
+            String dest = obj.optString("destPath", "");
+            JSONArray itemsArr = obj.optJSONArray("items");
+            int trackedCount = itemsArr != null ? itemsArr.length() : 0;
+
+            LinearLayout cardBox = new LinearLayout(this);
+            cardBox.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(12));
+            bg.setColor(0xFFF8FAFC);
+            bg.setStroke(dp(1), 0xFFCBD5E1);
+            cardBox.setBackground(bg);
+            cardBox.setPadding(dp(12), dp(12), dp(12), dp(12));
+
+            TextView card = new TextView(this);
+            card.setText(String.format(
+                    Locale.getDefault(),
+                    "%s  •  %d/%d file(s)\nPreset: %s\n%s → %s (%d%% saved)\nFolder: %s",
+                    sdf.format(new Date(time)),
+                    ok,
+                    tot,
+                    preset,
+                    formatSizeMb(origB),
+                    formatSizeMb(outB),
+                    origB > 0 ? (int) Math.round(((origB - outB) * 100.0) / origB) : 0,
+                    dest
+            ));
+            card.setTextColor(0xFF0F172A);
+            card.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            card.setSingleLine(false);
+            card.setPadding(0, 0, 0, dp(8));
+            cardBox.addView(card);
+
+            if (!dest.isEmpty()) {
+                Button openBtn = createStyledButton("Open Folder", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
+                openBtn.setOnClickListener(v -> openFolder(new File(dest), false));
+                cardBox.addView(openBtn, createButtonLayoutParams());
+            }
+
+            if (trackedCount > 0) {
+                LinearLayout rowBtns = new LinearLayout(this);
+                rowBtns.setOrientation(LinearLayout.HORIZONTAL);
+
+                Button oldTabBtn = createStyledButton("Old Files (" + trackedCount + ")", BTN_WARNING_ORANGE, BTN_WARNING_ORANGE_PRESSED, Color.WHITE);
+                oldTabBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                oldTabBtn.setOnClickListener(v -> showHistoryScreen(1));
+                LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+                lp1.rightMargin = dp(6);
+                rowBtns.addView(oldTabBtn, lp1);
+
+                Button newTabBtn = createStyledButton("New Files (" + trackedCount + ")", BTN_ADV_PURPLE, BTN_ADV_PURPLE_PRESSED, Color.WHITE);
+                newTabBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                newTabBtn.setOnClickListener(v -> showHistoryScreen(2));
+                LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+                lp2.leftMargin = dp(6);
+                rowBtns.addView(newTabBtn, lp2);
+
+                cardBox.addView(rowBtns, createMatchWrapParams(0));
+            }
+
+            content.addView(cardBox, createMatchWrapParams(dp(12)));
+        }
+    }
+
+    private void buildHistoryOldFilesTab(LinearLayout content, JSONArray arr) {
+        final Set<String> selectedItemIds = new LinkedHashSet<>();
+        final List<ProcessedRecord> allSelectable = new ArrayList<>();
+        final Map<String, CheckBox> itemCheckBoxes = new HashMap<>();
+
+        TextView info = new TextView(this);
+        info.setText("Original source files grouped by conversion date/batch. Select individual files, entire batches, or all existing originals to delete.");
+        info.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        info.setSingleLine(false);
+        info.setPadding(0, 0, 0, dp(8));
+        content.addView(info);
+
+        Button deleteSelectedBtn = createStyledButton("Delete Selected Old Files (0)", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
+        deleteSelectedBtn.setEnabled(false);
+        content.addView(deleteSelectedBtn, createButtonLayoutParams());
+
+        LinearLayout quickBar = new LinearLayout(this);
+        quickBar.setOrientation(LinearLayout.HORIZONTAL);
+        Button selectAllBtn = createStyledButton("Select All Existing", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
+        LinearLayout.LayoutParams q1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        q1.rightMargin = dp(6);
+        quickBar.addView(selectAllBtn, q1);
+
+        Button clearSelBtn = createStyledButton("Clear Selection", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
+        clearSelBtn.setEnabled(false);
+        LinearLayout.LayoutParams q2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        q2.leftMargin = dp(6);
+        quickBar.addView(clearSelBtn, q2);
+        content.addView(quickBar, createMatchWrapParams(dp(12)));
+
+        final Runnable updateButtons = () -> {
+            deleteSelectedBtn.setEnabled(!selectedItemIds.isEmpty());
+            deleteSelectedBtn.setText("Delete Selected Old Files (" + selectedItemIds.size() + ")");
+            clearSelBtn.setEnabled(!selectedItemIds.isEmpty());
+        };
+
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault());
+        int renderedCount = 0;
+
+        for (int b = 0; b < arr.length(); b++) {
+            JSONObject batch = arr.optJSONObject(b);
+            if (batch == null) continue;
+            JSONArray itemsArr = batch.optJSONArray("items");
+            if (itemsArr == null || itemsArr.length() == 0) continue;
+
+            long time = batch.optLong("time", 0);
+            String preset = batch.optString("preset", "Default");
+            final List<ProcessedRecord> batchExisting = new ArrayList<>();
+            List<ProcessedRecord> batchRecords = new ArrayList<>();
+
+            for (int j = 0; j < itemsArr.length(); j++) {
+                ProcessedRecord rec = ProcessedRecord.fromJson(itemsArr.optJSONObject(j));
+                if (rec.itemId.isEmpty()) {
+                    rec.itemId = b + "_" + j;
+                }
+                if (isOriginalRecordExisting(rec)) {
+                    batchExisting.add(rec);
+                    allSelectable.add(rec);
+                }
+                batchRecords.add(rec);
+            }
+
+            if (batchRecords.isEmpty()) continue;
+            renderedCount++;
+
+            LinearLayout batchHeader = new LinearLayout(this);
+            batchHeader.setOrientation(LinearLayout.HORIZONTAL);
+            batchHeader.setGravity(Gravity.CENTER_VERTICAL);
+            batchHeader.setPadding(dp(10), dp(8), dp(10), dp(8));
+            GradientDrawable hb = new GradientDrawable();
+            hb.setCornerRadius(dp(10));
+            hb.setColor(0xFFE2E8F0);
+            batchHeader.setBackground(hb);
+
+            TextView batchTitle = new TextView(this);
+            batchTitle.setText(sdf.format(new Date(time)) + " • " + preset + "\n" + batchExisting.size() + " existing / " + batchRecords.size() + " total");
+            batchTitle.setTextColor(0xFF0F172A);
+            batchTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            batchTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            batchTitle.setSingleLine(false);
+            batchTitle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f));
+            batchHeader.addView(batchTitle);
+
+            if (!batchExisting.isEmpty()) {
+                Button selBatchBtn = createOutlineButton("Select Batch", BTN_CARD_BORDER, BTN_CARD_BG, BTN_CARD_PRESSED, BTN_CARD_TEXT);
+                selBatchBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                selBatchBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+                selBatchBtn.setOnClickListener(v -> {
+                    boolean allAlreadySelected = true;
+                    for (ProcessedRecord r : batchExisting) {
+                        if (!selectedItemIds.contains(r.itemId)) {
+                            allAlreadySelected = false;
+                            break;
+                        }
+                    }
+                    for (ProcessedRecord r : batchExisting) {
+                        if (allAlreadySelected) selectedItemIds.remove(r.itemId);
+                        else selectedItemIds.add(r.itemId);
+                        CheckBox cb = itemCheckBoxes.get(r.itemId);
+                        if (cb != null) cb.setChecked(!allAlreadySelected);
+                    }
+                    updateButtons.run();
+                });
+                batchHeader.addView(selBatchBtn);
+            }
+            content.addView(batchHeader, createMatchWrapParams(dp(8)));
+
+            for (ProcessedRecord rec : batchRecords) {
+                boolean exists = isOriginalRecordExisting(rec);
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+                GradientDrawable rowBg = new GradientDrawable();
+                rowBg.setCornerRadius(dp(10));
+                rowBg.setColor(exists ? 0xFFFFFBEB : 0xFFF1F5F9);
+                rowBg.setStroke(dp(1), exists ? 0xFFF59E0B : 0xFFCBD5E1);
+                row.setBackground(rowBg);
+
+                CheckBox cb = new CheckBox(this);
+                cb.setEnabled(exists);
+                cb.setChecked(false);
+                if (exists) {
+                    itemCheckBoxes.put(rec.itemId, cb);
+                }
+                row.addView(cb);
+
+                LinearLayout col = new LinearLayout(this);
+                col.setOrientation(LinearLayout.VERTICAL);
+                col.setPadding(dp(8), 0, dp(4), 0);
+                col.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f));
+
+                TextView nameTv = new TextView(this);
+                nameTv.setText(rec.origName + "  (" + formatSizeMb(rec.origSize) + ")");
+                nameTv.setTextColor(exists ? 0xFF0F172A : 0xFF64748B);
+                nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+                nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                nameTv.setSingleLine(false);
+                col.addView(nameTv);
+
+                TextView subTv = new TextView(this);
+                String locText = !rec.origPath.isEmpty() ? rec.origPath : rec.origUri;
+                subTv.setText((exists ? "Original exists: " : "Deleted ✓  (") + locText + (exists ? "" : ")"));
+                subTv.setTextColor(exists ? 0xFF92400E : 0xFF64748B);
+                subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                subTv.setSingleLine(false);
+                col.addView(subTv);
+
+                row.addView(col);
+
+                if (exists) {
+                    final String itemId = rec.itemId;
+                    cb.setOnCheckedChangeListener((bView, checked) -> {
+                        if (checked) selectedItemIds.add(itemId);
+                        else selectedItemIds.remove(itemId);
+                        GradientDrawable updated = new GradientDrawable();
+                        updated.setCornerRadius(dp(10));
+                        updated.setColor(checked ? 0xFFFEE2E2 : 0xFFFFFBEB);
+                        updated.setStroke(dp(1), checked ? BTN_DANGER_RED : 0xFFF59E0B);
+                        row.setBackground(updated);
+                        updateButtons.run();
+                    });
+                    col.setOnClickListener(v -> cb.setChecked(!cb.isChecked()));
+                }
+
+                content.addView(row, createMatchWrapParams(dp(8)));
+            }
+        }
+
+        if (renderedCount == 0) {
+            TextView noItems = new TextView(this);
+            noItems.setText("Older history entries do not list individual files. New compressions will list all original and compressed files here.");
+            noItems.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            noItems.setSingleLine(false);
+            noItems.setPadding(0, dp(12), 0, dp(12));
+            content.addView(noItems);
+        }
+
+        selectAllBtn.setEnabled(!allSelectable.isEmpty());
+        selectAllBtn.setOnClickListener(v -> {
+            for (ProcessedRecord r : allSelectable) {
+                selectedItemIds.add(r.itemId);
+                CheckBox cb = itemCheckBoxes.get(r.itemId);
+                if (cb != null) cb.setChecked(true);
+            }
+            updateButtons.run();
+        });
+
+        clearSelBtn.setOnClickListener(v -> {
+            selectedItemIds.clear();
+            for (CheckBox cb : itemCheckBoxes.values()) {
+                cb.setChecked(false);
+            }
+            updateButtons.run();
+        });
+
+        deleteSelectedBtn.setOnClickListener(v -> {
+            if (selectedItemIds.isEmpty()) return;
+            List<ProcessedRecord> toDelete = new ArrayList<>();
+            for (ProcessedRecord r : allSelectable) {
+                if (selectedItemIds.contains(r.itemId)) toDelete.add(r);
+            }
+            if (toDelete.isEmpty()) return;
+
+            new AlertDialog.Builder(this)
+                    .setTitle("Delete Original Files")
+                    .setMessage("Permanently delete " + toDelete.size() + " selected original file(s)?")
+                    .setPositiveButton("Delete", (d, w) -> deleteOriginalRecordsWithFallback(toDelete, () -> showHistoryScreen(1)))
+                    .setNegativeButton("Cancel", null)
+                    .show();
+        });
+    }
+
+    private void buildHistoryNewFilesTab(LinearLayout content, JSONArray arr) {
+        final Set<String> selectedItemIds = new LinkedHashSet<>();
+        final List<ProcessedRecord> allExistingNew = new ArrayList<>();
+        final Map<String, CheckBox> itemCheckBoxes = new HashMap<>();
+
+        TextView info = new TextView(this);
+        info.setText("Newly compressed files grouped by conversion date/batch. Select files to move them to each original file's folder and replace the original, or delete selected new files.");
+        info.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        info.setSingleLine(false);
+        info.setPadding(0, 0, 0, dp(8));
+        content.addView(info);
+
+        Button moveReplaceBtn = createStyledButton("Move Selected & Replace Originals (0)", BTN_ADV_PURPLE, BTN_ADV_PURPLE_PRESSED, Color.WHITE);
+        moveReplaceBtn.setEnabled(false);
+        content.addView(moveReplaceBtn, createButtonLayoutParams());
+
+        Button deleteNewBtn = createStyledButton("Delete Selected New Files (0)", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
+        deleteNewBtn.setEnabled(false);
+        content.addView(deleteNewBtn, createButtonLayoutParams());
+
+        LinearLayout quickBar = new LinearLayout(this);
+        quickBar.setOrientation(LinearLayout.HORIZONTAL);
+        Button selectAllBtn = createStyledButton("Select All Movable", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
+        LinearLayout.LayoutParams q1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        q1.rightMargin = dp(6);
+        quickBar.addView(selectAllBtn, q1);
+
+        Button clearSelBtn = createStyledButton("Clear Selection", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
+        clearSelBtn.setEnabled(false);
+        LinearLayout.LayoutParams q2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        q2.leftMargin = dp(6);
+        quickBar.addView(clearSelBtn, q2);
+        content.addView(quickBar, createMatchWrapParams(dp(12)));
+
+        final Runnable updateButtons = () -> {
+            int count = selectedItemIds.size();
+            moveReplaceBtn.setEnabled(count > 0);
+            moveReplaceBtn.setText("Move Selected & Replace Originals (" + count + ")");
+            deleteNewBtn.setEnabled(count > 0);
+            deleteNewBtn.setText("Delete Selected New Files (" + count + ")");
+            clearSelBtn.setEnabled(count > 0);
+        };
+
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault());
+        int renderedCount = 0;
+
+        for (int b = 0; b < arr.length(); b++) {
+            JSONObject batch = arr.optJSONObject(b);
+            if (batch == null) continue;
+            JSONArray itemsArr = batch.optJSONArray("items");
+            if (itemsArr == null || itemsArr.length() == 0) continue;
+
+            long time = batch.optLong("time", 0);
+            String preset = batch.optString("preset", "Default");
+            final List<ProcessedRecord> batchMovable = new ArrayList<>();
+            List<ProcessedRecord> batchRecords = new ArrayList<>();
+
+            for (int j = 0; j < itemsArr.length(); j++) {
+                ProcessedRecord rec = ProcessedRecord.fromJson(itemsArr.optJSONObject(j));
+                if (rec.itemId.isEmpty()) {
+                    rec.itemId = b + "_" + j;
+                }
+                if (isNewRecordExisting(rec)) {
+                    allExistingNew.add(rec);
+                    if (canMoveToOriginalFolder(rec) && !rec.movedToOriginal) {
+                        batchMovable.add(rec);
+                    }
+                }
+                batchRecords.add(rec);
+            }
+
+            if (batchRecords.isEmpty()) continue;
+            renderedCount++;
+
+            LinearLayout batchHeader = new LinearLayout(this);
+            batchHeader.setOrientation(LinearLayout.HORIZONTAL);
+            batchHeader.setGravity(Gravity.CENTER_VERTICAL);
+            batchHeader.setPadding(dp(10), dp(8), dp(10), dp(8));
+            GradientDrawable hb = new GradientDrawable();
+            hb.setCornerRadius(dp(10));
+            hb.setColor(0xFFE2E8F0);
+            batchHeader.setBackground(hb);
+
+            TextView batchTitle = new TextView(this);
+            batchTitle.setText(sdf.format(new Date(time)) + " • " + preset + "\n" + batchRecords.size() + " new file(s)");
+            batchTitle.setTextColor(0xFF0F172A);
+            batchTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            batchTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            batchTitle.setSingleLine(false);
+            batchTitle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f));
+            batchHeader.addView(batchTitle);
+
+            if (!batchMovable.isEmpty()) {
+                Button selBatchBtn = createOutlineButton("Select Batch", BTN_CARD_BORDER, BTN_CARD_BG, BTN_CARD_PRESSED, BTN_CARD_TEXT);
+                selBatchBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                selBatchBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+                selBatchBtn.setOnClickListener(v -> {
+                    boolean allAlreadySelected = true;
+                    for (ProcessedRecord r : batchMovable) {
+                        if (!selectedItemIds.contains(r.itemId)) {
+                            allAlreadySelected = false;
+                            break;
+                        }
+                    }
+                    for (ProcessedRecord r : batchMovable) {
+                        if (allAlreadySelected) selectedItemIds.remove(r.itemId);
+                        else selectedItemIds.add(r.itemId);
+                        CheckBox cb = itemCheckBoxes.get(r.itemId);
+                        if (cb != null) cb.setChecked(!allAlreadySelected);
+                    }
+                    updateButtons.run();
+                });
+                batchHeader.addView(selBatchBtn);
+            }
+            content.addView(batchHeader, createMatchWrapParams(dp(8)));
+
+            for (ProcessedRecord rec : batchRecords) {
+                boolean exists = isNewRecordExisting(rec);
+                boolean canMove = exists && canMoveToOriginalFolder(rec);
+
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+                GradientDrawable rowBg = new GradientDrawable();
+                rowBg.setCornerRadius(dp(10));
+                rowBg.setColor(exists ? 0xFFF8FAFC : 0xFFF1F5F9);
+                rowBg.setStroke(dp(1), exists ? 0xFFCBD5E1 : 0xFFE2E8F0);
+                row.setBackground(rowBg);
+
+                CheckBox cb = new CheckBox(this);
+                cb.setEnabled(exists);
+                cb.setChecked(false);
+                if (exists) {
+                    itemCheckBoxes.put(rec.itemId, cb);
+                }
+                row.addView(cb);
+
+                LinearLayout col = new LinearLayout(this);
+                col.setOrientation(LinearLayout.VERTICAL);
+                col.setPadding(dp(8), 0, dp(4), 0);
+                col.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f));
+
+                int savedPct = rec.origSize > 0
+                        ? (int) Math.round(((rec.origSize - rec.newSize) * 100.0) / rec.origSize)
+                        : 0;
+                TextView nameTv = new TextView(this);
+                nameTv.setText(rec.newName + "  (" + formatSizeMb(rec.newSize) + ", -" + savedPct + "%)");
+                nameTv.setTextColor(exists ? 0xFF0F172A : 0xFF64748B);
+                nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+                nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                nameTv.setSingleLine(false);
+                col.addView(nameTv);
+
+                TextView subTv = new TextView(this);
+                String targetLine;
+                if (!exists) {
+                    targetLine = "File no longer at: " + rec.newPath;
+                } else if (rec.movedToOriginal) {
+                    targetLine = "Moved to original location ✓\n" + rec.newPath;
+                } else if (canMove) {
+                    File origParent = new File(rec.origPath).getParentFile();
+                    targetLine = "Current: " + rec.newPath + "\nWill replace into: " + (origParent != null ? origParent.getAbsolutePath() : "");
+                } else {
+                    targetLine = "Current: " + rec.newPath + "\nOriginal folder path unknown (cannot auto-move)";
+                }
+                subTv.setText(targetLine);
+                subTv.setTextColor(rec.movedToOriginal ? 0xFF15803D : 0xFF475569);
+                subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                subTv.setSingleLine(false);
+                col.addView(subTv);
+
+                row.addView(col);
+
+                if (exists) {
+                    final String itemId = rec.itemId;
+                    cb.setOnCheckedChangeListener((bView, checked) -> {
+                        if (checked) selectedItemIds.add(itemId);
+                        else selectedItemIds.remove(itemId);
+                        GradientDrawable updated = new GradientDrawable();
+                        updated.setCornerRadius(dp(10));
+                        updated.setColor(checked ? 0xFFF3E8FF : 0xFFF8FAFC);
+                        updated.setStroke(dp(1), checked ? BTN_ADV_PURPLE : 0xFFCBD5E1);
+                        row.setBackground(updated);
+                        updateButtons.run();
+                    });
+                    col.setOnClickListener(v -> cb.setChecked(!cb.isChecked()));
+                }
+
+                content.addView(row, createMatchWrapParams(dp(8)));
+            }
+        }
+
+        if (renderedCount == 0) {
+            TextView noItems = new TextView(this);
+            noItems.setText("Older history entries do not list individual files. New compressions will list all original and compressed files here.");
+            noItems.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            noItems.setSingleLine(false);
+            noItems.setPadding(0, dp(12), 0, dp(12));
+            content.addView(noItems);
+        }
+
+        List<ProcessedRecord> allMovable = new ArrayList<>();
+        for (ProcessedRecord r : allExistingNew) {
+            if (canMoveToOriginalFolder(r) && !r.movedToOriginal) {
+                allMovable.add(r);
+            }
+        }
+
+        selectAllBtn.setEnabled(!allMovable.isEmpty());
+        selectAllBtn.setOnClickListener(v -> {
+            for (ProcessedRecord r : allMovable) {
+                selectedItemIds.add(r.itemId);
+                CheckBox cb = itemCheckBoxes.get(r.itemId);
+                if (cb != null) cb.setChecked(true);
+            }
+            updateButtons.run();
+        });
+
+        clearSelBtn.setOnClickListener(v -> {
+            selectedItemIds.clear();
+            for (CheckBox cb : itemCheckBoxes.values()) {
+                cb.setChecked(false);
+            }
+            updateButtons.run();
+        });
+
+        moveReplaceBtn.setOnClickListener(v -> {
+            if (selectedItemIds.isEmpty()) return;
+            List<ProcessedRecord> toMove = new ArrayList<>();
+            for (ProcessedRecord r : allExistingNew) {
+                if (selectedItemIds.contains(r.itemId)) toMove.add(r);
+            }
+            if (toMove.isEmpty()) return;
+
+            new AlertDialog.Builder(this)
+                    .setTitle("Move & Replace Originals")
+                    .setMessage("Move " + toMove.size() + " compressed file(s) back to their original folders and delete the original files?")
+                    .setPositiveButton("Move & Replace", (d, w) -> moveNewRecordsToOriginalAndReplace(toMove, () -> showHistoryScreen(2)))
+                    .setNegativeButton("Cancel", null)
+                    .show();
+        });
+
+        deleteNewBtn.setOnClickListener(v -> {
+            if (selectedItemIds.isEmpty()) return;
+            List<ProcessedRecord> toDel = new ArrayList<>();
+            for (ProcessedRecord r : allExistingNew) {
+                if (selectedItemIds.contains(r.itemId)) toDel.add(r);
+            }
+            if (toDel.isEmpty()) return;
+
+            new AlertDialog.Builder(this)
+                    .setTitle("Delete Compressed Files")
+                    .setMessage("Delete " + toDel.size() + " selected compressed file(s)?")
+                    .setPositiveButton("Delete", (d, w) -> {
+                        int count = 0;
+                        for (ProcessedRecord r : toDel) {
+                            if (r.newPath != null && !r.newPath.isEmpty()) {
+                                File nf = new File(r.newPath);
+                                if (nf.exists() && nf.delete()) {
+                                    MediaScannerConnection.scanFile(this, new String[]{nf.getAbsolutePath()}, null, null);
+                                    count++;
+                                }
+                            }
+                        }
+                        Toast.makeText(this, "Deleted " + count + " compressed file(s).", Toast.LENGTH_SHORT).show();
+                        showHistoryScreen(2);
+                    })
+                    .setNegativeButton("Cancel", null)
+                    .show();
+        });
     }
 
     // --- SCREEN 7: BACKUP / RESTORE SETTINGS (SEPARATE WINDOW) ---
@@ -2080,7 +2695,18 @@ public class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
 
         if (requestCode == REQ_TRASH) {
-            openPendingDestination();
+            if (resultCode == RESULT_OK && pendingTrashRecords != null) {
+                Set<String> deletedIds = new HashSet<>();
+                for (ProcessedRecord r : pendingTrashRecords) {
+                    deletedIds.add(r.itemId);
+                }
+                markHistoryOriginalsDeleted(deletedIds);
+                Toast.makeText(this, "Original file(s) moved to trash.", Toast.LENGTH_SHORT).show();
+            }
+            Runnable cb = pendingTrashCompleteCallback;
+            pendingTrashRecords = null;
+            pendingTrashCompleteCallback = null;
+            if (cb != null) cb.run();
             return;
         }
 
@@ -2130,20 +2756,158 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void showCompressionProgressScreen(String presetName, int totalFiles) {
+        isOnLauncherScreen = false;
+        setTitle("Compressing Media");
+        currentBackAction = () -> Toast.makeText(this, "Compression in progress. Please wait...", Toast.LENGTH_SHORT).show();
+
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(20), dp(24), dp(20), dp(24));
+
+        TextView title = new TextView(this);
+        title.setText("Compressing Media...");
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setPadding(0, 0, 0, dp(4));
+        root.addView(title);
+
+        TextView sub = new TextView(this);
+        sub.setText("Preset: " + presetName + "  •  " + totalFiles + " file(s)");
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        sub.setPadding(0, 0, 0, dp(18));
+        root.addView(sub);
+
+        // Card 1: Current File Progress
+        LinearLayout fileCard = new LinearLayout(this);
+        fileCard.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable fBg = new GradientDrawable();
+        fBg.setCornerRadius(dp(12));
+        fBg.setColor(0xFFF8FAFC);
+        fBg.setStroke(dp(1), 0xFFCBD5E1);
+        fileCard.setBackground(fBg);
+        fileCard.setPadding(dp(14), dp(14), dp(14), dp(14));
+
+        progressFileTitleView = new TextView(this);
+        progressFileTitleView.setText("Preparing file 1 of " + totalFiles + "...");
+        progressFileTitleView.setTextColor(0xFF0F172A);
+        progressFileTitleView.setTypeface(Typeface.DEFAULT_BOLD);
+        progressFileTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        progressFileTitleView.setSingleLine(false);
+        fileCard.addView(progressFileTitleView);
+
+        progressFileStageView = new TextView(this);
+        progressFileStageView.setText("Starting...");
+        progressFileStageView.setTextColor(0xFF334155);
+        progressFileStageView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        progressFileStageView.setPadding(0, dp(4), 0, dp(8));
+        fileCard.addView(progressFileStageView);
+
+        progressFileBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressFileBar.setMax(1000);
+        progressFileBar.setProgress(0);
+        progressFileBar.setProgressTintList(ColorStateList.valueOf(BTN_PRIMARY_BLUE));
+        fileCard.addView(progressFileBar, createMatchWrapParams(0));
+
+        root.addView(fileCard, createMatchWrapParams(dp(16)));
+
+        // Card 2: Total Batch Progress & ETA
+        LinearLayout totalCard = new LinearLayout(this);
+        totalCard.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable tBg = new GradientDrawable();
+        tBg.setCornerRadius(dp(12));
+        tBg.setColor(0xFFF0FDF4);
+        tBg.setStroke(dp(1), 0xFF86EFAC);
+        totalCard.setBackground(tBg);
+        totalCard.setPadding(dp(14), dp(14), dp(14), dp(14));
+
+        progressTotalLabelView = new TextView(this);
+        progressTotalLabelView.setText("Total Progress: 0%  (0 / " + totalFiles + " files)");
+        progressTotalLabelView.setTextColor(0xFF0F172A);
+        progressTotalLabelView.setTypeface(Typeface.DEFAULT_BOLD);
+        progressTotalLabelView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        totalCard.addView(progressTotalLabelView);
+
+        progressTotalBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressTotalBar.setMax(1000);
+        progressTotalBar.setProgress(0);
+        progressTotalBar.setProgressTintList(ColorStateList.valueOf(BTN_SUCCESS_GREEN));
+        LinearLayout.LayoutParams tBarLp = createMatchWrapParams(dp(8));
+        tBarLp.topMargin = dp(8);
+        totalCard.addView(progressTotalBar, tBarLp);
+
+        progressEtaView = new TextView(this);
+        progressEtaView.setText("Elapsed: 0s  •  Estimating time remaining...");
+        progressEtaView.setTextColor(0xFF166534);
+        progressEtaView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        progressEtaView.setTypeface(Typeface.DEFAULT_BOLD);
+        progressEtaView.setSingleLine(false);
+        totalCard.addView(progressEtaView);
+
+        root.addView(totalCard, createMatchWrapParams(dp(12)));
+
+        scroll.addView(root);
+        outer.addView(scroll);
+        setContentView(outer);
+    }
+
+    private long queryMediaItemSize(MediaItem item) {
+        if (item.sourceFile != null && item.sourceFile.exists()) {
+            return item.sourceFile.length();
+        }
+        if (item.uri != null) {
+            try (Cursor c = getContentResolver().query(item.uri, new String[]{OpenableColumns.SIZE}, null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                    int idx = c.getColumnIndex(OpenableColumns.SIZE);
+                    if (idx >= 0) {
+                        long sz = c.getLong(idx);
+                        if (sz > 0) return sz;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            String real = getRealPathFromURI(item.uri);
+            if (real != null) {
+                File f = new File(real);
+                if (f.exists()) return f.length();
+            }
+        }
+        return 0;
+    }
+
+    private String formatDurationShort(long millis) {
+        if (millis < 0) millis = 0;
+        long totalSec = millis / 1000L;
+        long hrs = totalSec / 3600L;
+        long mins = (totalSec % 3600L) / 60L;
+        long secs = totalSec % 60L;
+        if (hrs > 0) {
+            return String.format(Locale.US, "%dh %02dm", hrs, mins);
+        }
+        if (mins > 0) {
+            return String.format(Locale.US, "%dm %02ds", mins, secs);
+        }
+        return secs + "s";
+    }
+
+    private String formatSizeMb(long bytes) {
+        return String.format(Locale.getDefault(), "%.2f MB", bytes / (1024.0 * 1024.0));
+    }
+
     private void startCompression(List<MediaItem> items, Preset presetUsed, boolean finishAfter) {
         if (isProcessing) return;
         isProcessing = true;
 
         final Preset preset = presetUsed != null ? presetUsed.copy() : Preset.createBalancedDefault();
         final File saveBaseDir = ensureSaveBaseDir();
+        final int totalFiles = items.size();
 
-        progressDialog = new ProgressDialog(this);
-        progressDialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
-        progressDialog.setTitle("Super Compressor");
-        progressDialog.setMessage("Preparing files...");
-        progressDialog.setMax(100);
-        progressDialog.setCancelable(false);
-        progressDialog.show();
+        showCompressionProgressScreen(preset.name, totalFiles);
 
         notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -2159,47 +2923,152 @@ public class MainActivity extends Activity {
         }
 
         notificationBuilder.setContentTitle("Super Compressor")
-                .setContentText("Preparing files...")
+                .setContentText("Preparing " + totalFiles + " file(s)...")
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
                 .setOngoing(true)
-                .setProgress(100, 0, true);
+                .setProgress(1000, 0, false);
         notificationManager.notify(NOTIFY_ID, notificationBuilder.build());
 
+        final long batchStartMs = System.currentTimeMillis();
+        final double[] maxTotalFractionSeen = new double[]{0.0};
+        final int[] completedFilesHolder = new int[]{0};
+        final double[] currentFileFracHolder = new double[]{0.0};
+        final boolean[] currentFileIndetHolder = new boolean[]{false};
+        final String[] currentFileTitleHolder = new String[]{"Preparing..."};
+        final String[] currentFileStageHolder = new String[]{"Starting..."};
+        final double[] totalWeightHolder = new double[]{Math.max(1, totalFiles)};
+        final double[] completedWeightHolder = new double[]{0.0};
+        final double[] currentWeightHolder = new double[]{1.0};
+        final long[] lastUiPushMs = new long[]{0L};
+
+        final Handler uiHandler = new Handler(Looper.getMainLooper());
+        final Runnable pushUiSnapshot = () -> {
+            if (!isProcessing || isFinishing() || isDestroyed()) return;
+            double totalFrac = (completedWeightHolder[0] + currentFileFracHolder[0] * currentWeightHolder[0]) / totalWeightHolder[0];
+            if (totalFrac < maxTotalFractionSeen[0]) {
+                totalFrac = maxTotalFractionSeen[0];
+            }
+            if (totalFrac > 1.0) totalFrac = 1.0;
+            maxTotalFractionSeen[0] = totalFrac;
+
+            int filePermille = (int) Math.round(Math.max(0.0, Math.min(1.0, currentFileFracHolder[0])) * 1000.0);
+            int totalPermille = (int) Math.round(totalFrac * 1000.0);
+            int totalPct = (int) Math.round(totalFrac * 100.0);
+
+            long elapsedMs = System.currentTimeMillis() - batchStartMs;
+            String etaPart;
+            if ((totalFrac >= 0.02 && elapsedMs >= 1500) || completedFilesHolder[0] >= 1) {
+                if (totalFrac > 0.005) {
+                    long remMs = (long) (elapsedMs * ((1.0 - totalFrac) / totalFrac));
+                    etaPart = "Est. remaining: ~" + formatDurationShort(remMs);
+                } else {
+                    etaPart = "Estimating time remaining...";
+                }
+            } else {
+                etaPart = "Estimating time remaining...";
+            }
+
+            if (progressFileTitleView != null) {
+                progressFileTitleView.setText(currentFileTitleHolder[0]);
+            }
+            if (progressFileStageView != null) {
+                progressFileStageView.setText(currentFileStageHolder[0]);
+            }
+            if (progressFileBar != null) {
+                progressFileBar.setIndeterminate(currentFileIndetHolder[0]);
+                if (!currentFileIndetHolder[0]) {
+                    progressFileBar.setProgress(filePermille);
+                }
+            }
+            if (progressTotalLabelView != null) {
+                progressTotalLabelView.setText("Total Progress: " + totalPct + "%  (" + completedFilesHolder[0] + " / " + totalFiles + " files)");
+            }
+            if (progressTotalBar != null) {
+                progressTotalBar.setProgress(totalPermille);
+            }
+            if (progressEtaView != null) {
+                progressEtaView.setText("Elapsed: " + formatDurationShort(elapsedMs) + "  •  " + etaPart);
+            }
+
+            if (notificationManager != null && notificationBuilder != null) {
+                notificationBuilder
+                        .setContentTitle("Super Compressor (" + totalPct + "%)")
+                        .setContentText(currentFileStageHolder[0] + " • " + etaPart)
+                        .setProgress(1000, totalPermille, false);
+                notificationManager.notify(NOTIFY_ID, notificationBuilder.build());
+            }
+        };
+
+        final Runnable etaTicker = new Runnable() {
+            @Override
+            public void run() {
+                if (!isProcessing || isFinishing() || isDestroyed()) return;
+                pushUiSnapshot.run();
+                uiHandler.postDelayed(this, 1000L);
+            }
+        };
+        uiHandler.postDelayed(etaTicker, 1000L);
+
         new Thread(() -> {
+            // Compute per-file weights accurately on background thread
+            long[] itemWeights = new long[totalFiles];
+            long knownSum = 0;
+            int knownCount = 0;
+            for (int i = 0; i < totalFiles; i++) {
+                long sz = queryMediaItemSize(items.get(i));
+                itemWeights[i] = sz;
+                if (sz > 0) {
+                    knownSum += sz;
+                    knownCount++;
+                }
+            }
+            long fallbackWeight = knownCount > 0 ? Math.max(1024L, knownSum / knownCount) : (1024L * 1024L);
+            double sumWeights = 0.0;
+            for (int i = 0; i < totalFiles; i++) {
+                if (itemWeights[i] <= 0) itemWeights[i] = fallbackWeight;
+                sumWeights += itemWeights[i];
+            }
+            totalWeightHolder[0] = Math.max(1.0, sumWeights);
+
             boolean hasError = false;
-            ArrayList<MediaItem> successfulItems = new ArrayList<>();
+            final ArrayList<ProcessedRecord> createdRecords = new ArrayList<>();
             Set<String> destinationPaths = new LinkedHashSet<>();
-            int totalFiles = items.size();
             long totalOriginalBytes = 0;
             long totalOutputBytes = 0;
+            final String batchId = "batch_" + batchStartMs;
 
             for (int i = 0; i < totalFiles; i++) {
-                MediaItem item = items.get(i);
-                int currentFileNum = i + 1;
+                final MediaItem item = items.get(i);
+                final int currentFileNum = i + 1;
+                final double thisWeight = itemWeights[i];
+                final String origName = item.displayName != null ? item.displayName : getFileName(item.uri);
+                final String ext = getExtensionLower(origName);
 
-                String origName = item.displayName != null ? item.displayName : getFileName(item.uri);
-                String ext = getExtensionLower(origName);
+                currentWeightHolder[0] = thisWeight;
+                currentFileTitleHolder[0] = "File " + currentFileNum + " of " + totalFiles + ": " + origName;
+                currentFileFracHolder[0] = 0.0;
+                currentFileIndetHolder[0] = false;
+                currentFileStageHolder[0] = "Preparing...";
+                uiHandler.post(pushUiSnapshot);
 
                 File inputFile;
                 boolean deleteTempInputAfter = false;
+                String resolvedOrigPath = item.sourceFile != null
+                        ? item.sourceFile.getAbsolutePath()
+                        : getRealPathFromURI(item.uri);
 
                 if (item.sourceFile != null && item.sourceFile.exists()) {
                     inputFile = item.sourceFile;
                 } else {
-                    runOnUiThread(() -> {
-                        if (!isFinishing() && !isDestroyed() && progressDialog != null) {
-                            progressDialog.setIndeterminate(false);
-                            progressDialog.setProgress(0);
-                            progressDialog.setMessage("Copying file " + currentFileNum + " of " + totalFiles + "...");
-                        }
-                        notificationBuilder.setContentText("Copying file " + currentFileNum + " of " + totalFiles + "...")
-                                .setProgress(100, 0, true);
-                        notificationManager.notify(NOTIFY_ID, notificationBuilder.build());
-                    });
+                    currentFileStageHolder[0] = "Copying file to cache...";
+                    currentFileIndetHolder[0] = true;
+                    uiHandler.post(pushUiSnapshot);
 
                     String inputPath = copyToCache(item.uri, ext);
                     if (inputPath == null) {
                         hasError = true;
+                        completedWeightHolder[0] += thisWeight;
+                        completedFilesHolder[0] = currentFileNum;
                         continue;
                     }
                     inputFile = new File(inputPath);
@@ -2223,9 +3092,22 @@ public class MainActivity extends Activity {
                     outDir.mkdirs();
                 }
 
-                long outputBytes;
+                final double baseFileFrac = deleteTempInputAfter ? 0.10 : 0.0;
+                final ProgressCallback fileReporter = (rawFrac, stage, indeterminate) -> {
+                    double mapped = baseFileFrac + (Math.max(0.0, Math.min(1.0, rawFrac)) * (1.0 - baseFileFrac));
+                    currentFileFracHolder[0] = mapped;
+                    currentFileStageHolder[0] = stage;
+                    currentFileIndetHolder[0] = indeterminate;
+                    long now = System.currentTimeMillis();
+                    if (now - lastUiPushMs[0] >= 200 || rawFrac <= 0.0 || rawFrac >= 0.99) {
+                        lastUiPushMs[0] = now;
+                        uiHandler.post(pushUiSnapshot);
+                    }
+                };
+
+                File outFile;
                 if (item.mediaType == MediaType.VIDEO) {
-                    outputBytes = compressVideoWithGuard(
+                    outFile = compressVideoWithGuard(
                             inputFile,
                             originalSize,
                             outDir,
@@ -2235,10 +3117,11 @@ public class MainActivity extends Activity {
                             currentFileNum,
                             totalFiles,
                             saveBaseDir,
-                            preset
+                            preset,
+                            fileReporter
                     );
                 } else {
-                    outputBytes = compressImageWithPreset(
+                    outFile = compressImageWithPreset(
                             inputFile,
                             originalSize,
                             outDir,
@@ -2248,12 +3131,26 @@ public class MainActivity extends Activity {
                             currentFileNum,
                             totalFiles,
                             saveBaseDir,
-                            preset
+                            preset,
+                            fileReporter
                     );
                 }
 
-                if (outputBytes > 0) {
-                    successfulItems.add(item);
+                if (outFile != null && outFile.exists() && outFile.length() > 0) {
+                    long outputBytes = outFile.length();
+                    ProcessedRecord rec = new ProcessedRecord();
+                    rec.itemId = batchId + "_" + createdRecords.size();
+                    rec.origName = origName;
+                    rec.origPath = resolvedOrigPath != null ? resolvedOrigPath : "";
+                    rec.origUri = item.uri != null ? item.uri.toString() : "";
+                    rec.origSize = originalSize;
+                    rec.origDeleted = false;
+                    rec.newName = outFile.getName();
+                    rec.newPath = outFile.getAbsolutePath();
+                    rec.newSize = outputBytes;
+                    rec.movedToOriginal = false;
+                    createdRecords.add(rec);
+
                     destinationPaths.add(outDir.getAbsolutePath());
                     totalOriginalBytes += originalSize;
                     totalOutputBytes += outputBytes;
@@ -2264,50 +3161,186 @@ public class MainActivity extends Activity {
                 if (deleteTempInputAfter) {
                     inputFile.delete();
                 }
+
+                completedWeightHolder[0] += thisWeight;
+                completedFilesHolder[0] = currentFileNum;
+                currentFileFracHolder[0] = 1.0;
+                currentFileIndetHolder[0] = false;
+                currentFileStageHolder[0] = "Finished " + origName;
+                uiHandler.post(pushUiSnapshot);
             }
 
             final File targetOpenDir = destinationPaths.size() == 1
                     ? new File(destinationPaths.iterator().next())
                     : saveBaseDir;
 
-            if (!successfulItems.isEmpty()) {
+            if (!createdRecords.isEmpty()) {
                 recordHistoryEntry(
+                        batchId,
+                        batchStartMs,
                         preset.name,
-                        successfulItems.size(),
+                        createdRecords.size(),
                         totalFiles,
                         totalOriginalBytes,
                         totalOutputBytes,
-                        targetOpenDir.getAbsolutePath()
+                        targetOpenDir.getAbsolutePath(),
+                        createdRecords
                 );
             }
 
             final boolean finalError = hasError;
+            final long finalOrigBytes = totalOriginalBytes;
+            final long finalOutBytes = totalOutputBytes;
 
             runOnUiThread(() -> {
                 isProcessing = false;
-                if (!isFinishing() && !isDestroyed() && progressDialog != null && progressDialog.isShowing()) {
-                    progressDialog.dismiss();
-                }
+                uiHandler.removeCallbacks(etaTicker);
                 if (notificationManager != null) {
                     notificationManager.cancel(NOTIFY_ID);
                 }
 
-                if (finalError) {
-                    Toast.makeText(this, "Completed with errors. Check error_log.txt", Toast.LENGTH_LONG).show();
-                } else {
-                    Toast.makeText(this, "Success! Saved to " + formatRelativePathForDisplay(targetOpenDir), Toast.LENGTH_SHORT).show();
+                if (createdRecords.isEmpty()) {
+                    Toast.makeText(this, "No files succeeded. Check error_log.txt", Toast.LENGTH_LONG).show();
+                    if (finishAfter) {
+                        finish();
+                    } else {
+                        buildLauncherMenu();
+                    }
+                    return;
                 }
 
-                pendingDestinationDir = targetOpenDir;
-                pendingFinishAfterOpen = finishAfter;
-
-                if (!successfulItems.isEmpty()) {
-                    promptDeleteOrTrashOriginals(successfulItems);
-                } else {
-                    openPendingDestination();
-                }
+                showCompletionScreen(
+                        createdRecords,
+                        totalFiles,
+                        finalOrigBytes,
+                        finalOutBytes,
+                        targetOpenDir,
+                        finalError,
+                        finishAfter
+                );
             });
         }).start();
+    }
+
+    // --- SCREEN 9: COMPRESSION COMPLETE (NO FLASH CLOSE) ---
+    private void showCompletionScreen(
+            List<ProcessedRecord> records,
+            int totalAttempted,
+            long totalOrigBytes,
+            long totalOutBytes,
+            File targetOpenDir,
+            boolean hadError,
+            boolean finishOnDone
+    ) {
+        Runnable onDone = finishOnDone ? this::finish : this::buildLauncherMenu;
+        LinearLayout content = new LinearLayout(this);
+        LinearLayout screen = createSubScreenBase("Compression Complete", onDone, content);
+
+        int savedPct = totalOrigBytes > 0
+                ? (int) Math.round(((totalOrigBytes - totalOutBytes) * 100.0) / totalOrigBytes)
+                : 0;
+
+        LinearLayout summaryCard = new LinearLayout(this);
+        summaryCard.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable sBg = new GradientDrawable();
+        sBg.setCornerRadius(dp(12));
+        sBg.setColor(hadError ? 0xFFFFFBEB : 0xFFF0FDF4);
+        sBg.setStroke(dp(1), hadError ? 0xFFF59E0B : BTN_SUCCESS_GREEN);
+        summaryCard.setBackground(sBg);
+        summaryCard.setPadding(dp(14), dp(14), dp(14), dp(14));
+
+        TextView summaryTv = new TextView(this);
+        summaryTv.setText(String.format(
+                Locale.getDefault(),
+                "%s\nCompressed: %d of %d file(s)\nSize: %s → %s (%d%% saved)\nSaved to: %s",
+                hadError ? "Completed with some errors (check error_log.txt)" : "All files compressed successfully!",
+                records.size(),
+                totalAttempted,
+                formatSizeMb(totalOrigBytes),
+                formatSizeMb(totalOutBytes),
+                savedPct,
+                formatRelativePathForDisplay(targetOpenDir)
+        ));
+        summaryTv.setTextColor(0xFF0F172A);
+        summaryTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        summaryTv.setSingleLine(false);
+        summaryCard.addView(summaryTv);
+        content.addView(summaryCard, createMatchWrapParams(dp(16)));
+
+        int existingOrigCount = 0;
+        int movableNewCount = 0;
+        for (ProcessedRecord r : records) {
+            if (isOriginalRecordExisting(r)) existingOrigCount++;
+            if (isNewRecordExisting(r) && canMoveToOriginalFolder(r) && !r.movedToOriginal) movableNewCount++;
+        }
+
+        Button deleteOrigBtn = createStyledButton(
+                existingOrigCount > 0
+                        ? "Delete Original Files (" + existingOrigCount + ")"
+                        : "Originals Deleted ✓",
+                BTN_DANGER_RED,
+                BTN_DANGER_RED_PRESSED,
+                Color.WHITE
+        );
+        deleteOrigBtn.setEnabled(existingOrigCount > 0);
+        deleteOrigBtn.setOnClickListener(v -> {
+            List<ProcessedRecord> existingList = new ArrayList<>();
+            for (ProcessedRecord r : records) {
+                if (isOriginalRecordExisting(r)) existingList.add(r);
+            }
+            if (existingList.isEmpty()) return;
+            new AlertDialog.Builder(this)
+                    .setTitle("Delete Original Files")
+                    .setMessage("Delete " + existingList.size() + " original file(s)? Your compressed files are safely saved.")
+                    .setPositiveButton("Delete", (d, w) -> deleteOriginalRecordsWithFallback(existingList, () ->
+                            showCompletionScreen(records, totalAttempted, totalOrigBytes, totalOutBytes, targetOpenDir, hadError, finishOnDone)
+                    ))
+                    .setNegativeButton("Keep", null)
+                    .show();
+        });
+        content.addView(deleteOrigBtn, createButtonLayoutParams());
+
+        Button moveReplaceBtn = createStyledButton(
+                movableNewCount > 0
+                        ? "Move New to Original Location & Replace (" + movableNewCount + ")"
+                        : "Moved to Original Location ✓",
+                BTN_ADV_PURPLE,
+                BTN_ADV_PURPLE_PRESSED,
+                Color.WHITE
+        );
+        moveReplaceBtn.setEnabled(movableNewCount > 0);
+        moveReplaceBtn.setOnClickListener(v -> {
+            List<ProcessedRecord> movableList = new ArrayList<>();
+            for (ProcessedRecord r : records) {
+                if (isNewRecordExisting(r) && canMoveToOriginalFolder(r) && !r.movedToOriginal) {
+                    movableList.add(r);
+                }
+            }
+            if (movableList.isEmpty()) return;
+            new AlertDialog.Builder(this)
+                    .setTitle("Move & Replace Originals")
+                    .setMessage("Move " + movableList.size() + " new compressed file(s) to their original folder(s) and replace the originals?")
+                    .setPositiveButton("Move & Replace", (d, w) -> moveNewRecordsToOriginalAndReplace(movableList, () ->
+                            showCompletionScreen(records, totalAttempted, totalOrigBytes, totalOutBytes, targetOpenDir, hadError, finishOnDone)
+                    ))
+                    .setNegativeButton("Cancel", null)
+                    .show();
+        });
+        content.addView(moveReplaceBtn, createButtonLayoutParams());
+
+        Button openFolderBtn = createStyledButton("Open Save Folder", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
+        openFolderBtn.setOnClickListener(v -> openFolder(targetOpenDir, false));
+        content.addView(openFolderBtn, createButtonLayoutParams());
+
+        Button historyBtn = createStyledButton("Manage Files in History", BTN_BASIC_INDIGO, BTN_BASIC_INDIGO_PRESSED, Color.WHITE);
+        historyBtn.setOnClickListener(v -> showHistoryScreen(1));
+        content.addView(historyBtn, createButtonLayoutParams());
+
+        Button doneBtn = createStyledButton("Done", BTN_PRIMARY_BLUE, BTN_PRIMARY_BLUE_PRESSED, Color.WHITE);
+        doneBtn.setOnClickListener(v -> onDone.run());
+        content.addView(doneBtn, createButtonLayoutParams());
+
+        setContentView(screen);
     }
 
     private String buildScaleFilter(int maxSide) {
@@ -2315,7 +3348,7 @@ public class MainActivity extends Activity {
         return " -vf \"scale='if(gte(iw,ih),min(" + maxSide + ",iw),-2)':'if(lt(iw,ih),min(" + maxSide + ",ih),-2)'\"";
     }
 
-    private long compressImageWithPreset(
+    private File compressImageWithPreset(
             File inputFile,
             long originalSize,
             File outDir,
@@ -2325,7 +3358,8 @@ public class MainActivity extends Activity {
             int currentFileNum,
             int totalFiles,
             File logDir,
-            Preset preset
+            Preset preset,
+            ProgressCallback reporter
     ) {
         String fmt = preset.imageFormat != null ? preset.imageFormat : IMG_FMT_WEBP_JPG;
         String scaleArg = buildScaleFilter(preset.imageMaxRes);
@@ -2349,29 +3383,23 @@ public class MainActivity extends Activity {
                 + scaleArg + " " + codecArgs + " \""
                 + escapeQuotes(tempImg.getAbsolutePath()) + "\"";
 
-        FFmpegKitConfig.enableStatisticsCallback(statistics -> runOnUiThread(() -> {
-            if (!isFinishing() && !isDestroyed() && progressDialog != null) {
-                progressDialog.setIndeterminate(true);
-                progressDialog.setMessage("Compressing image " + currentFileNum + " of " + totalFiles + "...");
+        if (reporter != null) {
+            reporter.onUpdate(0.2, "Compressing image " + currentFileNum + " of " + totalFiles + "...", true);
+        }
+
+        FFmpegKitConfig.enableStatisticsCallback(statistics -> {
+            if (reporter != null) {
+                reporter.onUpdate(0.6, "Compressing image " + currentFileNum + " of " + totalFiles + "...", true);
             }
-            notificationBuilder.setContentText("Compressing image " + currentFileNum + " of " + totalFiles + "...")
-                    .setProgress(100, 0, true);
-            notificationManager.notify(NOTIFY_ID, notificationBuilder.build());
-        }));
+        });
 
         FFmpegSession session = FFmpegKit.execute(cmd);
         FFmpegKitConfig.enableStatisticsCallback(null);
 
-        runOnUiThread(() -> {
-            if (!isFinishing() && !isDestroyed() && progressDialog != null) {
-                progressDialog.setIndeterminate(false);
-            }
-        });
-
         if (!ReturnCode.isSuccess(session.getReturnCode()) || !tempImg.exists() || tempImg.length() == 0) {
             tempImg.delete();
             appendErrorLog(logDir, origName, session != null ? session.getLogsAsString() : "Image compression failed");
-            return -1;
+            return null;
         }
 
         long outSize = tempImg.length();
@@ -2381,9 +3409,9 @@ public class MainActivity extends Activity {
             String keepExt = (origExt != null && !origExt.isEmpty()) ? origExt : ".jpg";
             File keepDest = getUniqueOutputFile(outDir, baseName, keepExt);
             if (copyFile(inputFile, keepDest)) {
-                return keepDest.length();
+                return keepDest;
             }
-            return -1;
+            return null;
         }
 
         File finalOut;
@@ -2401,12 +3429,12 @@ public class MainActivity extends Activity {
         if (!moved) {
             tempImg.delete();
             appendErrorLog(logDir, origName, "Failed to finalize image output " + finalOut.getName());
-            return -1;
+            return null;
         }
-        return finalOut.length();
+        return finalOut;
     }
 
-    private long compressVideoWithGuard(
+    private File compressVideoWithGuard(
             File inputFile,
             long originalSize,
             File outDir,
@@ -2416,10 +3444,15 @@ public class MainActivity extends Activity {
             int currentFileNum,
             int totalFiles,
             File logDir,
-            Preset preset
+            Preset preset,
+            ProgressCallback reporter
     ) {
         long totalDurationMs = 0;
         long sourceVideoBitrate = 0;
+
+        if (reporter != null) {
+            reporter.onUpdate(0.02, "Inspecting video " + currentFileNum + " of " + totalFiles + "...", true);
+        }
 
         MediaInformationSession infoSession = FFprobeKit.getMediaInformation(inputFile.getAbsolutePath());
         if (infoSession != null && infoSession.getMediaInformation() != null) {
@@ -2466,33 +3499,18 @@ public class MainActivity extends Activity {
         File tempMp4 = new File(outDir, ".tmp_vid_" + System.currentTimeMillis() + ".mp4");
 
         final long finalDuration = totalDurationMs;
+        final double[] maxVidFrac = new double[]{0.02};
         FFmpegKitConfig.enableStatisticsCallback(statistics -> {
+            if (reporter == null) return;
             if (finalDuration > 0) {
-                int percent = (int) (((float) statistics.getTime() / finalDuration) * 100);
-                if (percent > 100) percent = 100;
-                if (percent < 0) percent = 0;
-                final int p = percent;
-
-                runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed() && progressDialog != null) {
-                        progressDialog.setIndeterminate(false);
-                        progressDialog.setProgress(p);
-                        progressDialog.setMessage("Compressing video " + currentFileNum + " of " + totalFiles + " (" + p + "%)");
-                    }
-                    notificationBuilder.setContentText("Compressing video " + currentFileNum + " of " + totalFiles + " (" + p + "%)")
-                            .setProgress(100, p, false);
-                    notificationManager.notify(NOTIFY_ID, notificationBuilder.build());
-                });
+                double frac = ((double) statistics.getTime()) / (double) finalDuration;
+                if (frac < maxVidFrac[0]) frac = maxVidFrac[0];
+                if (frac > 0.98) frac = 0.98;
+                maxVidFrac[0] = frac;
+                int pct = (int) Math.round(frac * 100.0);
+                reporter.onUpdate(frac, "Compressing video " + currentFileNum + " of " + totalFiles + " (" + pct + "%)", false);
             } else {
-                runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed() && progressDialog != null) {
-                        progressDialog.setIndeterminate(true);
-                        progressDialog.setMessage("Compressing video " + currentFileNum + " of " + totalFiles + "...");
-                    }
-                    notificationBuilder.setContentText("Compressing video " + currentFileNum + " of " + totalFiles + "...")
-                            .setProgress(100, 0, true);
-                    notificationManager.notify(NOTIFY_ID, notificationBuilder.build());
-                });
+                reporter.onUpdate(0.5, "Compressing video " + currentFileNum + " of " + totalFiles + "...", true);
             }
         });
 
@@ -2504,6 +3522,7 @@ public class MainActivity extends Activity {
 
         if (!ReturnCode.isSuccess(session.getReturnCode()) && AUDIO_COPY.equals(preset.audioMode)) {
             tempMp4.delete();
+            maxVidFrac[0] = 0.02;
             String audioFallbackCmd = "-y -fflags +genpts -i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
                     + scaleArg + " -c:v " + codec + " -b:v " + bitrateArg + " -c:a aac -b:a 128k \""
                     + escapeQuotes(tempMp4.getAbsolutePath()) + "\"";
@@ -2512,16 +3531,10 @@ public class MainActivity extends Activity {
 
         FFmpegKitConfig.enableStatisticsCallback(null);
 
-        runOnUiThread(() -> {
-            if (!isFinishing() && !isDestroyed() && progressDialog != null) {
-                progressDialog.setIndeterminate(false);
-            }
-        });
-
         if (!ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) {
             tempMp4.delete();
             appendErrorLog(logDir, origName, session != null ? session.getLogsAsString() : "Video compression failed");
-            return -1;
+            return null;
         }
 
         if (originalSize > 0 && tempMp4.length() >= originalSize) {
@@ -2529,9 +3542,9 @@ public class MainActivity extends Activity {
             String keepExt = (origExt != null && !origExt.isEmpty()) ? origExt : ".mp4";
             File keepDest = getUniqueOutputFile(outDir, baseName, keepExt);
             if (copyFile(inputFile, keepDest)) {
-                return keepDest.length();
+                return keepDest;
             }
-            return -1;
+            return null;
         }
 
         File finalOut = getUniqueOutputFile(outDir, baseName, ".mp4");
@@ -2539,25 +3552,40 @@ public class MainActivity extends Activity {
         if (!moved) {
             tempMp4.delete();
             appendErrorLog(logDir, origName, "Failed to finalize output " + finalOut.getName());
-            return -1;
+            return null;
         }
-        return finalOut.length();
+        return finalOut;
+    }
+
+    private JSONArray loadHistoryArray() {
+        try {
+            return new JSONArray(prefs().getString(KEY_HISTORY, "[]"));
+        } catch (Exception e) {
+            return new JSONArray();
+        }
+    }
+
+    private void saveHistoryArray(JSONArray arr) {
+        prefs().edit().putString(KEY_HISTORY, arr.toString()).apply();
     }
 
     private void recordHistoryEntry(
+            String batchId,
+            long timeMs,
             String presetName,
             int succeeded,
             int total,
             long origBytes,
             long outBytes,
-            String destPath
+            String destPath,
+            List<ProcessedRecord> records
     ) {
         try {
-            String raw = prefs().getString(KEY_HISTORY, "[]");
-            JSONArray arr = new JSONArray(raw);
+            JSONArray arr = loadHistoryArray();
 
             JSONObject entry = new JSONObject();
-            entry.put("time", System.currentTimeMillis());
+            entry.put("id", batchId);
+            entry.put("time", timeMs);
             entry.put("preset", presetName);
             entry.put("succeeded", succeeded);
             entry.put("total", total);
@@ -2565,14 +3593,245 @@ public class MainActivity extends Activity {
             entry.put("outBytes", outBytes);
             entry.put("destPath", destPath);
 
+            JSONArray itemsJson = new JSONArray();
+            if (records != null) {
+                for (ProcessedRecord r : records) {
+                    itemsJson.put(r.toJson());
+                }
+            }
+            entry.put("items", itemsJson);
+
             JSONArray updated = new JSONArray();
             updated.put(entry);
             for (int i = 0; i < arr.length() && i < MAX_HISTORY_ENTRIES - 1; i++) {
                 updated.put(arr.get(i));
             }
-            prefs().edit().putString(KEY_HISTORY, updated.toString()).apply();
+            saveHistoryArray(updated);
         } catch (Exception ignored) {
         }
+    }
+
+    private void markHistoryOriginalsDeleted(Set<String> itemIds) {
+        if (itemIds == null || itemIds.isEmpty()) return;
+        try {
+            JSONArray arr = loadHistoryArray();
+            for (int b = 0; b < arr.length(); b++) {
+                JSONObject batch = arr.optJSONObject(b);
+                if (batch == null) continue;
+                JSONArray itemsArr = batch.optJSONArray("items");
+                if (itemsArr == null) continue;
+                for (int j = 0; j < itemsArr.length(); j++) {
+                    JSONObject itemObj = itemsArr.optJSONObject(j);
+                    if (itemObj == null) continue;
+                    String id = itemObj.optString("itemId", b + "_" + j);
+                    if (itemIds.contains(id)) {
+                        itemObj.put("origDeleted", true);
+                    }
+                }
+            }
+            saveHistoryArray(arr);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void markHistoryItemsMoved(Map<String, String> newPathById) {
+        if (newPathById == null || newPathById.isEmpty()) return;
+        try {
+            JSONArray arr = loadHistoryArray();
+            for (int b = 0; b < arr.length(); b++) {
+                JSONObject batch = arr.optJSONObject(b);
+                if (batch == null) continue;
+                JSONArray itemsArr = batch.optJSONArray("items");
+                if (itemsArr == null) continue;
+                for (int j = 0; j < itemsArr.length(); j++) {
+                    JSONObject itemObj = itemsArr.optJSONObject(j);
+                    if (itemObj == null) continue;
+                    String id = itemObj.optString("itemId", b + "_" + j);
+                    String updatedPath = newPathById.get(id);
+                    if (updatedPath != null) {
+                        itemObj.put("newPath", updatedPath);
+                        itemObj.put("newName", new File(updatedPath).getName());
+                        itemObj.put("origDeleted", true);
+                        itemObj.put("movedToOriginal", true);
+                    }
+                }
+            }
+            saveHistoryArray(arr);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean isOriginalRecordExisting(ProcessedRecord rec) {
+        if (rec == null || rec.origDeleted) return false;
+        if (rec.origPath != null && !rec.origPath.isEmpty()) {
+            return new File(rec.origPath).exists();
+        }
+        return rec.origUri != null && !rec.origUri.isEmpty();
+    }
+
+    private boolean isNewRecordExisting(ProcessedRecord rec) {
+        return rec != null && rec.newPath != null && !rec.newPath.isEmpty() && new File(rec.newPath).exists();
+    }
+
+    private boolean canMoveToOriginalFolder(ProcessedRecord rec) {
+        if (rec == null || rec.origPath == null || rec.origPath.isEmpty()) return false;
+        File origParent = new File(rec.origPath).getParentFile();
+        return origParent != null && origParent.exists() && origParent.isDirectory();
+    }
+
+    private void deleteOriginalRecordsWithFallback(List<ProcessedRecord> records, Runnable onComplete) {
+        Set<String> deletedIds = new HashSet<>();
+        ArrayList<Uri> remainingMediaUris = new ArrayList<>();
+        ArrayList<ProcessedRecord> remainingMediaRecords = new ArrayList<>();
+
+        for (ProcessedRecord rec : records) {
+            boolean deleted = false;
+            if (rec.origPath != null && !rec.origPath.isEmpty()) {
+                File f = new File(rec.origPath);
+                if (!f.exists()) {
+                    deleted = true;
+                } else if (f.delete()) {
+                    MediaScannerConnection.scanFile(this, new String[]{f.getAbsolutePath()}, null, null);
+                    deleted = true;
+                }
+            }
+            if (!deleted && rec.origUri != null && !rec.origUri.isEmpty()) {
+                Uri u = Uri.parse(rec.origUri);
+                try {
+                    if (DocumentsContract.deleteDocument(getContentResolver(), u)) {
+                        deleted = true;
+                    }
+                } catch (Exception ignored) {
+                }
+                if (!deleted && "media".equals(u.getAuthority())) {
+                    remainingMediaUris.add(u);
+                    remainingMediaRecords.add(rec);
+                }
+            }
+            if (deleted) {
+                rec.origDeleted = true;
+                deletedIds.add(rec.itemId);
+            }
+        }
+
+        markHistoryOriginalsDeleted(deletedIds);
+
+        if (!remainingMediaUris.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                pendingTrashRecords = remainingMediaRecords;
+                pendingTrashCompleteCallback = onComplete;
+                PendingIntent trashIntent = MediaStore.createTrashRequest(getContentResolver(), remainingMediaUris, true);
+                startIntentSenderForResult(trashIntent.getIntentSender(), REQ_TRASH, null, 0, 0, 0);
+                return;
+            } catch (Exception ignored) {
+                pendingTrashRecords = null;
+                pendingTrashCompleteCallback = null;
+            }
+        }
+
+        if (!deletedIds.isEmpty()) {
+            Toast.makeText(this, "Deleted " + deletedIds.size() + " original file(s).", Toast.LENGTH_SHORT).show();
+        } else {
+            Toast.makeText(this, "Could not delete selected original file(s).", Toast.LENGTH_SHORT).show();
+        }
+        if (onComplete != null) onComplete.run();
+    }
+
+    private void moveNewRecordsToOriginalAndReplace(List<ProcessedRecord> records, Runnable onComplete) {
+        ProgressDialog waitDlg = new ProgressDialog(this);
+        waitDlg.setTitle("Super Compressor");
+        waitDlg.setMessage("Moving compressed files to original folder(s)...");
+        waitDlg.setIndeterminate(true);
+        waitDlg.setCancelable(false);
+        waitDlg.show();
+
+        new Thread(() -> {
+            Map<String, String> movedMap = new HashMap<>();
+            int failed = 0;
+
+            for (ProcessedRecord rec : records) {
+                if (!isNewRecordExisting(rec) || !canMoveToOriginalFolder(rec)) {
+                    failed++;
+                    continue;
+                }
+
+                File newFile = new File(rec.newPath);
+                File origFile = new File(rec.origPath);
+                File origParent = origFile.getParentFile();
+                if (origParent == null || !origParent.exists()) {
+                    failed++;
+                    continue;
+                }
+
+                if (newFile.getParentFile() != null
+                        && newFile.getParentFile().getAbsolutePath().equals(origParent.getAbsolutePath())) {
+                    if (!newFile.getAbsolutePath().equals(origFile.getAbsolutePath()) && origFile.exists()) {
+                        origFile.delete();
+                        MediaScannerConnection.scanFile(this, new String[]{origFile.getAbsolutePath()}, null, null);
+                    }
+                    rec.origDeleted = true;
+                    rec.movedToOriginal = true;
+                    movedMap.put(rec.itemId, newFile.getAbsolutePath());
+                    continue;
+                }
+
+                // Safe 3-step replace: stage into original folder before deleting original
+                File staged = new File(origParent, ".tmp_move_" + System.currentTimeMillis() + "_" + newFile.getName());
+                if (!copyFile(newFile, staged) || !staged.exists() || staged.length() == 0) {
+                    staged.delete();
+                    failed++;
+                    continue;
+                }
+
+                if (origFile.exists()) {
+                    if (!origFile.delete()) {
+                        staged.delete();
+                        failed++;
+                        continue;
+                    }
+                    MediaScannerConnection.scanFile(this, new String[]{origFile.getAbsolutePath()}, null, null);
+                }
+
+                String desiredName = newFile.getName();
+                String desiredBase = stripExtension(desiredName);
+                String desiredExt = getExtensionLower(desiredName);
+                File finalDest = getUniqueOutputFile(origParent, desiredBase, desiredExt);
+
+                if (!moveOrCopyFile(staged, finalDest) || !finalDest.exists() || finalDest.length() == 0) {
+                    staged.delete();
+                    failed++;
+                    continue;
+                }
+
+                newFile.delete();
+                MediaScannerConnection.scanFile(
+                        this,
+                        new String[]{newFile.getAbsolutePath(), finalDest.getAbsolutePath()},
+                        null,
+                        null
+                );
+
+                rec.newPath = finalDest.getAbsolutePath();
+                rec.newName = finalDest.getName();
+                rec.origDeleted = true;
+                rec.movedToOriginal = true;
+                movedMap.put(rec.itemId, finalDest.getAbsolutePath());
+            }
+
+            markHistoryItemsMoved(movedMap);
+            final int movedCount = movedMap.size();
+            final int failedCount = failed;
+
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed() && waitDlg.isShowing()) {
+                    waitDlg.dismiss();
+                }
+                String msg = "Moved & replaced " + movedCount + " file(s)."
+                        + (failedCount > 0 ? " (" + failedCount + " skipped)" : "");
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                if (onComplete != null) onComplete.run();
+            });
+        }).start();
     }
 
     private void exportSettingsToUri(Uri uri) {
@@ -2633,82 +3892,6 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             Toast.makeText(this, "Import failed: invalid backup file.", Toast.LENGTH_LONG).show();
         }
-    }
-
-    private void promptDeleteOrTrashOriginals(ArrayList<MediaItem> successfulItems) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            ArrayList<Uri> mediaStoreUris = new ArrayList<>();
-            for (MediaItem item : successfulItems) {
-                if (item.uri != null && "media".equals(item.uri.getAuthority())) {
-                    mediaStoreUris.add(item.uri);
-                }
-            }
-            if (!mediaStoreUris.isEmpty() && mediaStoreUris.size() == successfulItems.size()) {
-                try {
-                    PendingIntent trashIntent = MediaStore.createTrashRequest(getContentResolver(), mediaStoreUris, true);
-                    startIntentSenderForResult(trashIntent.getIntentSender(), REQ_TRASH, null, 0, 0, 0);
-                    return;
-                } catch (Exception ignored) {
-                }
-            }
-        }
-
-        showPermanentDeleteDialog(successfulItems);
-    }
-
-    private void showPermanentDeleteDialog(ArrayList<MediaItem> successfulItems) {
-        if (isFinishing() || isDestroyed()) return;
-
-        new AlertDialog.Builder(MainActivity.this)
-                .setTitle("Original Files")
-                .setMessage("Do you want to delete the original file(s) now?")
-                .setPositiveButton("Delete", (dialog, which) -> {
-                    for (MediaItem item : successfulItems) {
-                        deleteMediaItemFile(item);
-                    }
-                    Toast.makeText(MainActivity.this, "Original file(s) deleted.", Toast.LENGTH_SHORT).show();
-                    openPendingDestination();
-                })
-                .setNegativeButton("Keep", (dialog, which) -> {
-                    Toast.makeText(MainActivity.this, "Original file(s) kept safely.", Toast.LENGTH_SHORT).show();
-                    openPendingDestination();
-                })
-                .setOnCancelListener(dialog -> openPendingDestination())
-                .setIcon(android.R.drawable.ic_dialog_alert)
-                .show();
-    }
-
-    private void deleteMediaItemFile(MediaItem item) {
-        if (item.sourceFile != null) {
-            String path = item.sourceFile.getAbsolutePath();
-            if (item.sourceFile.delete()) {
-                MediaScannerConnection.scanFile(this, new String[]{path}, null, null);
-            }
-            return;
-        }
-
-        Uri u = item.uri;
-        if (u == null) return;
-        String realPath = getRealPathFromURI(u);
-        if (realPath != null) {
-            File f = new File(realPath);
-            if (f.exists() && f.delete()) {
-                MediaScannerConnection.scanFile(this, new String[]{realPath}, null, null);
-                return;
-            }
-        }
-        try {
-            DocumentsContract.deleteDocument(getContentResolver(), u);
-        } catch (Exception ignored) {
-        }
-    }
-
-    private void openPendingDestination() {
-        File dir = pendingDestinationDir != null ? pendingDestinationDir : ensureSaveBaseDir();
-        boolean finishAfter = pendingFinishAfterOpen;
-        pendingDestinationDir = null;
-        pendingFinishAfterOpen = false;
-        openFolder(dir, finishAfter);
     }
 
     private void openFolder(File folder, boolean finishAfter) {
@@ -2877,6 +4060,43 @@ public class MainActivity extends Activity {
                 String[] parts = docId.split(":", 2);
                 if (parts.length == 2 && "primary".equalsIgnoreCase(parts[0])) {
                     return Environment.getExternalStorageDirectory().getAbsolutePath() + "/" + parts[1];
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        if ("com.android.providers.media.documents".equals(uri.getAuthority())) {
+            try {
+                String docId = DocumentsContract.getDocumentId(uri);
+                String[] parts = docId.split(":", 2);
+                if (parts.length == 2) {
+                    Uri contentUri = null;
+                    if ("image".equals(parts[0])) {
+                        contentUri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                    } else if ("video".equals(parts[0])) {
+                        contentUri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+                    } else if ("audio".equals(parts[0])) {
+                        contentUri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+                    }
+                    if (contentUri != null) {
+                        try (Cursor cursor = getContentResolver().query(
+                                contentUri,
+                                new String[]{MediaStore.MediaColumns.DATA},
+                                "_id=?",
+                                new String[]{parts[1]},
+                                null
+                        )) {
+                            if (cursor != null && cursor.moveToFirst()) {
+                                int index = cursor.getColumnIndex(MediaStore.MediaColumns.DATA);
+                                if (index >= 0) {
+                                    String path = cursor.getString(index);
+                                    if (path != null && !path.isEmpty()) {
+                                        return path;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             } catch (Exception ignored) {
             }
