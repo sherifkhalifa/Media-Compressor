@@ -14,7 +14,10 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
@@ -25,6 +28,8 @@ import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -60,6 +65,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
@@ -68,6 +74,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends Activity {
 
@@ -102,6 +109,27 @@ public class MainActivity extends Activity {
     private static final String IMG_FMT_WEBP = "webp";
     private static final String IMG_FMT_JPG = "jpg";
     private static final String IMG_FMT_PNG = "png";
+
+    private static final int BTN_PRIMARY_BLUE = 0xFF1565C0;
+    private static final int BTN_PRIMARY_BLUE_PRESSED = 0xFF0D47A1;
+    private static final int BTN_SUCCESS_GREEN = 0xFF2E7D32;
+    private static final int BTN_SUCCESS_GREEN_PRESSED = 0xFF1B5E20;
+    private static final int BTN_BASIC_INDIGO = 0xFF3949AB;
+    private static final int BTN_BASIC_INDIGO_PRESSED = 0xFF283593;
+    private static final int BTN_ADV_PURPLE = 0xFF6A1B9A;
+    private static final int BTN_ADV_PURPLE_PRESSED = 0xFF4A148C;
+    private static final int BTN_TEAL = 0xFF00796B;
+    private static final int BTN_TEAL_PRESSED = 0xFF004D40;
+    private static final int BTN_SLATE = 0xFF455A64;
+    private static final int BTN_SLATE_PRESSED = 0xFF263238;
+    private static final int BTN_WARNING_ORANGE = 0xFFE65100;
+    private static final int BTN_WARNING_ORANGE_PRESSED = 0xFFBF360C;
+    private static final int BTN_DANGER_RED = 0xFFC62828;
+    private static final int BTN_DANGER_RED_PRESSED = 0xFF8E0000;
+    private static final int BTN_CARD_BG = 0xFFE8F0FE;
+    private static final int BTN_CARD_PRESSED = 0xFFD2E3FC;
+    private static final int BTN_CARD_BORDER = 0xFF1565C0;
+    private static final int BTN_CARD_TEXT = 0xFF0D47A1;
 
     private static final Set<String> VIDEO_EXTENSIONS = new HashSet<>(Arrays.asList(
             ".ts", ".m2ts", ".mts", ".mp4", ".mkv", ".mov", ".avi",
@@ -250,6 +278,18 @@ public class MainActivity extends Activity {
 
     private interface PresetCallback {
         void onSelected(Preset preset);
+    }
+
+    private static class IndexedFolder {
+        final File dir;
+        final String relPath;
+        final String relPathLower;
+
+        IndexedFolder(File dir, String relPath) {
+            this.dir = dir;
+            this.relPath = relPath;
+            this.relPathLower = relPath.toLowerCase(Locale.US);
+        }
     }
 
     private ProgressDialog progressDialog;
@@ -452,48 +492,59 @@ public class MainActivity extends Activity {
         root.addView(activeConfigText);
         updateMainConfigSummary();
 
-        // Prominent Auto-start on Share toggle directly on main screen
+        // Prominent Auto-start on Share toggle card directly on main screen
+        LinearLayout autoStartCard = new LinearLayout(this);
+        autoStartCard.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(0xFFEFF6FF);
+        cardBg.setCornerRadius(dp(12));
+        cardBg.setStroke(dp(1), 0xFF93C5FD);
+        autoStartCard.setBackground(cardBg);
+        autoStartCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+
         mainAutoStartSwitch = new Switch(this);
         mainAutoStartSwitch.setText("Auto-start on Share (skip confirmation screen)");
         mainAutoStartSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        mainAutoStartSwitch.setTextColor(0xFF0F172A);
+        mainAutoStartSwitch.setTypeface(Typeface.DEFAULT_BOLD);
         mainAutoStartSwitch.setSingleLine(false);
         mainAutoStartSwitch.setChecked(isAutoStartOnShare());
-        mainAutoStartSwitch.setPadding(dp(8), dp(10), dp(8), dp(14));
         mainAutoStartSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> setAutoStartOnShare(isChecked));
-        root.addView(mainAutoStartSwitch, createMatchWrapParams(dp(12)));
+        autoStartCard.addView(mainAutoStartSwitch, createMatchWrapParams(0));
+        root.addView(autoStartCard, createMatchWrapParams(dp(12)));
 
-        permissionButton = createMenuButton("Grant Storage Permission");
+        permissionButton = createStyledButton("Grant Storage Permission", BTN_WARNING_ORANGE, BTN_WARNING_ORANGE_PRESSED, Color.WHITE);
         permissionButton.setOnClickListener(v -> requestStoragePermission(false));
         permissionButton.setVisibility(hasStoragePermission() ? View.GONE : View.VISIBLE);
         root.addView(permissionButton, createButtonLayoutParams());
 
-        Button pickFilesBtn = createMenuButton("Pick Files (Multi-Select)");
+        Button pickFilesBtn = createStyledButton("Pick Files (Multi-Select)", BTN_PRIMARY_BLUE, BTN_PRIMARY_BLUE_PRESSED, Color.WHITE);
         pickFilesBtn.setOnClickListener(v -> {
             if (!ensureStorageReadyForAction()) return;
             launchFilePicker();
         });
         root.addView(pickFilesBtn, createButtonLayoutParams());
 
-        Button pickFolderMultiBtn = createMenuButton("Pick Folder(s) (Multi-Select)");
+        Button pickFolderMultiBtn = createStyledButton("Pick Folder(s) (Multi-Select)", BTN_PRIMARY_BLUE, BTN_PRIMARY_BLUE_PRESSED, Color.WHITE);
         pickFolderMultiBtn.setOnClickListener(v -> {
             if (!ensureStorageReadyForAction()) return;
             showMultiSelectFolderBrowser();
         });
         root.addView(pickFolderMultiBtn, createButtonLayoutParams());
 
-        Button pickSingleFolderBtn = createMenuButton("Pick 1 Folder (System Picker)");
+        Button pickSingleFolderBtn = createStyledButton("Pick 1 Folder (System Picker)", BTN_PRIMARY_BLUE, BTN_PRIMARY_BLUE_PRESSED, Color.WHITE);
         pickSingleFolderBtn.setOnClickListener(v -> {
             if (!ensureStorageReadyForAction()) return;
             launchNativeSingleFolderPicker();
         });
         root.addView(pickSingleFolderBtn, createButtonLayoutParams());
 
-        Button openFolderBtn = createMenuButton("Open Save Folder");
+        Button openFolderBtn = createStyledButton("Open Save Folder", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
         openFolderBtn.setOnClickListener(v -> openFolder(ensureSaveBaseDir(), false));
         root.addView(openFolderBtn, createButtonLayoutParams());
 
-        Button presetsBtn = createMenuButton("Presets (Basic / Advanced)");
-        presetsBtn.setOnClickListener(v -> showBasicPresetScreen(
+        Button basicPresetsBtn = createStyledButton("Basic Presets", BTN_BASIC_INDIGO, BTN_BASIC_INDIGO_PRESSED, Color.WHITE);
+        basicPresetsBtn.setOnClickListener(v -> showBasicPresetScreen(
                 activePreset,
                 chosen -> {
                     activePreset = chosen;
@@ -501,20 +552,31 @@ public class MainActivity extends Activity {
                 },
                 this::buildLauncherMenu
         ));
-        root.addView(presetsBtn, createButtonLayoutParams());
+        root.addView(basicPresetsBtn, createButtonLayoutParams());
 
-        Button saveLocationBtn = createMenuButton("Change Save Location");
+        Button advPresetsBtn = createStyledButton("Advanced Presets", BTN_ADV_PURPLE, BTN_ADV_PURPLE_PRESSED, Color.WHITE);
+        advPresetsBtn.setOnClickListener(v -> showAdvancedPresetScreen(
+                activePreset,
+                chosen -> {
+                    activePreset = chosen;
+                    buildLauncherMenu();
+                },
+                this::buildLauncherMenu
+        ));
+        root.addView(advPresetsBtn, createButtonLayoutParams());
+
+        Button saveLocationBtn = createStyledButton("Change Save Location", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
         saveLocationBtn.setOnClickListener(v -> {
             if (!ensureStorageReadyForAction()) return;
             showSaveLocationScreen(this::buildLauncherMenu);
         });
         root.addView(saveLocationBtn, createButtonLayoutParams());
 
-        Button historyBtn = createMenuButton("Compression History");
+        Button historyBtn = createStyledButton("Compression History", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
         historyBtn.setOnClickListener(v -> showHistoryScreen());
         root.addView(historyBtn, createButtonLayoutParams());
 
-        Button backupBtn = createMenuButton("Backup / Restore Settings");
+        Button backupBtn = createStyledButton("Backup / Restore Settings", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
         backupBtn.setOnClickListener(v -> showBackupRestoreScreen());
         root.addView(backupBtn, createButtonLayoutParams());
 
@@ -557,9 +619,8 @@ public class MainActivity extends Activity {
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setPadding(dp(12), dp(10), dp(12), dp(10));
 
-        Button backBtn = new Button(this);
-        backBtn.setText("← Back");
-        backBtn.setAllCaps(false);
+        Button backBtn = createOutlineButton("← Back", BTN_CARD_BORDER, BTN_CARD_BG, BTN_CARD_PRESSED, BTN_CARD_TEXT);
+        backBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
         backBtn.setOnClickListener(v -> onBack.run());
         topBar.addView(backBtn);
 
@@ -686,26 +747,20 @@ public class MainActivity extends Activity {
         spacer.setLayoutParams(new LinearLayout.LayoutParams(1, dp(12)));
         content.addView(spacer);
 
-        Button useBtn = createMenuButton("Use This Preset");
+        Button useBtn = createStyledButton("Use This Preset", BTN_SUCCESS_GREEN, BTN_SUCCESS_GREEN_PRESSED, Color.WHITE);
         useBtn.setOnClickListener(v -> {
             if (onChosen != null) onChosen.onSelected(working);
         });
         content.addView(useBtn, createButtonLayoutParams());
 
-        Button saveDefaultBtn = createMenuButton("Save as Default");
+        Button saveDefaultBtn = createStyledButton("Save as Default", BTN_BASIC_INDIGO, BTN_BASIC_INDIGO_PRESSED, Color.WHITE);
         saveDefaultBtn.setOnClickListener(v -> {
             saveDefaultPreset(working);
             Toast.makeText(this, "Saved \"" + working.name + "\" as default.", Toast.LENGTH_SHORT).show();
         });
         content.addView(saveDefaultBtn, createButtonLayoutParams());
 
-        Button advBtn = createMenuButton("Advanced Preset Settings →");
-        advBtn.setOnClickListener(v -> showAdvancedPresetScreen(working, onChosen, () ->
-                showBasicPresetScreen(working, onChosen, onBack)
-        ));
-        content.addView(advBtn, createButtonLayoutParams());
-
-        Button resetBtn = createMenuButton("Reset to Factory Default");
+        Button resetBtn = createStyledButton("Reset to Factory Default", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
         resetBtn.setOnClickListener(v -> {
             resetAllToDefaults();
             Toast.makeText(this, "Reset preset and save location to factory defaults.", Toast.LENGTH_SHORT).show();
@@ -805,7 +860,7 @@ public class MainActivity extends Activity {
         preserveFolderCb.setOnCheckedChangeListener((b, checked) -> working.preserveParentFolder = checked);
         content.addView(preserveFolderCb);
 
-        Button applyBtn = createMenuButton("Apply This Preset");
+        Button applyBtn = createStyledButton("Apply This Preset", BTN_SUCCESS_GREEN, BTN_SUCCESS_GREEN_PRESSED, Color.WHITE);
         applyBtn.setOnClickListener(v -> {
             if ("Balanced (Default)".equals(working.name)) {
                 working.name = "Custom";
@@ -814,7 +869,7 @@ public class MainActivity extends Activity {
         });
         content.addView(applyBtn, createButtonLayoutParams());
 
-        Button saveNamedBtn = createMenuButton("Save as Named Preset");
+        Button saveNamedBtn = createStyledButton("Save as Named Preset", BTN_ADV_PURPLE, BTN_ADV_PURPLE_PRESSED, Color.WHITE);
         saveNamedBtn.setOnClickListener(v -> {
             EditText nameInput = new EditText(this);
             nameInput.setHint("My Custom Preset");
@@ -833,7 +888,7 @@ public class MainActivity extends Activity {
         });
         content.addView(saveNamedBtn, createButtonLayoutParams());
 
-        Button saveDefaultBtn = createMenuButton("Save as Default");
+        Button saveDefaultBtn = createStyledButton("Save as Default", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
         saveDefaultBtn.setOnClickListener(v -> {
             if ("Balanced (Default)".equals(working.name)) {
                 working.name = "Custom Default";
@@ -843,7 +898,7 @@ public class MainActivity extends Activity {
         });
         content.addView(saveDefaultBtn, createButtonLayoutParams());
 
-        Button resetBtn = createMenuButton("Reset to Factory Default");
+        Button resetBtn = createStyledButton("Reset to Factory Default", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
         resetBtn.setOnClickListener(v -> {
             resetAllToDefaults();
             Toast.makeText(this, "Reset to factory defaults.", Toast.LENGTH_SHORT).show();
@@ -940,7 +995,7 @@ public class MainActivity extends Activity {
         pathHeader.setPadding(0, dp(4), 0, dp(10));
         content.addView(pathHeader);
 
-        Button useBtn = createMenuButton("Use Current Folder as Save Location");
+        Button useBtn = createStyledButton("Use Current Folder as Save Location", BTN_SUCCESS_GREEN, BTN_SUCCESS_GREEN_PRESSED, Color.WHITE);
         useBtn.setOnClickListener(v -> {
             setCustomSavePath(currentDirHolder[0].getAbsolutePath());
             Toast.makeText(this, "Save location set to " + formatRelativePathForDisplay(currentDirHolder[0]), Toast.LENGTH_SHORT).show();
@@ -948,7 +1003,7 @@ public class MainActivity extends Activity {
         });
         content.addView(useBtn, createButtonLayoutParams());
 
-        Button resetBtn = createMenuButton("Reset to Default (DCIM/Compressed)");
+        Button resetBtn = createStyledButton("Reset to Default (DCIM/Compressed)", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
         resetBtn.setOnClickListener(v -> {
             setCustomSavePath(null);
             Toast.makeText(this, "Reset save location to DCIM/Compressed.", Toast.LENGTH_SHORT).show();
@@ -970,7 +1025,7 @@ public class MainActivity extends Activity {
                 String rootAbs = storageRoot.getAbsolutePath();
                 String curAbs = cur.getAbsolutePath();
                 if (!curAbs.equals(rootAbs) && cur.getParentFile() != null) {
-                    Button upBtn = createMenuButton(".. (Up to parent folder)");
+                    Button upBtn = createOutlineButton(".. (Up to parent folder)", BTN_CARD_BORDER, BTN_CARD_BG, BTN_CARD_PRESSED, BTN_CARD_TEXT);
                     upBtn.setOnClickListener(v -> {
                         currentDirHolder[0] = cur.getParentFile();
                         this.run();
@@ -988,7 +1043,7 @@ public class MainActivity extends Activity {
                 }
                 subDirs.sort((a, b) -> a.getName().compareToIgnoreCase(b.getName()));
                 for (File sub : subDirs) {
-                    Button row = createMenuButton(sub.getName() + "/");
+                    Button row = createOutlineButton(sub.getName() + "/", BTN_CARD_BORDER, BTN_CARD_BG, BTN_CARD_PRESSED, BTN_CARD_TEXT);
                     row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
                     row.setOnClickListener(v -> {
                         currentDirHolder[0] = sub;
@@ -1003,34 +1058,69 @@ public class MainActivity extends Activity {
         setContentView(screen);
     }
 
-    // --- SCREEN 5: MULTI-SELECT FOLDER BROWSER (SEPARATE WINDOW) ---
+    // --- SCREEN 5: MULTI-SELECT FOLDER BROWSER WITH SEARCH (SEPARATE WINDOW) ---
     private void showMultiSelectFolderBrowser() {
+        final AtomicBoolean screenActive = new AtomicBoolean(true);
         LinearLayout content = new LinearLayout(this);
-        LinearLayout screen = createSubScreenBase("Pick Folder(s) (Multi-Select)", this::buildLauncherMenu, content);
+        LinearLayout screen = createSubScreenBase("Pick Folder(s) (Multi-Select)", () -> {
+            screenActive.set(false);
+            buildLauncherMenu();
+        }, content);
 
         final File storageRoot = Environment.getExternalStorageDirectory();
         final File saveBaseDir = ensureSaveBaseDir();
         final File[] currentDirHolder = new File[]{storageRoot};
         final Set<String> selectedPaths = new LinkedHashSet<>();
+        final List<IndexedFolder> allIndexedFolders = new ArrayList<>();
+        final AtomicBoolean indexingComplete = new AtomicBoolean(false);
+        final List<File> currentlyVisibleFolders = new ArrayList<>();
 
         TextView hintView = new TextView(this);
-        hintView.setText("Check one or more folders to queue them. Tap a folder name to open subfolders.");
+        hintView.setText("Search any folder by name, or browse below. Tap a folder row to select/unselect it, or tap Open to browse inside.");
         hintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         hintView.setSingleLine(false);
         hintView.setPadding(0, dp(2), 0, dp(8));
         content.addView(hintView);
 
+        // Search box + clear button row
+        LinearLayout searchRow = new LinearLayout(this);
+        searchRow.setOrientation(LinearLayout.HORIZONTAL);
+        searchRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        EditText searchInput = new EditText(this);
+        searchInput.setHint("Search folders (e.g. Camera, WhatsApp, Movies)...");
+        searchInput.setHintTextColor(0xFF6B7280);
+        searchInput.setTextColor(0xFF111827);
+        searchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        searchInput.setSingleLine(true);
+        GradientDrawable searchBg = new GradientDrawable();
+        searchBg.setColor(Color.WHITE);
+        searchBg.setCornerRadius(dp(10));
+        searchBg.setStroke(dp(2), BTN_PRIMARY_BLUE);
+        searchInput.setBackground(searchBg);
+        searchInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        searchLp.rightMargin = dp(8);
+        searchRow.addView(searchInput, searchLp);
+
+        Button clearSearchBtn = createStyledButton("Clear", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
+        clearSearchBtn.setPadding(dp(12), dp(10), dp(12), dp(10));
+        clearSearchBtn.setVisibility(View.GONE);
+        searchRow.addView(clearSearchBtn);
+        content.addView(searchRow, createMatchWrapParams(dp(10)));
+
         TextView pathHeader = new TextView(this);
         pathHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         pathHeader.setTypeface(Typeface.DEFAULT_BOLD);
         pathHeader.setSingleLine(false);
-        pathHeader.setPadding(0, dp(2), 0, dp(10));
+        pathHeader.setPadding(0, dp(2), 0, dp(8));
         content.addView(pathHeader);
 
-        Button compressBtn = createMenuButton("Compress Selected Folders (0)");
+        Button compressBtn = createStyledButton("Compress Selected Folders (0)", BTN_SUCCESS_GREEN, BTN_SUCCESS_GREEN_PRESSED, Color.WHITE);
         compressBtn.setEnabled(false);
         compressBtn.setOnClickListener(v -> {
             if (!selectedPaths.isEmpty()) {
+                screenActive.set(false);
                 ArrayList<String> chosen = new ArrayList<>(selectedPaths);
                 buildLauncherMenu();
                 scanSelectedFoldersAndCompress(chosen);
@@ -1038,103 +1128,314 @@ public class MainActivity extends Activity {
         });
         content.addView(compressBtn, createButtonLayoutParams());
 
+        // Quick selection action bar
+        LinearLayout quickBar = new LinearLayout(this);
+        quickBar.setOrientation(LinearLayout.HORIZONTAL);
+        Button selectVisibleBtn = createStyledButton("Select Visible", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
+        LinearLayout.LayoutParams leftBtnLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        leftBtnLp.rightMargin = dp(6);
+        quickBar.addView(selectVisibleBtn, leftBtnLp);
+
+        Button clearSelBtn = createStyledButton("Clear Selected", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
+        clearSelBtn.setEnabled(false);
+        LinearLayout.LayoutParams rightBtnLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        rightBtnLp.leftMargin = dp(6);
+        quickBar.addView(clearSelBtn, rightBtnLp);
+        content.addView(quickBar, createMatchWrapParams(dp(10)));
+
         LinearLayout listLayout = new LinearLayout(this);
         listLayout.setOrientation(LinearLayout.VERTICAL);
         content.addView(listLayout);
 
+        final Runnable updateActionButtons = () -> {
+            compressBtn.setEnabled(!selectedPaths.isEmpty());
+            compressBtn.setText("Compress Selected Folders (" + selectedPaths.size() + ")");
+            clearSelBtn.setEnabled(!selectedPaths.isEmpty());
+            selectVisibleBtn.setEnabled(!currentlyVisibleFolders.isEmpty());
+        };
+
         final Runnable refreshList = new Runnable() {
             @Override
             public void run() {
+                String query = searchInput.getText() != null ? searchInput.getText().toString().trim() : "";
+                clearSearchBtn.setVisibility(query.isEmpty() ? View.GONE : View.VISIBLE);
+
                 File cur = currentDirHolder[0];
                 String rootAbs = storageRoot.getAbsolutePath();
                 String curAbs = cur.getAbsolutePath();
                 String relDisplay = curAbs.equals(rootAbs)
                         ? "/"
                         : curAbs.substring(Math.min(rootAbs.length(), curAbs.length()));
-                pathHeader.setText("Location: " + relDisplay + "  (" + selectedPaths.size() + " selected)");
-                compressBtn.setEnabled(!selectedPaths.isEmpty());
-                compressBtn.setText("Compress Selected Folders (" + selectedPaths.size() + ")");
 
                 listLayout.removeAllViews();
+                currentlyVisibleFolders.clear();
 
-                if (!curAbs.equals(rootAbs) && cur.getParentFile() != null) {
-                    Button upBtn = createMenuButton(".. (Up to parent folder)");
-                    upBtn.setOnClickListener(v -> {
-                        currentDirHolder[0] = cur.getParentFile();
-                        this.run();
-                    });
-                    listLayout.addView(upBtn, createButtonLayoutParams());
-                }
+                ArrayList<File> displayDirs = new ArrayList<>();
+                boolean searchMode = !query.isEmpty();
+                boolean truncated = false;
 
-                File[] children = cur.listFiles();
-                if (children == null) {
-                    TextView empty = new TextView(MainActivity.this);
-                    empty.setText("Unable to list this directory.");
-                    empty.setPadding(dp(8), dp(12), dp(8), dp(12));
-                    listLayout.addView(empty);
-                    return;
-                }
-
-                ArrayList<File> subDirs = new ArrayList<>();
-                for (File f : children) {
-                    if (f.isDirectory() && !f.getName().startsWith(".") && !isOutputDirectory(f, saveBaseDir)) {
-                        subDirs.add(f);
+                if (searchMode) {
+                    String[] tokens = query.toLowerCase(Locale.US).split("\\s+");
+                    synchronized (allIndexedFolders) {
+                        for (IndexedFolder entry : allIndexedFolders) {
+                            boolean match = true;
+                            for (String tok : tokens) {
+                                if (!tok.isEmpty() && !entry.relPathLower.contains(tok)) {
+                                    match = false;
+                                    break;
+                                }
+                            }
+                            if (match) {
+                                if (displayDirs.size() >= 120) {
+                                    truncated = true;
+                                    break;
+                                }
+                                displayDirs.add(entry.dir);
+                            }
+                        }
                     }
-                }
-                subDirs.sort((a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+                    String statusSuffix = !indexingComplete.get() ? " (scanning...)" : "";
+                    pathHeader.setText("Search \"" + query + "\": " + displayDirs.size()
+                            + (truncated ? "+" : "") + " folder(s)" + statusSuffix
+                            + "  •  " + selectedPaths.size() + " selected");
+                } else {
+                    pathHeader.setText("Location: " + relDisplay + "  •  " + selectedPaths.size() + " selected");
 
-                if (subDirs.isEmpty()) {
+                    if (!curAbs.equals(rootAbs) && cur.getParentFile() != null) {
+                        Button upBtn = createOutlineButton(".. (Up to parent folder)", BTN_CARD_BORDER, BTN_CARD_BG, BTN_CARD_PRESSED, BTN_CARD_TEXT);
+                        upBtn.setOnClickListener(v -> {
+                            currentDirHolder[0] = cur.getParentFile();
+                            this.run();
+                        });
+                        listLayout.addView(upBtn, createButtonLayoutParams());
+                    }
+
+                    File[] children = cur.listFiles();
+                    if (children == null) {
+                        TextView empty = new TextView(MainActivity.this);
+                        empty.setText("Unable to list this directory.");
+                        empty.setPadding(dp(8), dp(12), dp(8), dp(12));
+                        listLayout.addView(empty);
+                        updateActionButtons.run();
+                        return;
+                    }
+
+                    for (File f : children) {
+                        if (f.isDirectory() && !f.getName().startsWith(".") && !isOutputDirectory(f, saveBaseDir)) {
+                            displayDirs.add(f);
+                        }
+                    }
+                    displayDirs.sort((a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+                }
+
+                currentlyVisibleFolders.addAll(displayDirs);
+                updateActionButtons.run();
+
+                if (displayDirs.isEmpty()) {
                     TextView none = new TextView(MainActivity.this);
-                    none.setText("(No subfolders here)");
+                    if (searchMode && !indexingComplete.get()) {
+                        none.setText("Scanning storage folders...");
+                    } else if (searchMode) {
+                        none.setText("No folders match \"" + query + "\".");
+                    } else {
+                        none.setText("(No subfolders here)");
+                    }
                     none.setPadding(dp(8), dp(12), dp(8), dp(12));
                     listLayout.addView(none);
                     return;
                 }
 
-                for (File sub : subDirs) {
+                for (File sub : displayDirs) {
+                    String subPath = sub.getAbsolutePath();
+                    boolean isSelected = selectedPaths.contains(subPath);
+
                     LinearLayout row = new LinearLayout(MainActivity.this);
                     row.setOrientation(LinearLayout.HORIZONTAL);
                     row.setGravity(Gravity.CENTER_VERTICAL);
-                    row.setPadding(dp(4), dp(6), dp(4), dp(6));
+                    row.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+                    GradientDrawable rowBg = new GradientDrawable();
+                    rowBg.setCornerRadius(dp(10));
+                    rowBg.setColor(isSelected ? 0xFFDCFCE7 : 0xFFF8FAFC);
+                    rowBg.setStroke(dp(1), isSelected ? BTN_SUCCESS_GREEN : 0xFFCBD5E1);
+                    row.setBackground(rowBg);
 
                     CheckBox cb = new CheckBox(MainActivity.this);
-                    String subPath = sub.getAbsolutePath();
-                    cb.setChecked(selectedPaths.contains(subPath));
+                    cb.setChecked(isSelected);
+                    row.addView(cb);
+
+                    LinearLayout labelCol = new LinearLayout(MainActivity.this);
+                    labelCol.setOrientation(LinearLayout.VERTICAL);
+                    labelCol.setPadding(dp(8), dp(2), dp(8), dp(2));
+                    labelCol.setLayoutParams(new LinearLayout.LayoutParams(
+                            0,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            1.0f
+                    ));
+
+                    TextView title = new TextView(MainActivity.this);
+                    title.setText(sub.getName() + "/");
+                    title.setTextColor(0xFF0F172A);
+                    title.setTypeface(Typeface.DEFAULT_BOLD);
+                    title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                    title.setSingleLine(false);
+                    labelCol.addView(title);
+
+                    String relFolderPath = subPath.startsWith(rootAbs + "/")
+                            ? subPath.substring(rootAbs.length() + 1)
+                            : subPath;
+                    TextView subPathView = new TextView(MainActivity.this);
+                    subPathView.setText(relFolderPath);
+                    subPathView.setTextColor(0xFF475569);
+                    subPathView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                    subPathView.setSingleLine(false);
+                    labelCol.addView(subPathView);
+
+                    row.addView(labelCol);
+
+                    Button openSubBtn = createOutlineButton("Open", BTN_CARD_BORDER, BTN_CARD_BG, BTN_CARD_PRESSED, BTN_CARD_TEXT);
+                    openSubBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                    openSubBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+                    openSubBtn.setOnClickListener(v -> {
+                        currentDirHolder[0] = sub;
+                        if (searchMode) {
+                            searchInput.setText("");
+                        } else {
+                            this.run();
+                        }
+                    });
+                    row.addView(openSubBtn);
+
+                    Runnable applySelectionVisual = () -> {
+                        boolean nowSelected = selectedPaths.contains(subPath);
+                        GradientDrawable updatedBg = new GradientDrawable();
+                        updatedBg.setCornerRadius(dp(10));
+                        updatedBg.setColor(nowSelected ? 0xFFDCFCE7 : 0xFFF8FAFC);
+                        updatedBg.setStroke(dp(1), nowSelected ? BTN_SUCCESS_GREEN : 0xFFCBD5E1);
+                        row.setBackground(updatedBg);
+                        if (searchMode) {
+                            String statusSuffix = !indexingComplete.get() ? " (scanning...)" : "";
+                            pathHeader.setText("Search \"" + query + "\": " + displayDirs.size()
+                                    + (truncated ? "+" : "") + " folder(s)" + statusSuffix
+                                    + "  •  " + selectedPaths.size() + " selected");
+                        } else {
+                            pathHeader.setText("Location: " + relDisplay + "  •  " + selectedPaths.size() + " selected");
+                        }
+                        updateActionButtons.run();
+                    };
+
                     cb.setOnCheckedChangeListener((buttonView, isChecked) -> {
                         if (isChecked) {
                             selectedPaths.add(subPath);
                         } else {
                             selectedPaths.remove(subPath);
                         }
-                        pathHeader.setText("Location: " + relDisplay + "  (" + selectedPaths.size() + " selected)");
-                        compressBtn.setEnabled(!selectedPaths.isEmpty());
-                        compressBtn.setText("Compress Selected Folders (" + selectedPaths.size() + ")");
+                        applySelectionVisual.run();
                     });
-                    row.addView(cb);
 
-                    TextView label = new TextView(MainActivity.this);
-                    label.setText(sub.getName() + "/");
-                    label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-                    label.setSingleLine(false);
-                    label.setPadding(dp(8), dp(10), dp(8), dp(10));
-                    label.setLayoutParams(new LinearLayout.LayoutParams(
-                            0,
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                            1.0f
-                    ));
-                    label.setOnClickListener(v -> {
-                        currentDirHolder[0] = sub;
-                        this.run();
-                    });
-                    row.addView(label);
+                    labelCol.setOnClickListener(v -> cb.setChecked(!cb.isChecked()));
 
-                    listLayout.addView(row);
+                    listLayout.addView(row, createMatchWrapParams(dp(8)));
+                }
+
+                if (truncated) {
+                    TextView moreNote = new TextView(MainActivity.this);
+                    moreNote.setText("Showing first 120 matches. Type more letters to narrow down.");
+                    moreNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                    moreNote.setPadding(dp(4), dp(4), dp(4), dp(8));
+                    listLayout.addView(moreNote);
                 }
             }
         };
 
+        selectVisibleBtn.setOnClickListener(v -> {
+            for (File f : currentlyVisibleFolders) {
+                selectedPaths.add(f.getAbsolutePath());
+            }
+            refreshList.run();
+        });
+
+        clearSelBtn.setOnClickListener(v -> {
+            selectedPaths.clear();
+            refreshList.run();
+        });
+
+        clearSearchBtn.setOnClickListener(v -> searchInput.setText(""));
+
+        searchInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                refreshList.run();
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+            }
+        });
+
+        new Thread(() -> {
+            List<IndexedFolder> scanned = indexFoldersUnderRoot(storageRoot, saveBaseDir, 5000, 8);
+            synchronized (allIndexedFolders) {
+                allIndexedFolders.clear();
+                allIndexedFolders.addAll(scanned);
+            }
+            indexingComplete.set(true);
+            runOnUiThread(() -> {
+                if (!screenActive.get() || isFinishing() || isDestroyed()) return;
+                String currentQuery = searchInput.getText() != null ? searchInput.getText().toString().trim() : "";
+                if (!currentQuery.isEmpty()) {
+                    refreshList.run();
+                }
+            });
+        }).start();
+
         refreshList.run();
         setContentView(screen);
+    }
+
+    private List<IndexedFolder> indexFoldersUnderRoot(File storageRoot, File saveBaseDir, int maxFolders, int maxDepth) {
+        List<IndexedFolder> results = new ArrayList<>();
+        String rootAbs = storageRoot.getAbsolutePath();
+        ArrayDeque<File> queue = new ArrayDeque<>();
+        ArrayDeque<Integer> depths = new ArrayDeque<>();
+        queue.add(storageRoot);
+        depths.add(0);
+
+        while (!queue.isEmpty() && results.size() < maxFolders) {
+            File dir = queue.poll();
+            int depth = depths.poll();
+            if (depth >= maxDepth) continue;
+
+            File[] children = dir.listFiles();
+            if (children == null) continue;
+            Arrays.sort(children, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+
+            for (File child : children) {
+                if (!child.isDirectory()) continue;
+                String name = child.getName();
+                if (name.startsWith(".")) continue;
+                if (isOutputDirectory(child, saveBaseDir)) continue;
+
+                String abs = child.getAbsolutePath();
+                String rel = abs.startsWith(rootAbs + "/") ? abs.substring(rootAbs.length() + 1) : name;
+                String relLower = rel.toLowerCase(Locale.US);
+                if (relLower.equals("android/data")
+                        || relLower.equals("android/obb")
+                        || relLower.equals("android/obj")) {
+                    continue;
+                }
+
+                results.add(new IndexedFolder(child, rel));
+                if (results.size() >= maxFolders) break;
+                queue.add(child);
+                depths.add(depth + 1);
+            }
+        }
+        return results;
     }
 
     // --- SCREEN 6: COMPRESSION HISTORY (SEPARATE WINDOW) ---
@@ -1156,7 +1457,7 @@ public class MainActivity extends Activity {
             empty.setPadding(0, dp(16), 0, dp(16));
             content.addView(empty);
         } else {
-            Button clearBtn = createMenuButton("Clear All History");
+            Button clearBtn = createStyledButton("Clear All History", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
             clearBtn.setOnClickListener(v -> {
                 prefs().edit().remove(KEY_HISTORY).apply();
                 Toast.makeText(this, "History cleared.", Toast.LENGTH_SHORT).show();
@@ -1199,7 +1500,7 @@ public class MainActivity extends Activity {
                 content.addView(card);
 
                 if (!dest.isEmpty()) {
-                    Button openBtn = createMenuButton("Open Folder");
+                    Button openBtn = createStyledButton("Open Folder", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
                     openBtn.setOnClickListener(v -> openFolder(new File(dest), false));
                     content.addView(openBtn, createButtonLayoutParams());
                 }
@@ -1221,7 +1522,7 @@ public class MainActivity extends Activity {
         desc.setPadding(0, dp(8), 0, dp(18));
         content.addView(desc);
 
-        Button exportBtn = createMenuButton("Export Settings Backup (.json)");
+        Button exportBtn = createStyledButton("Export Settings Backup (.json)", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
         exportBtn.setOnClickListener(v -> {
             Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -1235,7 +1536,7 @@ public class MainActivity extends Activity {
         });
         content.addView(exportBtn, createButtonLayoutParams());
 
-        Button importBtn = createMenuButton("Import Settings Backup (.json)");
+        Button importBtn = createStyledButton("Import Settings Backup (.json)", BTN_PRIMARY_BLUE, BTN_PRIMARY_BLUE_PRESSED, Color.WHITE);
         importBtn.setOnClickListener(v -> {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -1283,37 +1584,56 @@ public class MainActivity extends Activity {
         );
         content.addView(detailsView);
 
+        LinearLayout autoStartCard = new LinearLayout(this);
+        autoStartCard.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(0xFFEFF6FF);
+        cardBg.setCornerRadius(dp(12));
+        cardBg.setStroke(dp(1), 0xFF93C5FD);
+        autoStartCard.setBackground(cardBg);
+        autoStartCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+
         Switch autoStartSwitch = new Switch(this);
         autoStartSwitch.setText("Auto-start on Share (skip this confirmation screen next time)");
         autoStartSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        autoStartSwitch.setTextColor(0xFF0F172A);
+        autoStartSwitch.setTypeface(Typeface.DEFAULT_BOLD);
         autoStartSwitch.setSingleLine(false);
         autoStartSwitch.setChecked(isAutoStartOnShare());
-        autoStartSwitch.setPadding(0, dp(6), 0, dp(16));
         autoStartSwitch.setOnCheckedChangeListener((b, isChecked) -> setAutoStartOnShare(isChecked));
-        content.addView(autoStartSwitch);
+        autoStartCard.addView(autoStartSwitch, createMatchWrapParams(0));
+        content.addView(autoStartCard, createMatchWrapParams(dp(14)));
 
-        Button compressBtn = createMenuButton("Compress Now");
+        Button compressBtn = createStyledButton("Compress Now", BTN_SUCCESS_GREEN, BTN_SUCCESS_GREEN_PRESSED, Color.WHITE);
         compressBtn.setOnClickListener(v -> {
             setAutoStartOnShare(autoStartSwitch.isChecked());
             startCompression(items, batchPreset, true);
         });
         content.addView(compressBtn, createButtonLayoutParams());
 
-        Button changePresetBtn = createMenuButton("Change Preset (Basic / Advanced)");
-        changePresetBtn.setOnClickListener(v -> showBasicPresetScreen(
+        Button basicPresetBtn = createStyledButton("Basic Presets", BTN_BASIC_INDIGO, BTN_BASIC_INDIGO_PRESSED, Color.WHITE);
+        basicPresetBtn.setOnClickListener(v -> showBasicPresetScreen(
                 batchPreset,
                 chosen -> showShareConfirmationScreen(items, chosen),
                 () -> showShareConfirmationScreen(items, batchPreset)
         ));
-        content.addView(changePresetBtn, createButtonLayoutParams());
+        content.addView(basicPresetBtn, createButtonLayoutParams());
 
-        Button changeSaveBtn = createMenuButton("Change Save Location");
+        Button advPresetBtn = createStyledButton("Advanced Presets", BTN_ADV_PURPLE, BTN_ADV_PURPLE_PRESSED, Color.WHITE);
+        advPresetBtn.setOnClickListener(v -> showAdvancedPresetScreen(
+                batchPreset,
+                chosen -> showShareConfirmationScreen(items, chosen),
+                () -> showShareConfirmationScreen(items, batchPreset)
+        ));
+        content.addView(advPresetBtn, createButtonLayoutParams());
+
+        Button changeSaveBtn = createStyledButton("Change Save Location", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
         changeSaveBtn.setOnClickListener(v -> showSaveLocationScreen(
                 () -> showShareConfirmationScreen(items, batchPreset)
         ));
         content.addView(changeSaveBtn, createButtonLayoutParams());
 
-        Button cancelBtn = createMenuButton("Cancel");
+        Button cancelBtn = createStyledButton("Cancel", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
         cancelBtn.setOnClickListener(v -> finish());
         content.addView(cancelBtn, createButtonLayoutParams());
 
@@ -1321,12 +1641,66 @@ public class MainActivity extends Activity {
     }
 
     private Button createMenuButton(String label) {
+        return createStyledButton(label, BTN_PRIMARY_BLUE, BTN_PRIMARY_BLUE_PRESSED, Color.WHITE);
+    }
+
+    private Button createStyledButton(String label, int bgColor, int pressedColor, int textColor) {
         Button btn = new Button(this);
         btn.setText(label);
         btn.setAllCaps(false);
         btn.setSingleLine(false);
         btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        btn.setPadding(dp(14), dp(12), dp(14), dp(12));
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        btn.setTextColor(textColor);
+        btn.setElevation(dp(2));
+
+        GradientDrawable normalBg = new GradientDrawable();
+        normalBg.setColor(bgColor);
+        normalBg.setCornerRadius(dp(12));
+
+        GradientDrawable pressedBg = new GradientDrawable();
+        pressedBg.setColor(pressedColor);
+        pressedBg.setCornerRadius(dp(12));
+
+        GradientDrawable disabledBg = new GradientDrawable();
+        disabledBg.setColor(0xFF9CA3AF);
+        disabledBg.setCornerRadius(dp(12));
+
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{-android.R.attr.state_enabled}, disabledBg);
+        states.addState(new int[]{android.R.attr.state_pressed}, pressedBg);
+        states.addState(new int[]{}, normalBg);
+        btn.setBackground(states);
+        btn.setPadding(dp(16), dp(13), dp(16), dp(13));
+
+        return btn;
+    }
+
+    private Button createOutlineButton(String label, int borderColor, int bgColor, int pressedColor, int textColor) {
+        Button btn = new Button(this);
+        btn.setText(label);
+        btn.setAllCaps(false);
+        btn.setSingleLine(false);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        btn.setTextColor(textColor);
+
+        GradientDrawable normalBg = new GradientDrawable();
+        normalBg.setColor(bgColor);
+        normalBg.setCornerRadius(dp(10));
+        normalBg.setStroke(dp(1), borderColor);
+
+        GradientDrawable pressedBg = new GradientDrawable();
+        pressedBg.setColor(pressedColor);
+        pressedBg.setCornerRadius(dp(10));
+        pressedBg.setStroke(dp(1), borderColor);
+
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_pressed}, pressedBg);
+        states.addState(new int[]{}, normalBg);
+        btn.setBackground(states);
+        btn.setPadding(dp(14), dp(11), dp(14), dp(11));
+
         return btn;
     }
 
