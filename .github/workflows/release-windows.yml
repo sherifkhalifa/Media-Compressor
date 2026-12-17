@@ -1,0 +1,29 @@
+name: Release Windows Script
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'windows/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Create Windows Script Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: windows-v1.0.${{ github.run_number }}
+          name: Windows Script v1.0.${{ github.run_number }}
+          make_latest: false
+          generate_release_notes: true
+          files: |
+            windows/SuperCompressor.bat

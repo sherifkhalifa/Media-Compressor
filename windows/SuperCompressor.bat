@@ -2,27 +2,68 @@
 setlocal enabledelayedexpansion
 TITLE Windows Super Compressor
 
-:: --- 1. AUTO-DETECT FFMPEG ---
+:: --- 1. AUTO-DETECT FFMPEG (DEFAULT PATH -> INI -> PROMPT) ---
+set "INI_FILE=%~dp0SuperCompressor.ini"
 set "FFMPEG_EXE="
+
 for /f "delims=" %%F in ('where ffmpeg 2^>nul') do (
     if not defined FFMPEG_EXE set "FFMPEG_EXE=%%~fF"
 )
-if not defined FFMPEG_EXE if exist "C:\tools\ffmpeg\ffmpeg.exe" set "FFMPEG_EXE=C:\tools\ffmpeg\ffmpeg.exe"
-if not defined FFMPEG_EXE if exist "C:\tools\ffmpeg\bin\ffmpeg.exe" set "FFMPEG_EXE=C:\tools\ffmpeg\bin\ffmpeg.exe"
-if not defined FFMPEG_EXE if exist "C:\tools\ffmpeg.exe" set "FFMPEG_EXE=C:\tools\ffmpeg.exe"
+
+if not defined FFMPEG_EXE if exist "%INI_FILE%" (
+    for /f "usebackq tokens=1,* delims==" %%K in ("%INI_FILE%") do (
+        if /I "%%~K"=="ffmpeg_path" (
+            set "CANDIDATE=%%~L"
+            set "CANDIDATE=!CANDIDATE:"=!"
+            if exist "!CANDIDATE!\ffmpeg.exe" (
+                set "FFMPEG_EXE=!CANDIDATE!\ffmpeg.exe"
+            ) else if exist "!CANDIDATE!" (
+                if not exist "!CANDIDATE!\" set "FFMPEG_EXE=!CANDIDATE!"
+            )
+        )
+    )
+)
 
 if not defined FFMPEG_EXE (
     echo.
-    echo [ERROR] FFmpeg was not found on this PC.
-    echo Checked locations:
-    echo   1. System / User PATH ^(where ffmpeg^)
-    echo   2. C:\tools\ffmpeg\ffmpeg.exe
-    echo   3. C:\tools\ffmpeg\bin\ffmpeg.exe
-    echo   4. C:\tools\ffmpeg.exe
+    echo ========================================================
+    echo [FFmpeg Not Found]
+    echo ========================================================
+    echo FFmpeg was not found in your default environment PATH.
     echo.
-    echo Please install FFmpeg in one of those locations and try again.
-    pause
-    exit /b 1
+    echo How to download FFmpeg:
+    echo   https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases
+    echo   - Download latest version ^(NOT master^)
+    echo   - Download smallest file
+    echo   - Copy exe and dll files
+    echo ========================================================
+    echo.
+:PromptFFmpegPath
+    set "USER_FFMPEG="
+    set /p "USER_FFMPEG=Enter path of ffmpeg (folder or ffmpeg.exe): "
+    if not defined USER_FFMPEG goto :PromptFFmpegPath
+    set "USER_FFMPEG=!USER_FFMPEG:"=!"
+    if "!USER_FFMPEG:~-1!"=="\" set "USER_FFMPEG=!USER_FFMPEG:~0,-1!"
+    if exist "!USER_FFMPEG!\ffmpeg.exe" (
+        set "FFMPEG_EXE=!USER_FFMPEG!\ffmpeg.exe"
+    ) else if exist "!USER_FFMPEG!" (
+        if not exist "!USER_FFMPEG!\" (
+            for %%N in ("!USER_FFMPEG!") do (
+                if /I "%%~nxN"=="ffmpeg.exe" set "FFMPEG_EXE=!USER_FFMPEG!"
+            )
+        )
+    )
+    if not defined FFMPEG_EXE (
+        echo [ERROR] ffmpeg.exe was not found at "!USER_FFMPEG!". Please try again.
+        echo.
+        goto :PromptFFmpegPath
+    )
+    (
+        echo [Settings]
+        echo ffmpeg_path=!FFMPEG_EXE!
+    ) > "%INI_FILE%"
+    echo Saved FFmpeg path to "%INI_FILE%".
+    echo.
 )
 
 echo Using FFmpeg: "%FFMPEG_EXE%"

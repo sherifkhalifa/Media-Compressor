@@ -1,0 +1,43 @@
+# Super Compressor
+
+Lightweight media compressor for **Android** and **Windows** using FFmpeg.
+
+## Features
+
+- **All Media & `.ts` Support:** Compresses videos (`.ts`, `.m2ts`, `.mts`, `.mp4`, `.mkv`, `.mov`, `.avi`, `.webm`, `.m4v`, `.flv`, `.3gp`, `.wmv`, `.rmvb`) and photos (`.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, `.heic`, `.heif`, `.tif`, `.tiff`).
+- **HEVC Video + Don't-Grow-Bigger Guard:** Encodes videos using hardware HEVC acceleration (Android `hevc_mediacodec`, Windows `hevc_nvenc` / `hevc_amf` / `hevc_qsv` / `libx265`) and prevents saving outputs larger than the original file.
+- **High-Efficiency WebP Photos:** Compresses images with `libwebp` (`-q:v 84 -compression_level 6`) and renames outputs to `<originalName>_webp.jpg`.
+- **Organized & Collision-Safe:** Preserves `<ParentFolder>` structure inside the output folder and auto-renames duplicates (`_1`, `_2`, ...) instead of overwriting.
+
+---
+
+## Android App
+
+### Releases & Obtainium Updates
+- Signed ABI-split release APKs (`arm64-v8a` and `armeabi-v7a`) are published automatically under **Releases** (`Android APK v1.0.x`).
+- Windows script releases use a separate tag (`windows-v1.0.x`) with **Latest** reserved strictly for Android APK releases so **Obtainium** updates cleanly without version conflicts.
+
+### Usage
+- **Share Sheet:** Share 1 or more photos, videos, or `.ts` files to **Super Compressor** from any gallery or file manager to compress immediately.
+- **Launcher Menu:** Open **Super Compressor** directly to:
+  - **Pick Files (Multi-Select)**
+  - **Pick Folder(s)** (queue multiple folders; scans subfolders recursively while skipping `DCIM/Compressed`)
+  - **Open Compressed Folder**
+- Outputs are saved to `/storage/emulated/0/DCIM/Compressed/<ParentFolder>/`, and the destination folder opens automatically when compression completes.
+
+---
+
+## Windows Script (`windows/SuperCompressor.bat`)
+
+### FFmpeg Setup
+1. **SuperCompressor.bat** uses `ffmpeg` from your default Windows `PATH` automatically.
+2. If `ffmpeg` is not in `PATH`, it reads `SuperCompressor.ini` next to the `.bat` file, or prompts you for the path and saves it to `SuperCompressor.ini`.
+3. Download FFmpeg here if needed:
+   - **URL:** https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases
+   - Download the **latest release version** (not `master`)
+   - Pick the **smallest** Windows zip build
+   - Extract and copy the `.exe` and `.dll` files (or add their folder to your Windows `PATH`)
+
+### Usage
+- Drag and drop files or folders onto `windows/SuperCompressor.bat`, or add a shortcut to `shell:sendto` to compress via right-click **Send to**.
+- Outputs are saved into `compressed-bat\<ParentFolder>\` and opened automatically in File Explorer when finished.

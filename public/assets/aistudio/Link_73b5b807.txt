@@ -1,0 +1,4 @@
+https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases
+download latest version not master
+download smalllest file
+copy exe and dll
