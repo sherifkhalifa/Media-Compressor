@@ -1,0 +1,16 @@
+version: 2
+updates:
+  - package-ecosystem: "gradle"
+    directory: "/app"
+    schedule:
+      interval: "weekly"
+    allow:
+      - dependency-name: "dev.ffmpegkit-maintained:*"
+    ignore:
+      - dependency-name: "dev.ffmpegkit-maintained:*"
+        versions: [">= 8.2.0"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

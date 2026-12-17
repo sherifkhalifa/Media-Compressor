@@ -2,6 +2,11 @@ plugins {
     id 'com.android.application' version '8.1.2'
 }
 
+def ciVersionCode = System.getenv("VERSION_CODE")?.isInteger() ? System.getenv("VERSION_CODE").toInteger() : 1
+def ciKeystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/release.jks"
+def ciKeystorePassword = System.getenv("SIGNING_PASSWORD")
+def hasReleaseSigning = ciKeystorePassword != null && !ciKeystorePassword.isEmpty() && file(ciKeystorePath).exists()
+
 android {
     namespace 'com.media.compressor'
     compileSdk 34
@@ -10,11 +15,51 @@ android {
         applicationId "com.media.compressor"
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName "1.0"
+        versionCode ciVersionCode
+        versionName "1.0.${ciVersionCode}"
+    }
+
+    signingConfigs {
+        release {
+            if (hasReleaseSigning) {
+                storeFile file(ciKeystorePath)
+                storePassword ciKeystorePassword
+                keyAlias 'mykey'
+                keyPassword ciKeystorePassword
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
+        }
+        debug {
+            minifyEnabled false
+            shrinkResources false
+        }
+    }
+
+    splits {
+        abi {
+            enable true
+            reset()
+            include 'arm64-v8a', 'armeabi-v7a'
+            universalApk false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
     }
 }
 
 dependencies {
-    implementation 'com.mrljdx:ffmpeg-kit-full:6.1.4'
+    implementation 'dev.ffmpegkit-maintained:ffmpeg-kit-video:8.1.9'
 }
