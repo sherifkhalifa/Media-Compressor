@@ -11,6 +11,7 @@ import android.app.ProgressDialog;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.media.MediaScannerConnection;
@@ -26,10 +27,13 @@ import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -42,13 +46,21 @@ import com.arthenica.ffmpegkit.MediaInformationSession;
 import com.arthenica.ffmpegkit.ReturnCode;
 import com.arthenica.ffmpegkit.StreamInformation;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -61,12 +73,33 @@ public class MainActivity extends Activity {
     private static final int REQ_STORAGE_LEGACY = 102;
     private static final int REQ_TRASH = 123;
     private static final int REQ_PICK_FILES = 201;
+    private static final int REQ_PICK_SINGLE_FOLDER_SAF = 202;
+    private static final int REQ_EXPORT_BACKUP = 301;
+    private static final int REQ_IMPORT_BACKUP = 302;
 
     private static final int NOTIFY_ID = 1;
     private static final String CHANNEL_ID = "CompressorChannel";
 
-    private static final long TARGET_VIDEO_BITRATE_BPS = 3_000_000L;
+    private static final String PREFS_NAME = "super_compressor_prefs";
+    private static final String KEY_DEFAULT_PRESET = "default_preset_json";
+    private static final String KEY_CUSTOM_PRESETS = "custom_presets_json";
+    private static final String KEY_CUSTOM_SAVE_PATH = "custom_save_path";
+    private static final String KEY_AUTO_START_SHARE = "auto_start_share";
+    private static final String KEY_HISTORY = "compression_history_json";
+    private static final int MAX_HISTORY_ENTRIES = 200;
+
     private static final long MIN_VIDEO_BITRATE_BPS = 350_000L;
+
+    private static final String CODEC_HEVC = "hevc_mediacodec";
+    private static final String CODEC_H264 = "h264_mediacodec";
+
+    private static final String AUDIO_COPY = "copy";
+    private static final String AUDIO_AAC = "aac_128";
+
+    private static final String IMG_FMT_WEBP_JPG = "webp_jpg";
+    private static final String IMG_FMT_WEBP = "webp";
+    private static final String IMG_FMT_JPG = "jpg";
+    private static final String IMG_FMT_PNG = "png";
 
     private static final Set<String> VIDEO_EXTENSIONS = new HashSet<>(Arrays.asList(
             ".ts", ".m2ts", ".mts", ".mp4", ".mkv", ".mov", ".avi",
@@ -79,6 +112,111 @@ public class MainActivity extends Activity {
 
     private enum MediaType {
         VIDEO, IMAGE, UNSUPPORTED
+    }
+
+    private static class Preset {
+        String name;
+        String videoCodec;
+        int videoBitrateKbps;
+        int videoMaxRes;
+        String audioMode;
+        String imageFormat;
+        int imageQuality;
+        int imageMaxRes;
+        boolean preserveParentFolder;
+
+        Preset copy() {
+            Preset p = new Preset();
+            p.name = name;
+            p.videoCodec = videoCodec;
+            p.videoBitrateKbps = videoBitrateKbps;
+            p.videoMaxRes = videoMaxRes;
+            p.audioMode = audioMode;
+            p.imageFormat = imageFormat;
+            p.imageQuality = imageQuality;
+            p.imageMaxRes = imageMaxRes;
+            p.preserveParentFolder = preserveParentFolder;
+            return p;
+        }
+
+        static Preset createBalancedDefault() {
+            Preset p = new Preset();
+            p.name = "Balanced (Default)";
+            p.videoCodec = CODEC_HEVC;
+            p.videoBitrateKbps = 3000;
+            p.videoMaxRes = 0;
+            p.audioMode = AUDIO_COPY;
+            p.imageFormat = IMG_FMT_WEBP_JPG;
+            p.imageQuality = 84;
+            p.imageMaxRes = 0;
+            p.preserveParentFolder = true;
+            return p;
+        }
+
+        static List<Preset> builtInPresets() {
+            List<Preset> list = new ArrayList<>();
+
+            list.add(createBalancedDefault());
+
+            Preset small = createBalancedDefault();
+            small.name = "Smallest Size";
+            small.videoBitrateKbps = 1500;
+            small.videoMaxRes = 720;
+            small.audioMode = AUDIO_AAC;
+            small.imageQuality = 75;
+            small.imageMaxRes = 1280;
+            list.add(small);
+
+            Preset high = createBalancedDefault();
+            high.name = "High Quality";
+            high.videoBitrateKbps = 5000;
+            high.imageQuality = 92;
+            list.add(high);
+
+            Preset compat = createBalancedDefault();
+            compat.name = "Old Device Compat";
+            compat.videoCodec = CODEC_H264;
+            compat.videoBitrateKbps = 3000;
+            compat.videoMaxRes = 1080;
+            compat.audioMode = AUDIO_AAC;
+            compat.imageFormat = IMG_FMT_JPG;
+            compat.imageQuality = 84;
+            list.add(compat);
+
+            return list;
+        }
+
+        JSONObject toJson() {
+            JSONObject obj = new JSONObject();
+            try {
+                obj.put("name", name);
+                obj.put("videoCodec", videoCodec);
+                obj.put("videoBitrateKbps", videoBitrateKbps);
+                obj.put("videoMaxRes", videoMaxRes);
+                obj.put("audioMode", audioMode);
+                obj.put("imageFormat", imageFormat);
+                obj.put("imageQuality", imageQuality);
+                obj.put("imageMaxRes", imageMaxRes);
+                obj.put("preserveParentFolder", preserveParentFolder);
+            } catch (Exception ignored) {
+            }
+            return obj;
+        }
+
+        static Preset fromJson(JSONObject obj) {
+            Preset p = createBalancedDefault();
+            if (obj == null) return p;
+            p.name = obj.optString("name", p.name);
+            p.videoCodec = obj.optString("videoCodec", p.videoCodec);
+            p.videoBitrateKbps = obj.optInt("videoBitrateKbps", p.videoBitrateKbps);
+            p.videoMaxRes = obj.optInt("videoMaxRes", p.videoMaxRes);
+            p.audioMode = obj.optString("audioMode", p.audioMode);
+            p.imageFormat = obj.optString("imageFormat", p.imageFormat);
+            p.imageQuality = obj.optInt("imageQuality", p.imageQuality);
+            p.imageMaxRes = obj.optInt("imageMaxRes", p.imageMaxRes);
+            p.preserveParentFolder = obj.optBoolean("preserveParentFolder", p.preserveParentFolder);
+            return p;
+        }
     }
 
     private static class MediaItem {
@@ -112,12 +250,14 @@ public class MainActivity extends Activity {
     private NotificationManager notificationManager;
     private Notification.Builder notificationBuilder;
 
+    private Preset activePreset;
     private File pendingDestinationDir;
     private boolean pendingFinishAfterOpen = false;
     private boolean isProcessing = false;
 
     private Button permissionButton;
     private TextView statusText;
+    private TextView activeConfigText;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -126,8 +266,10 @@ public class MainActivity extends Activity {
         StrictMode.VmPolicy.Builder builder = new StrictMode.VmPolicy.Builder();
         StrictMode.setVmPolicy(builder.build());
 
+        activePreset = loadDefaultPreset();
+
         requestNotificationPermissionIfNeeded();
-        ensureBaseCompressedDir();
+        ensureSaveBaseDir();
 
         Intent intent = getIntent();
         String action = intent != null ? intent.getAction() : null;
@@ -152,10 +294,115 @@ public class MainActivity extends Activity {
             permissionButton.setVisibility(granted ? View.GONE : View.VISIBLE);
             if (statusText != null && !isProcessing) {
                 statusText.setText(granted
-                        ? "Ready. Outputs save to DCIM/Compressed/<ParentFolder>/"
+                        ? "Ready. Internal storage writes directly at full speed."
                         : "Storage permission is required to save compressed files.");
             }
         }
+        updateMainConfigSummary();
+    }
+
+    private SharedPreferences prefs() {
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+    }
+
+    private Preset loadDefaultPreset() {
+        String json = prefs().getString(KEY_DEFAULT_PRESET, null);
+        if (json == null) return Preset.createBalancedDefault();
+        try {
+            return Preset.fromJson(new JSONObject(json));
+        } catch (Exception e) {
+            return Preset.createBalancedDefault();
+        }
+    }
+
+    private void saveDefaultPreset(Preset preset) {
+        activePreset = preset.copy();
+        prefs().edit().putString(KEY_DEFAULT_PRESET, activePreset.toJson().toString()).apply();
+        updateMainConfigSummary();
+    }
+
+    private List<Preset> loadCustomPresets() {
+        List<Preset> list = new ArrayList<>();
+        String json = prefs().getString(KEY_CUSTOM_PRESETS, null);
+        if (json == null) return list;
+        try {
+            JSONArray arr = new JSONArray(json);
+            for (int i = 0; i < arr.length(); i++) {
+                list.add(Preset.fromJson(arr.getJSONObject(i)));
+            }
+        } catch (Exception ignored) {
+        }
+        return list;
+    }
+
+    private void saveCustomPresets(List<Preset> presets) {
+        JSONArray arr = new JSONArray();
+        for (Preset p : presets) {
+            arr.put(p.toJson());
+        }
+        prefs().edit().putString(KEY_CUSTOM_PRESETS, arr.toString()).apply();
+    }
+
+    private void saveOrUpdateCustomPreset(Preset preset) {
+        List<Preset> list = loadCustomPresets();
+        boolean replaced = false;
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).name.equalsIgnoreCase(preset.name)) {
+                list.set(i, preset.copy());
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            list.add(preset.copy());
+        }
+        saveCustomPresets(list);
+    }
+
+    private File getDefaultCompressedDir() {
+        return new File(Environment.getExternalStorageDirectory(), "DCIM/Compressed");
+    }
+
+    private File ensureSaveBaseDir() {
+        String custom = prefs().getString(KEY_CUSTOM_SAVE_PATH, null);
+        File dir = (custom != null && !custom.trim().isEmpty())
+                ? new File(custom.trim())
+                : getDefaultCompressedDir();
+        if (!dir.exists()) {
+            if (!dir.mkdirs()) {
+                dir = getDefaultCompressedDir();
+                if (!dir.exists()) dir.mkdirs();
+            }
+        }
+        return dir;
+    }
+
+    private void setCustomSavePath(String path) {
+        if (path == null || path.trim().isEmpty()) {
+            prefs().edit().remove(KEY_CUSTOM_SAVE_PATH).apply();
+        } else {
+            prefs().edit().putString(KEY_CUSTOM_SAVE_PATH, path.trim()).apply();
+        }
+        updateMainConfigSummary();
+    }
+
+    private boolean isAutoStartOnShare() {
+        return prefs().getBoolean(KEY_AUTO_START_SHARE, false);
+    }
+
+    private void setAutoStartOnShare(boolean autoStart) {
+        prefs().edit().putBoolean(KEY_AUTO_START_SHARE, autoStart).apply();
+    }
+
+    private void resetAllToDefaults() {
+        Preset def = Preset.createBalancedDefault();
+        activePreset = def.copy();
+        prefs().edit()
+                .putString(KEY_DEFAULT_PRESET, def.toJson().toString())
+                .remove(KEY_CUSTOM_SAVE_PATH)
+                .putBoolean(KEY_AUTO_START_SHARE, false)
+                .apply();
+        updateMainConfigSummary();
     }
 
     private void buildLauncherMenu() {
@@ -165,8 +412,8 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER_HORIZONTAL);
-        int pad = dp(24);
-        root.setPadding(pad, dp(36), pad, pad);
+        int pad = dp(20);
+        root.setPadding(pad, dp(28), pad, pad);
 
         TextView title = new TextView(this);
         title.setText("Super Compressor");
@@ -174,12 +421,12 @@ public class MainActivity extends Activity {
         title.setGravity(Gravity.CENTER);
         root.addView(title);
 
-        TextView subtitle = new TextView(this);
-        subtitle.setText("HEVC video, .ts streams & WebP photo compression");
-        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        subtitle.setGravity(Gravity.CENTER);
-        subtitle.setPadding(0, dp(6), 0, dp(24));
-        root.addView(subtitle);
+        activeConfigText = new TextView(this);
+        activeConfigText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        activeConfigText.setGravity(Gravity.CENTER);
+        activeConfigText.setPadding(0, dp(6), 0, dp(18));
+        root.addView(activeConfigText);
+        updateMainConfigSummary();
 
         permissionButton = createMenuButton("Grant Storage Permission");
         permissionButton.setOnClickListener(v -> requestStoragePermission(false));
@@ -193,23 +440,52 @@ public class MainActivity extends Activity {
         });
         root.addView(pickFilesBtn, createButtonLayoutParams());
 
-        Button pickFolderBtn = createMenuButton("Pick Folder(s) (Multi-Select)");
-        pickFolderBtn.setOnClickListener(v -> {
+        Button pickFolderMultiBtn = createMenuButton("Pick Folder(s) (Multi-Select)");
+        pickFolderMultiBtn.setOnClickListener(v -> {
             if (!ensureStorageReadyForAction()) return;
             showMultiSelectFolderBrowser();
         });
-        root.addView(pickFolderBtn, createButtonLayoutParams());
+        root.addView(pickFolderMultiBtn, createButtonLayoutParams());
 
-        Button openFolderBtn = createMenuButton("Open Compressed Folder");
-        openFolderBtn.setOnClickListener(v -> openFolder(ensureBaseCompressedDir(), false));
+        Button pickSingleFolderBtn = createMenuButton("Pick 1 Folder (System Picker)");
+        pickSingleFolderBtn.setOnClickListener(v -> {
+            if (!ensureStorageReadyForAction()) return;
+            launchNativeSingleFolderPicker();
+        });
+        root.addView(pickSingleFolderBtn, createButtonLayoutParams());
+
+        Button openFolderBtn = createMenuButton("Open Save Folder");
+        openFolderBtn.setOnClickListener(v -> openFolder(ensureSaveBaseDir(), false));
         root.addView(openFolderBtn, createButtonLayoutParams());
 
+        Button presetsBtn = createMenuButton("Presets (Basic / Advanced)");
+        presetsBtn.setOnClickListener(v -> showBasicPresetDialog(activePreset, chosen -> {
+            activePreset = chosen;
+            updateMainConfigSummary();
+        }));
+        root.addView(presetsBtn, createButtonLayoutParams());
+
+        Button saveLocationBtn = createMenuButton("Change Save Location");
+        saveLocationBtn.setOnClickListener(v -> {
+            if (!ensureStorageReadyForAction()) return;
+            showSaveLocationPicker(null);
+        });
+        root.addView(saveLocationBtn, createButtonLayoutParams());
+
+        Button historyBtn = createMenuButton("Compression History");
+        historyBtn.setOnClickListener(v -> showHistoryDialog());
+        root.addView(historyBtn, createButtonLayoutParams());
+
+        Button backupBtn = createMenuButton("Backup / Restore Settings");
+        backupBtn.setOnClickListener(v -> showBackupRestoreDialog());
+        root.addView(backupBtn, createButtonLayoutParams());
+
         statusText = new TextView(this);
-        statusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        statusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         statusText.setGravity(Gravity.CENTER);
-        statusText.setPadding(0, dp(20), 0, 0);
+        statusText.setPadding(0, dp(12), 0, 0);
         statusText.setText(hasStoragePermission()
-                ? "Ready. Outputs save to DCIM/Compressed/<ParentFolder>/"
+                ? "Ready. Internal storage writes directly at full speed."
                 : "Storage permission is required to save compressed files.");
         root.addView(statusText);
 
@@ -217,12 +493,23 @@ public class MainActivity extends Activity {
         setContentView(scroll);
     }
 
+    private void updateMainConfigSummary() {
+        if (activeConfigText == null || activePreset == null) return;
+        File saveDir = ensureSaveBaseDir();
+        String relSave = formatRelativePathForDisplay(saveDir);
+        String shareMode = isAutoStartOnShare() ? "Auto-start" : "1-tap Confirm";
+        activeConfigText.setText(
+                "Preset: " + activePreset.name + " • " + formatImageFormatLabel(activePreset.imageFormat)
+                        + "\nSave: " + relSave + " • Share: " + shareMode
+        );
+    }
+
     private Button createMenuButton(String label) {
         Button btn = new Button(this);
         btn.setText(label);
         btn.setAllCaps(false);
-        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        btn.setPadding(dp(16), dp(14), dp(16), dp(14));
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        btn.setPadding(dp(14), dp(12), dp(14), dp(12));
         return btn;
     }
 
@@ -231,7 +518,7 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        lp.bottomMargin = dp(12);
+        lp.bottomMargin = dp(10);
         return lp;
     }
 
@@ -292,14 +579,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private File ensureBaseCompressedDir() {
-        File dir = new File(Environment.getExternalStorageDirectory(), "DCIM/Compressed");
-        if (!dir.exists()) {
-            dir.mkdirs();
-        }
-        return dir;
-    }
-
     private void launchFilePicker() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -322,11 +601,435 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void launchNativeSingleFolderPicker() {
+        Toast.makeText(
+                this,
+                "Tip: External SD cards / system-picked locations can be slower than internal storage.",
+                Toast.LENGTH_LONG
+        ).show();
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivityForResult(intent, REQ_PICK_SINGLE_FOLDER_SAF);
+        } catch (Exception e) {
+            Toast.makeText(this, "No system folder picker available on this device.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private interface PresetCallback {
+        void onSelected(Preset preset);
+    }
+
+    private void showBasicPresetDialog(Preset currentPreset, PresetCallback onChosen) {
+        if (isFinishing() || isDestroyed()) return;
+
+        List<Preset> allPresets = new ArrayList<>();
+        allPresets.addAll(Preset.builtInPresets());
+        allPresets.addAll(loadCustomPresets());
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(dp(18), dp(12), dp(18), dp(6));
+
+        TextView labelPreset = new TextView(this);
+        labelPreset.setText("Basic Preset:");
+        labelPreset.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        container.addView(labelPreset);
+
+        Spinner presetSpinner = new Spinner(this);
+        List<String> presetNames = new ArrayList<>();
+        int selectedPresetIdx = 0;
+        for (int i = 0; i < allPresets.size(); i++) {
+            Preset p = allPresets.get(i);
+            presetNames.add(p.name + " (" + describePresetShort(p) + ")");
+            if (p.name.equalsIgnoreCase(currentPreset.name)) {
+                selectedPresetIdx = i;
+            }
+        }
+        ArrayAdapter<String> presetAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, presetNames);
+        presetSpinner.setAdapter(presetAdapter);
+        presetSpinner.setSelection(selectedPresetIdx);
+        container.addView(presetSpinner);
+
+        TextView labelImgFmt = new TextView(this);
+        labelImgFmt.setText("Image Output Format:");
+        labelImgFmt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        labelImgFmt.setPadding(0, dp(12), 0, 0);
+        container.addView(labelImgFmt);
+
+        final String[] fmtValues = new String[]{IMG_FMT_WEBP_JPG, IMG_FMT_WEBP, IMG_FMT_JPG, IMG_FMT_PNG};
+        final String[] fmtLabels = new String[]{
+                "WebP saved as _webp.jpg (Default)",
+                "Real .webp (Native WebP)",
+                "Real .jpg (Universal compatibility)",
+                "Lossless .png"
+        };
+        Spinner fmtSpinner = new Spinner(this);
+        fmtSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, fmtLabels));
+        int fmtIdx = 0;
+        for (int i = 0; i < fmtValues.length; i++) {
+            if (fmtValues[i].equals(currentPreset.imageFormat)) {
+                fmtIdx = i;
+                break;
+            }
+        }
+        fmtSpinner.setSelection(fmtIdx);
+        container.addView(fmtSpinner);
+
+        final Preset working = currentPreset.copy();
+        final boolean[] ignoreInitialSelect = new boolean[]{true};
+        presetSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(android.widget.AdapterView<?> parent, View view, int position, long id) {
+                if (ignoreInitialSelect[0]) {
+                    ignoreInitialSelect[0] = false;
+                    return;
+                }
+                Preset picked = allPresets.get(position);
+                working.name = picked.name;
+                working.videoCodec = picked.videoCodec;
+                working.videoBitrateKbps = picked.videoBitrateKbps;
+                working.videoMaxRes = picked.videoMaxRes;
+                working.audioMode = picked.audioMode;
+                working.imageFormat = picked.imageFormat;
+                working.imageQuality = picked.imageQuality;
+                working.imageMaxRes = picked.imageMaxRes;
+                working.preserveParentFolder = picked.preserveParentFolder;
+
+                for (int i = 0; i < fmtValues.length; i++) {
+                    if (fmtValues[i].equals(working.imageFormat)) {
+                        fmtSpinner.setSelection(i);
+                        break;
+                    }
+                }
+            }
+
+            @Override
+            public void onNothingSelected(android.widget.AdapterView<?> parent) {
+            }
+        });
+
+        TextView guardNote = new TextView(this);
+        guardNote.setText("Video \"Don't grow bigger\" protection is always enabled.");
+        guardNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        guardNote.setPadding(0, dp(10), 0, dp(4));
+        container.addView(guardNote);
+
+        Button saveDefaultBtn = createMenuButton("Save as Default");
+        saveDefaultBtn.setOnClickListener(v -> {
+            working.imageFormat = fmtValues[fmtSpinner.getSelectedItemPosition()];
+            saveDefaultPreset(working);
+            Toast.makeText(this, "Saved \"" + working.name + "\" as default.", Toast.LENGTH_SHORT).show();
+        });
+        container.addView(saveDefaultBtn, createButtonLayoutParams());
+
+        Button resetBtn = createMenuButton("Reset to Factory Default");
+        resetBtn.setOnClickListener(v -> {
+            resetAllToDefaults();
+            Toast.makeText(this, "Reset preset and save location to defaults.", Toast.LENGTH_SHORT).show();
+            if (onChosen != null) onChosen.onSelected(loadDefaultPreset());
+        });
+        container.addView(resetBtn, createButtonLayoutParams());
+
+        new AlertDialog.Builder(this)
+                .setTitle("Presets — Basic")
+                .setView(container)
+                .setPositiveButton("Use Preset", (d, w) -> {
+                    working.imageFormat = fmtValues[fmtSpinner.getSelectedItemPosition()];
+                    if (onChosen != null) onChosen.onSelected(working);
+                })
+                .setNeutralButton("Advanced", (d, w) -> {
+                    working.imageFormat = fmtValues[fmtSpinner.getSelectedItemPosition()];
+                    showAdvancedPresetDialog(working, onChosen);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showAdvancedPresetDialog(Preset currentPreset, PresetCallback onChosen) {
+        if (isFinishing() || isDestroyed()) return;
+
+        final Preset working = currentPreset.copy();
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(dp(18), dp(12), dp(18), dp(8));
+        scroll.addView(container);
+
+        // Video Codec
+        container.addView(makeFieldLabel("Video Codec:"));
+        final String[] codecVals = new String[]{CODEC_HEVC, CODEC_H264};
+        final String[] codecLabels = new String[]{"HEVC / H.265 (Smaller files)", "H.264 (Older device compatibility)"};
+        Spinner codecSpinner = makeSpinner(codecLabels, indexOf(codecVals, working.videoCodec));
+        container.addView(codecSpinner);
+
+        // Video Bitrate
+        container.addView(makeFieldLabel("Max Video Bitrate:"));
+        final int[] bitrateVals = new int[]{1000, 1500, 2000, 3000, 5000, 8000};
+        final String[] bitrateLabels = new String[]{"1 Mbps", "1.5 Mbps", "2 Mbps", "3 Mbps (Default)", "5 Mbps", "8 Mbps"};
+        Spinner bitrateSpinner = makeSpinner(bitrateLabels, indexOfInt(bitrateVals, working.videoBitrateKbps, 3));
+        container.addView(bitrateSpinner);
+
+        // Video Resolution
+        container.addView(makeFieldLabel("Video Max Resolution:"));
+        final int[] resVals = new int[]{0, 1080, 720};
+        final String[] resLabels = new String[]{"Original", "Cap at 1080p", "Cap at 720p"};
+        Spinner resSpinner = makeSpinner(resLabels, indexOfInt(resVals, working.videoMaxRes, 0));
+        container.addView(resSpinner);
+
+        // Audio Mode
+        container.addView(makeFieldLabel("Audio Track:"));
+        final String[] audioVals = new String[]{AUDIO_COPY, AUDIO_AAC};
+        final String[] audioLabels = new String[]{"Copy Original (AAC fallback)", "Re-encode AAC 128k"};
+        Spinner audioSpinner = makeSpinner(audioLabels, indexOf(audioVals, working.audioMode));
+        container.addView(audioSpinner);
+
+        // Image Format
+        container.addView(makeFieldLabel("Image Format:"));
+        final String[] fmtVals = new String[]{IMG_FMT_WEBP_JPG, IMG_FMT_WEBP, IMG_FMT_JPG, IMG_FMT_PNG};
+        final String[] fmtLabels = new String[]{"WebP as _webp.jpg", "Native .webp", "Real .jpg", "Lossless .png"};
+        Spinner imgFmtSpinner = makeSpinner(fmtLabels, indexOf(fmtVals, working.imageFormat));
+        container.addView(imgFmtSpinner);
+
+        // Image Quality
+        container.addView(makeFieldLabel("Image Quality:"));
+        final int[] qVals = new int[]{50, 65, 75, 84, 92};
+        final String[] qLabels = new String[]{"50 (Tiny)", "65 (Small)", "75 (Compact)", "84 (Balanced Default)", "92 (High)"};
+        Spinner imgQSpinner = makeSpinner(qLabels, indexOfInt(qVals, working.imageQuality, 3));
+        container.addView(imgQSpinner);
+
+        // Image Max Resolution
+        container.addView(makeFieldLabel("Image Max Side:"));
+        final int[] imgResVals = new int[]{0, 2048, 1280};
+        final String[] imgResLabels = new String[]{"Original", "Max 2048px", "Max 1280px"};
+        Spinner imgResSpinner = makeSpinner(imgResLabels, indexOfInt(imgResVals, working.imageMaxRes, 0));
+        container.addView(imgResSpinner);
+
+        CheckBox preserveFolderCb = new CheckBox(this);
+        preserveFolderCb.setText("Preserve <ParentFolder> subfolder");
+        preserveFolderCb.setChecked(working.preserveParentFolder);
+        container.addView(preserveFolderCb);
+
+        CheckBox autoShareCb = new CheckBox(this);
+        autoShareCb.setText("Auto-start on Share (skip confirmation)");
+        autoShareCb.setChecked(isAutoStartOnShare());
+        container.addView(autoShareCb);
+
+        Runnable readInputs = () -> {
+            working.videoCodec = codecVals[codecSpinner.getSelectedItemPosition()];
+            working.videoBitrateKbps = bitrateVals[bitrateSpinner.getSelectedItemPosition()];
+            working.videoMaxRes = resVals[resSpinner.getSelectedItemPosition()];
+            working.audioMode = audioVals[audioSpinner.getSelectedItemPosition()];
+            working.imageFormat = fmtVals[imgFmtSpinner.getSelectedItemPosition()];
+            working.imageQuality = qVals[imgQSpinner.getSelectedItemPosition()];
+            working.imageMaxRes = imgResVals[imgResSpinner.getSelectedItemPosition()];
+            working.preserveParentFolder = preserveFolderCb.isChecked();
+            setAutoStartOnShare(autoShareCb.isChecked());
+        };
+
+        Button saveNamedBtn = createMenuButton("Save as Named Preset");
+        saveNamedBtn.setOnClickListener(v -> {
+            readInputs.run();
+            EditText nameInput = new EditText(this);
+            nameInput.setHint("My Preset");
+            new AlertDialog.Builder(this)
+                    .setTitle("Save Preset")
+                    .setView(nameInput)
+                    .setPositiveButton("Save", (d, w) -> {
+                        String n = nameInput.getText().toString().trim();
+                        if (n.isEmpty()) n = "Custom Preset";
+                        working.name = n;
+                        saveOrUpdateCustomPreset(working);
+                        Toast.makeText(this, "Saved preset \"" + n + "\".", Toast.LENGTH_SHORT).show();
+                    })
+                    .setNegativeButton("Cancel", null)
+                    .show();
+        });
+        container.addView(saveNamedBtn, createButtonLayoutParams());
+
+        Button saveDefaultBtn = createMenuButton("Save as Default");
+        saveDefaultBtn.setOnClickListener(v -> {
+            readInputs.run();
+            if ("Balanced (Default)".equals(working.name)) {
+                working.name = "Custom Default";
+            }
+            saveDefaultPreset(working);
+            Toast.makeText(this, "Saved as default preset.", Toast.LENGTH_SHORT).show();
+        });
+        container.addView(saveDefaultBtn, createButtonLayoutParams());
+
+        Button resetBtn = createMenuButton("Reset to Factory Default");
+        resetBtn.setOnClickListener(v -> {
+            resetAllToDefaults();
+            Toast.makeText(this, "Reset to factory defaults.", Toast.LENGTH_SHORT).show();
+        });
+        container.addView(resetBtn, createButtonLayoutParams());
+
+        new AlertDialog.Builder(this)
+                .setTitle("Presets — Advanced")
+                .setView(scroll)
+                .setPositiveButton("Apply", (d, w) -> {
+                    readInputs.run();
+                    if ("Balanced (Default)".equals(working.name)) {
+                        working.name = "Custom";
+                    }
+                    if (onChosen != null) onChosen.onSelected(working);
+                })
+                .setNeutralButton("Basic", (d, w) -> {
+                    readInputs.run();
+                    showBasicPresetDialog(working, onChosen);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private TextView makeFieldLabel(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tv.setPadding(0, dp(8), 0, dp(2));
+        return tv;
+    }
+
+    private Spinner makeSpinner(String[] labels, int selection) {
+        Spinner s = new Spinner(this);
+        s.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, labels));
+        s.setSelection(Math.max(0, Math.min(selection, labels.length - 1)));
+        return s;
+    }
+
+    private int indexOf(String[] arr, String val) {
+        for (int i = 0; i < arr.length; i++) {
+            if (arr[i].equals(val)) return i;
+        }
+        return 0;
+    }
+
+    private int indexOfInt(int[] arr, int val, int fallback) {
+        for (int i = 0; i < arr.length; i++) {
+            if (arr[i] == val) return i;
+        }
+        return fallback;
+    }
+
+    private String describePresetShort(Preset p) {
+        String codec = CODEC_H264.equals(p.videoCodec) ? "H.264" : "HEVC";
+        String br = (p.videoBitrateKbps / 1000.0) + "M";
+        if (p.videoBitrateKbps % 1000 == 0) br = (p.videoBitrateKbps / 1000) + "M";
+        return codec + " " + br + ", " + formatImageFormatLabel(p.imageFormat);
+    }
+
+    private String formatImageFormatLabel(String fmt) {
+        if (IMG_FMT_WEBP.equals(fmt)) return ".webp";
+        if (IMG_FMT_JPG.equals(fmt)) return ".jpg";
+        if (IMG_FMT_PNG.equals(fmt)) return ".png";
+        return "_webp.jpg";
+    }
+
+    private void showSaveLocationPicker(Runnable onUpdated) {
+        if (isFinishing() || isDestroyed()) return;
+
+        final File storageRoot = Environment.getExternalStorageDirectory();
+        final File[] currentDirHolder = new File[]{ensureSaveBaseDir()};
+        if (!currentDirHolder[0].getAbsolutePath().startsWith(storageRoot.getAbsolutePath())) {
+            currentDirHolder[0] = storageRoot;
+        }
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(dp(16), dp(12), dp(16), dp(4));
+
+        TextView pathHeader = new TextView(this);
+        pathHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        pathHeader.setPadding(dp(4), 0, dp(4), dp(6));
+        container.addView(pathHeader);
+
+        TextView hintView = new TextView(this);
+        hintView.setText("Fast: Internal storage (e.g. DCIM/Compressed).\nSlow: External SD / remote SAF folders require temporary cache copying.");
+        hintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        hintView.setPadding(dp(4), 0, dp(4), dp(10));
+        container.addView(hintView);
+
+        ScrollView scrollView = new ScrollView(this);
+        scrollView.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(300)
+        ));
+        LinearLayout listLayout = new LinearLayout(this);
+        listLayout.setOrientation(LinearLayout.VERTICAL);
+        scrollView.addView(listLayout);
+        container.addView(scrollView);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Choose Save Location")
+                .setView(container)
+                .setPositiveButton("Use This Folder", (d, w) -> {
+                    setCustomSavePath(currentDirHolder[0].getAbsolutePath());
+                    Toast.makeText(this, "Save location: " + formatRelativePathForDisplay(currentDirHolder[0]), Toast.LENGTH_SHORT).show();
+                    if (onUpdated != null) onUpdated.run();
+                })
+                .setNeutralButton("Reset to DCIM/Compressed", (d, w) -> {
+                    setCustomSavePath(null);
+                    Toast.makeText(this, "Reset save location to DCIM/Compressed.", Toast.LENGTH_SHORT).show();
+                    if (onUpdated != null) onUpdated.run();
+                })
+                .setNegativeButton("Cancel", null)
+                .create();
+
+        final Runnable refresh = new Runnable() {
+            @Override
+            public void run() {
+                File cur = currentDirHolder[0];
+                pathHeader.setText("Current: " + formatRelativePathForDisplay(cur));
+                listLayout.removeAllViews();
+
+                String rootAbs = storageRoot.getAbsolutePath();
+                String curAbs = cur.getAbsolutePath();
+                if (!curAbs.equals(rootAbs) && cur.getParentFile() != null) {
+                    TextView upRow = new TextView(MainActivity.this);
+                    upRow.setText(".. (Up to parent folder)");
+                    upRow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                    upRow.setPadding(dp(8), dp(12), dp(8), dp(12));
+                    upRow.setOnClickListener(v -> {
+                        currentDirHolder[0] = cur.getParentFile();
+                        this.run();
+                    });
+                    listLayout.addView(upRow);
+                }
+
+                File[] children = cur.listFiles();
+                if (children == null) return;
+                ArrayList<File> subDirs = new ArrayList<>();
+                for (File f : children) {
+                    if (f.isDirectory() && !f.getName().startsWith(".")) {
+                        subDirs.add(f);
+                    }
+                }
+                subDirs.sort((a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+                for (File sub : subDirs) {
+                    TextView row = new TextView(MainActivity.this);
+                    row.setText(sub.getName() + "/");
+                    row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                    row.setPadding(dp(8), dp(10), dp(8), dp(10));
+                    row.setOnClickListener(v -> {
+                        currentDirHolder[0] = sub;
+                        this.run();
+                    });
+                    listLayout.addView(row);
+                }
+            }
+        };
+
+        dialog.show();
+        refresh.run();
+    }
+
     private void showMultiSelectFolderBrowser() {
         if (isFinishing() || isDestroyed()) return;
 
         final File storageRoot = Environment.getExternalStorageDirectory();
-        final File compressedDir = ensureBaseCompressedDir();
+        final File saveBaseDir = ensureSaveBaseDir();
         final File[] currentDirHolder = new File[]{storageRoot};
         final Set<String> selectedPaths = new LinkedHashSet<>();
 
@@ -346,11 +1049,10 @@ public class MainActivity extends Activity {
         container.addView(hintView);
 
         ScrollView scrollView = new ScrollView(this);
-        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+        scrollView.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(360)
-        );
-        scrollView.setLayoutParams(scrollLp);
+        ));
 
         LinearLayout listLayout = new LinearLayout(this);
         listLayout.setOrientation(LinearLayout.VERTICAL);
@@ -413,7 +1115,7 @@ public class MainActivity extends Activity {
 
                 ArrayList<File> subDirs = new ArrayList<>();
                 for (File f : children) {
-                    if (f.isDirectory() && !f.getName().startsWith(".") && !isCompressedDirectory(f, compressedDir)) {
+                    if (f.isDirectory() && !f.getName().startsWith(".") && !isOutputDirectory(f, saveBaseDir)) {
                         subDirs.add(f);
                     }
                 }
@@ -457,12 +1159,11 @@ public class MainActivity extends Activity {
                     label.setText(sub.getName() + "/");
                     label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
                     label.setPadding(dp(8), dp(8), dp(8), dp(8));
-                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    label.setLayoutParams(new LinearLayout.LayoutParams(
                             0,
                             LinearLayout.LayoutParams.WRAP_CONTENT,
                             1.0f
-                    );
-                    label.setLayoutParams(lp);
+                    ));
                     label.setOnClickListener(v -> {
                         currentDirHolder[0] = sub;
                         this.run();
@@ -488,7 +1189,7 @@ public class MainActivity extends Activity {
         scanDialog.setCancelable(false);
         scanDialog.show();
 
-        File compressedDir = ensureBaseCompressedDir();
+        File saveBaseDir = ensureSaveBaseDir();
 
         new Thread(() -> {
             ArrayList<MediaItem> foundItems = new ArrayList<>();
@@ -496,11 +1197,11 @@ public class MainActivity extends Activity {
 
             for (String path : folderPaths) {
                 File folder = new File(path);
-                if (!folder.exists() || !folder.isDirectory() || isCompressedDirectory(folder, compressedDir)) {
+                if (!folder.exists() || !folder.isDirectory() || isOutputDirectory(folder, saveBaseDir)) {
                     continue;
                 }
                 String parentFolderName = sanitizeFolderName(folder.getName());
-                scanDirectoryRecursive(folder, parentFolderName, compressedDir, foundItems, seenFiles);
+                scanDirectoryRecursive(folder, parentFolderName, saveBaseDir, foundItems, seenFiles);
             }
 
             runOnUiThread(() -> {
@@ -511,7 +1212,7 @@ public class MainActivity extends Activity {
                     Toast.makeText(MainActivity.this, "No supported photo, video, or .ts files found.", Toast.LENGTH_LONG).show();
                     return;
                 }
-                startCompression(foundItems, false);
+                startCompression(foundItems, activePreset, false);
             });
         }).start();
     }
@@ -519,11 +1220,11 @@ public class MainActivity extends Activity {
     private void scanDirectoryRecursive(
             File dir,
             String selectedFolderName,
-            File compressedDir,
+            File saveBaseDir,
             List<MediaItem> outItems,
             Set<String> seenFiles
     ) {
-        if (isCompressedDirectory(dir, compressedDir)) {
+        if (isOutputDirectory(dir, saveBaseDir)) {
             return;
         }
         File[] children = dir.listFiles();
@@ -534,7 +1235,7 @@ public class MainActivity extends Activity {
         for (File child : children) {
             if (child.getName().startsWith(".")) continue;
             if (child.isDirectory()) {
-                scanDirectoryRecursive(child, selectedFolderName, compressedDir, outItems, seenFiles);
+                scanDirectoryRecursive(child, selectedFolderName, saveBaseDir, outItems, seenFiles);
             } else if (child.isFile()) {
                 MediaType type = detectMediaType(child.getName(), null);
                 if (type != MediaType.UNSUPPORTED && seenFiles.add(child.getAbsolutePath())) {
@@ -544,10 +1245,123 @@ public class MainActivity extends Activity {
         }
     }
 
-    private boolean isCompressedDirectory(File dir, File compressedDir) {
+    private boolean isOutputDirectory(File dir, File saveBaseDir) {
         String p = dir.getAbsolutePath().toLowerCase(Locale.US);
-        String c = compressedDir.getAbsolutePath().toLowerCase(Locale.US);
-        return p.equals(c) || p.startsWith(c + "/") || p.endsWith("/dcim/compressed");
+        String c = saveBaseDir.getAbsolutePath().toLowerCase(Locale.US);
+        String def = getDefaultCompressedDir().getAbsolutePath().toLowerCase(Locale.US);
+        return p.equals(c) || p.startsWith(c + "/")
+                || p.equals(def) || p.startsWith(def + "/");
+    }
+
+    private void scanSafTreeAndCompress(Uri treeUri) {
+        ProgressDialog scanDialog = new ProgressDialog(this);
+        scanDialog.setTitle("Super Compressor");
+        scanDialog.setMessage("Scanning folder...");
+        scanDialog.setIndeterminate(true);
+        scanDialog.setCancelable(false);
+        scanDialog.show();
+
+        new Thread(() -> {
+            ArrayList<MediaItem> foundItems = new ArrayList<>();
+            Set<String> seenUris = new HashSet<>();
+            try {
+                String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                String folderName = getTreeFolderName(treeUri, rootDocId);
+                scanSafRecursive(treeUri, rootDocId, folderName, foundItems, seenUris);
+            } catch (Exception ignored) {
+            }
+
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed() && scanDialog.isShowing()) {
+                    scanDialog.dismiss();
+                }
+                if (foundItems.isEmpty()) {
+                    Toast.makeText(MainActivity.this, "No supported photo, video, or .ts files found.", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                startCompression(foundItems, activePreset, false);
+            });
+        }).start();
+    }
+
+    private void scanSafRecursive(
+            Uri treeUri,
+            String parentDocId,
+            String selectedFolderName,
+            List<MediaItem> outItems,
+            Set<String> seenUris
+    ) {
+        if (isCompressedDocId(parentDocId)) return;
+
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        String[] projection = new String[]{
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+
+        try (Cursor cursor = getContentResolver().query(childrenUri, projection, null, null, null)) {
+            if (cursor == null) return;
+            int idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+            int nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+            int mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+
+            while (cursor.moveToNext()) {
+                String docId = idCol >= 0 ? cursor.getString(idCol) : null;
+                String displayName = nameCol >= 0 ? cursor.getString(nameCol) : null;
+                String mime = mimeCol >= 0 ? cursor.getString(mimeCol) : null;
+                if (docId == null) continue;
+
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    if (!isCompressedDocId(docId)) {
+                        scanSafRecursive(treeUri, docId, selectedFolderName, outItems, seenUris);
+                    }
+                } else {
+                    MediaType type = detectMediaType(displayName, mime);
+                    if (type != MediaType.UNSUPPORTED) {
+                        Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                        if (seenUris.add(fileUri.toString())) {
+                            outItems.add(new MediaItem(fileUri, displayName, mime, type, selectedFolderName));
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean isCompressedDocId(String docId) {
+        if (docId == null) return false;
+        int colon = docId.indexOf(':');
+        String rel = (colon >= 0 && colon + 1 < docId.length() ? docId.substring(colon + 1) : docId).toLowerCase(Locale.US);
+        return rel.equals("dcim/compressed") || rel.startsWith("dcim/compressed/");
+    }
+
+    private String getTreeFolderName(Uri treeUri, String rootDocId) {
+        try {
+            Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId);
+            try (Cursor c = getContentResolver().query(
+                    docUri,
+                    new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME},
+                    null,
+                    null,
+                    null
+            )) {
+                if (c != null && c.moveToFirst()) {
+                    int idx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+                    if (idx >= 0) {
+                        String name = sanitizeFolderName(c.getString(idx));
+                        if (!name.isEmpty()) return name;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        int colon = rootDocId.indexOf(':');
+        String rel = colon >= 0 && colon + 1 < rootDocId.length() ? rootDocId.substring(colon + 1) : rootDocId;
+        int slash = rel.lastIndexOf('/');
+        String fallback = sanitizeFolderName(slash >= 0 ? rel.substring(slash + 1) : rel);
+        return fallback.isEmpty() ? "Folder" : fallback;
     }
 
     private void handleShareIntent(Intent intent) {
@@ -577,7 +1391,81 @@ public class MainActivity extends Activity {
             return;
         }
 
-        startCompression(items, true);
+        if (isAutoStartOnShare()) {
+            startCompression(items, activePreset, true);
+        } else {
+            showShareConfirmationDialog(items, activePreset.copy());
+        }
+    }
+
+    private void showShareConfirmationDialog(ArrayList<MediaItem> items, Preset batchPreset) {
+        if (isFinishing() || isDestroyed()) return;
+
+        int vidCount = 0;
+        int imgCount = 0;
+        for (MediaItem m : items) {
+            if (m.mediaType == MediaType.VIDEO) vidCount++;
+            else if (m.mediaType == MediaType.IMAGE) imgCount++;
+        }
+
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(dp(20), dp(14), dp(20), dp(6));
+
+        TextView summaryView = new TextView(this);
+        summaryView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        layout.addView(summaryView);
+
+        CheckBox autoStartCb = new CheckBox(this);
+        autoStartCb.setText("Auto-start on Share (skip confirmation next time)");
+        autoStartCb.setChecked(isAutoStartOnShare());
+        autoStartCb.setPadding(0, dp(10), 0, 0);
+        layout.addView(autoStartCb);
+
+        final int fVid = vidCount;
+        final int fImg = imgCount;
+        Runnable updateSummary = () -> {
+            String savePath = formatRelativePathForDisplay(ensureSaveBaseDir());
+            summaryView.setText(
+                    "Files: " + items.size() + " (" + fVid + " video(s), " + fImg + " image(s))\n"
+                            + "Preset: " + batchPreset.name + " (" + describePresetShort(batchPreset) + ")\n"
+                            + "Save to: " + savePath + (batchPreset.preserveParentFolder ? "/<ParentFolder>/" : "/")
+            );
+        };
+        updateSummary.run();
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Super Compressor")
+                .setView(layout)
+                .setPositiveButton("Compress", (d, w) -> {
+                    setAutoStartOnShare(autoStartCb.isChecked());
+                    startCompression(items, batchPreset, true);
+                })
+                .setNeutralButton("Change Preset", null)
+                .setNegativeButton("Change Save", null)
+                .setOnCancelListener(d -> finish())
+                .create();
+
+        dialog.show();
+
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v ->
+                showBasicPresetDialog(batchPreset, chosen -> {
+                    batchPreset.name = chosen.name;
+                    batchPreset.videoCodec = chosen.videoCodec;
+                    batchPreset.videoBitrateKbps = chosen.videoBitrateKbps;
+                    batchPreset.videoMaxRes = chosen.videoMaxRes;
+                    batchPreset.audioMode = chosen.audioMode;
+                    batchPreset.imageFormat = chosen.imageFormat;
+                    batchPreset.imageQuality = chosen.imageQuality;
+                    batchPreset.imageMaxRes = chosen.imageMaxRes;
+                    batchPreset.preserveParentFolder = chosen.preserveParentFolder;
+                    updateSummary.run();
+                })
+        );
+
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v ->
+                showSaveLocationPicker(updateSummary)
+        );
     }
 
     private ArrayList<MediaItem> buildMediaItemsFromUris(List<Uri> uris) {
@@ -627,15 +1515,39 @@ public class MainActivity extends Activity {
                 Toast.makeText(this, "No supported media files selected.", Toast.LENGTH_SHORT).show();
                 return;
             }
-            startCompression(items, false);
+            startCompression(items, activePreset, false);
+            return;
+        }
+
+        if (requestCode == REQ_PICK_SINGLE_FOLDER_SAF) {
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+            Uri treeUri = data.getData();
+            try {
+                getContentResolver().takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception ignored) {
+            }
+            scanSafTreeAndCompress(treeUri);
+            return;
+        }
+
+        if (requestCode == REQ_EXPORT_BACKUP) {
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+            exportSettingsToUri(data.getData());
+            return;
+        }
+
+        if (requestCode == REQ_IMPORT_BACKUP) {
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+            importSettingsFromUri(data.getData());
         }
     }
 
-    private void startCompression(List<MediaItem> items, boolean finishAfter) {
+    private void startCompression(List<MediaItem> items, Preset presetUsed, boolean finishAfter) {
         if (isProcessing) return;
         isProcessing = true;
 
-        File baseCompressedDir = ensureBaseCompressedDir();
+        final Preset preset = presetUsed != null ? presetUsed.copy() : Preset.createBalancedDefault();
+        final File saveBaseDir = ensureSaveBaseDir();
 
         progressDialog = new ProgressDialog(this);
         progressDialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
@@ -670,6 +1582,8 @@ public class MainActivity extends Activity {
             ArrayList<MediaItem> successfulItems = new ArrayList<>();
             Set<String> destinationPaths = new LinkedHashSet<>();
             int totalFiles = items.size();
+            long totalOriginalBytes = 0;
+            long totalOutputBytes = 0;
 
             for (int i = 0; i < totalFiles; i++) {
                 MediaItem item = items.get(i);
@@ -710,20 +1624,20 @@ public class MainActivity extends Activity {
                     baseName = "compressed_" + System.currentTimeMillis();
                 }
 
-                File outDir = baseCompressedDir;
-                if (item.parentFolder != null && !item.parentFolder.isEmpty()
-                        && !"Compressed".equalsIgnoreCase(item.parentFolder)) {
-                    outDir = new File(baseCompressedDir, item.parentFolder);
+                File outDir = saveBaseDir;
+                if (preset.preserveParentFolder
+                        && item.parentFolder != null
+                        && !item.parentFolder.isEmpty()
+                        && !item.parentFolder.equalsIgnoreCase(saveBaseDir.getName())) {
+                    outDir = new File(saveBaseDir, item.parentFolder);
                 }
                 if (!outDir.exists()) {
                     outDir.mkdirs();
                 }
 
-                boolean isVideo = item.mediaType == MediaType.VIDEO;
-                boolean itemSuccess;
-
-                if (isVideo) {
-                    itemSuccess = compressVideoWithGuard(
+                long outputBytes;
+                if (item.mediaType == MediaType.VIDEO) {
+                    outputBytes = compressVideoWithGuard(
                             inputFile,
                             originalSize,
                             outDir,
@@ -732,23 +1646,29 @@ public class MainActivity extends Activity {
                             origName,
                             currentFileNum,
                             totalFiles,
-                            baseCompressedDir
+                            saveBaseDir,
+                            preset
                     );
                 } else {
-                    itemSuccess = compressImageToWebpJpg(
+                    outputBytes = compressImageWithPreset(
                             inputFile,
+                            originalSize,
                             outDir,
                             baseName,
+                            ext,
                             origName,
                             currentFileNum,
                             totalFiles,
-                            baseCompressedDir
+                            saveBaseDir,
+                            preset
                     );
                 }
 
-                if (itemSuccess) {
+                if (outputBytes > 0) {
                     successfulItems.add(item);
                     destinationPaths.add(outDir.getAbsolutePath());
+                    totalOriginalBytes += originalSize;
+                    totalOutputBytes += outputBytes;
                 } else {
                     hasError = true;
                 }
@@ -758,11 +1678,19 @@ public class MainActivity extends Activity {
                 }
             }
 
-            final File targetOpenDir;
-            if (destinationPaths.size() == 1) {
-                targetOpenDir = new File(destinationPaths.iterator().next());
-            } else {
-                targetOpenDir = baseCompressedDir;
+            final File targetOpenDir = destinationPaths.size() == 1
+                    ? new File(destinationPaths.iterator().next())
+                    : saveBaseDir;
+
+            if (!successfulItems.isEmpty()) {
+                recordHistoryEntry(
+                        preset.name,
+                        successfulItems.size(),
+                        totalFiles,
+                        totalOriginalBytes,
+                        totalOutputBytes,
+                        targetOpenDir.getAbsolutePath()
+                );
             }
 
             final boolean finalError = hasError;
@@ -779,7 +1707,7 @@ public class MainActivity extends Activity {
                 if (finalError) {
                     Toast.makeText(this, "Completed with errors. Check error_log.txt", Toast.LENGTH_LONG).show();
                 } else {
-                    Toast.makeText(this, "Success! Saved to " + formatRelativeDisplay(targetOpenDir), Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, "Success! Saved to " + formatRelativePathForDisplay(targetOpenDir), Toast.LENGTH_SHORT).show();
                 }
 
                 pendingDestinationDir = targetOpenDir;
@@ -794,19 +1722,44 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    private boolean compressImageToWebpJpg(
+    private String buildScaleFilter(int maxSide) {
+        if (maxSide <= 0) return "";
+        return " -vf \"scale='if(gte(iw,ih),min(" + maxSide + ",iw),-2)':'if(lt(iw,ih),min(" + maxSide + ",ih),-2)'\"";
+    }
+
+    private long compressImageWithPreset(
             File inputFile,
+            long originalSize,
             File outDir,
             String baseName,
+            String origExt,
             String origName,
             int currentFileNum,
             int totalFiles,
-            File logDir
+            File logDir,
+            Preset preset
     ) {
-        File tempWebp = new File(outDir, ".tmp_img_" + System.currentTimeMillis() + ".webp");
-        String cmd = "-y -i \"" + escapeQuotes(inputFile.getAbsolutePath())
-                + "\" -c:v libwebp -q:v 84 -compression_level 6 \""
-                + escapeQuotes(tempWebp.getAbsolutePath()) + "\"";
+        String fmt = preset.imageFormat != null ? preset.imageFormat : IMG_FMT_WEBP_JPG;
+        String scaleArg = buildScaleFilter(preset.imageMaxRes);
+
+        String tmpExt;
+        String codecArgs;
+        if (IMG_FMT_JPG.equals(fmt)) {
+            tmpExt = ".jpg";
+            int qscale = Math.max(2, Math.min(31, Math.round((100 - preset.imageQuality) * 29f / 99f) + 2));
+            codecArgs = "-c:v mjpeg -q:v " + qscale;
+        } else if (IMG_FMT_PNG.equals(fmt)) {
+            tmpExt = ".png";
+            codecArgs = "-c:v png";
+        } else {
+            tmpExt = ".webp";
+            codecArgs = "-c:v libwebp -q:v " + preset.imageQuality + " -compression_level 6";
+        }
+
+        File tempImg = new File(outDir, ".tmp_img_" + System.currentTimeMillis() + tmpExt);
+        String cmd = "-y -i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
+                + scaleArg + " " + codecArgs + " \""
+                + escapeQuotes(tempImg.getAbsolutePath()) + "\"";
 
         FFmpegKitConfig.enableStatisticsCallback(statistics -> runOnUiThread(() -> {
             if (!isFinishing() && !isDestroyed() && progressDialog != null) {
@@ -827,23 +1780,46 @@ public class MainActivity extends Activity {
             }
         });
 
-        if (!ReturnCode.isSuccess(session.getReturnCode()) || !tempWebp.exists() || tempWebp.length() == 0) {
-            tempWebp.delete();
+        if (!ReturnCode.isSuccess(session.getReturnCode()) || !tempImg.exists() || tempImg.length() == 0) {
+            tempImg.delete();
             appendErrorLog(logDir, origName, session != null ? session.getLogsAsString() : "Image compression failed");
-            return false;
+            return -1;
         }
 
-        File finalOut = getUniqueImageOutputFile(outDir, baseName);
-        boolean moved = moveOrCopyFile(tempWebp, finalOut);
-        if (!moved) {
-            tempWebp.delete();
-            appendErrorLog(logDir, origName, "Failed to rename temporary .webp output to " + finalOut.getName());
-            return false;
+        long outSize = tempImg.length();
+
+        // Hardcoded "don't grow bigger" guard (skip only when user explicitly asks for lossless PNG)
+        if (!IMG_FMT_PNG.equals(fmt) && originalSize > 0 && outSize >= originalSize) {
+            tempImg.delete();
+            String keepExt = (origExt != null && !origExt.isEmpty()) ? origExt : ".jpg";
+            File keepDest = getUniqueOutputFile(outDir, baseName, keepExt);
+            if (copyFile(inputFile, keepDest)) {
+                return keepDest.length();
+            }
+            return -1;
         }
-        return true;
+
+        File finalOut;
+        if (IMG_FMT_WEBP_JPG.equals(fmt)) {
+            finalOut = getUniqueOutputFile(outDir, baseName, "_webp.jpg");
+        } else if (IMG_FMT_WEBP.equals(fmt)) {
+            finalOut = getUniqueOutputFile(outDir, baseName, ".webp");
+        } else if (IMG_FMT_PNG.equals(fmt)) {
+            finalOut = getUniqueOutputFile(outDir, baseName, ".png");
+        } else {
+            finalOut = getUniqueOutputFile(outDir, baseName, ".jpg");
+        }
+
+        boolean moved = moveOrCopyFile(tempImg, finalOut);
+        if (!moved) {
+            tempImg.delete();
+            appendErrorLog(logDir, origName, "Failed to finalize image output " + finalOut.getName());
+            return -1;
+        }
+        return finalOut.length();
     }
 
-    private boolean compressVideoWithGuard(
+    private long compressVideoWithGuard(
             File inputFile,
             long originalSize,
             File outDir,
@@ -852,7 +1828,8 @@ public class MainActivity extends Activity {
             String origName,
             int currentFileNum,
             int totalFiles,
-            File logDir
+            File logDir,
+            Preset preset
     ) {
         long totalDurationMs = 0;
         long sourceVideoBitrate = 0;
@@ -889,12 +1866,16 @@ public class MainActivity extends Activity {
             sourceVideoBitrate = (originalSize * 8L * 1000L) / totalDurationMs;
         }
 
-        long targetBitrate = TARGET_VIDEO_BITRATE_BPS;
-        if (sourceVideoBitrate > 0 && sourceVideoBitrate <= TARGET_VIDEO_BITRATE_BPS) {
+        long targetBitrate = Math.max(MIN_VIDEO_BITRATE_BPS, preset.videoBitrateKbps * 1000L);
+        if (sourceVideoBitrate > 0 && sourceVideoBitrate <= targetBitrate) {
             targetBitrate = Math.max(MIN_VIDEO_BITRATE_BPS, (long) (sourceVideoBitrate * 0.75));
         }
 
         String bitrateArg = (targetBitrate / 1000L) + "k";
+        String codec = CODEC_H264.equals(preset.videoCodec) ? CODEC_H264 : CODEC_HEVC;
+        String scaleArg = buildScaleFilter(preset.videoMaxRes);
+        String audioArg = AUDIO_AAC.equals(preset.audioMode) ? "-c:a aac -b:a 128k" : "-c:a copy";
+
         File tempMp4 = new File(outDir, ".tmp_vid_" + System.currentTimeMillis() + ".mp4");
 
         final long finalDuration = totalDurationMs;
@@ -928,16 +1909,16 @@ public class MainActivity extends Activity {
             }
         });
 
-        String cmd = "-y -fflags +genpts -i \"" + escapeQuotes(inputFile.getAbsolutePath())
-                + "\" -c:v hevc_mediacodec -b:v " + bitrateArg + " -c:a copy \""
+        String cmd = "-y -fflags +genpts -i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
+                + scaleArg + " -c:v " + codec + " -b:v " + bitrateArg + " " + audioArg + " \""
                 + escapeQuotes(tempMp4.getAbsolutePath()) + "\"";
 
         FFmpegSession session = FFmpegKit.execute(cmd);
 
-        if (!ReturnCode.isSuccess(session.getReturnCode())) {
+        if (!ReturnCode.isSuccess(session.getReturnCode()) && AUDIO_COPY.equals(preset.audioMode)) {
             tempMp4.delete();
-            String audioFallbackCmd = "-y -fflags +genpts -i \"" + escapeQuotes(inputFile.getAbsolutePath())
-                    + "\" -c:v hevc_mediacodec -b:v " + bitrateArg + " -c:a aac -b:a 128k \""
+            String audioFallbackCmd = "-y -fflags +genpts -i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
+                    + scaleArg + " -c:v " + codec + " -b:v " + bitrateArg + " -c:a aac -b:a 128k \""
                     + escapeQuotes(tempMp4.getAbsolutePath()) + "\"";
             session = FFmpegKit.execute(audioFallbackCmd);
         }
@@ -953,14 +1934,18 @@ public class MainActivity extends Activity {
         if (!ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) {
             tempMp4.delete();
             appendErrorLog(logDir, origName, session != null ? session.getLogsAsString() : "Video compression failed");
-            return false;
+            return -1;
         }
 
+        // Hardcoded "don't grow bigger" guard
         if (originalSize > 0 && tempMp4.length() >= originalSize) {
             tempMp4.delete();
             String keepExt = (origExt != null && !origExt.isEmpty()) ? origExt : ".mp4";
             File keepDest = getUniqueOutputFile(outDir, baseName, keepExt);
-            return copyFile(inputFile, keepDest);
+            if (copyFile(inputFile, keepDest)) {
+                return keepDest.length();
+            }
+            return -1;
         }
 
         File finalOut = getUniqueOutputFile(outDir, baseName, ".mp4");
@@ -968,9 +1953,199 @@ public class MainActivity extends Activity {
         if (!moved) {
             tempMp4.delete();
             appendErrorLog(logDir, origName, "Failed to finalize output " + finalOut.getName());
-            return false;
+            return -1;
         }
-        return true;
+        return finalOut.length();
+    }
+
+    private void recordHistoryEntry(
+            String presetName,
+            int succeeded,
+            int total,
+            long origBytes,
+            long outBytes,
+            String destPath
+    ) {
+        try {
+            String raw = prefs().getString(KEY_HISTORY, "[]");
+            JSONArray arr = new JSONArray(raw);
+
+            JSONObject entry = new JSONObject();
+            entry.put("time", System.currentTimeMillis());
+            entry.put("preset", presetName);
+            entry.put("succeeded", succeeded);
+            entry.put("total", total);
+            entry.put("origBytes", origBytes);
+            entry.put("outBytes", outBytes);
+            entry.put("destPath", destPath);
+
+            JSONArray updated = new JSONArray();
+            updated.put(entry);
+            for (int i = 0; i < arr.length() && i < MAX_HISTORY_ENTRIES - 1; i++) {
+                updated.put(arr.get(i));
+            }
+            prefs().edit().putString(KEY_HISTORY, updated.toString()).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void showHistoryDialog() {
+        if (isFinishing() || isDestroyed()) return;
+
+        JSONArray arr;
+        try {
+            arr = new JSONArray(prefs().getString(KEY_HISTORY, "[]"));
+        } catch (Exception e) {
+            arr = new JSONArray();
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(18), dp(12), dp(18), dp(12));
+        scroll.addView(list);
+
+        if (arr.length() == 0) {
+            TextView empty = new TextView(this);
+            empty.setText("No compression history yet.");
+            empty.setPadding(dp(4), dp(12), dp(4), dp(12));
+            list.addView(empty);
+        } else {
+            SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault());
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.optJSONObject(i);
+                if (obj == null) continue;
+                long time = obj.optLong("time", 0);
+                String preset = obj.optString("preset", "Default");
+                int ok = obj.optInt("succeeded", 0);
+                int tot = obj.optInt("total", 0);
+                long origB = obj.optLong("origBytes", 0);
+                long outB = obj.optLong("outBytes", 0);
+                String dest = obj.optString("destPath", "");
+
+                double origMb = origB / (1024.0 * 1024.0);
+                double outMb = outB / (1024.0 * 1024.0);
+                int savedPct = origB > 0 ? (int) Math.round(((origB - outB) * 100.0) / origB) : 0;
+
+                TextView row = new TextView(this);
+                row.setText(String.format(
+                        Locale.getDefault(),
+                        "%s • %d/%d file(s)\nPreset: %s\n%.2f MB → %.2f MB (%d%% saved)\nTap to open: %s\n",
+                        sdf.format(new Date(time)),
+                        ok,
+                        tot,
+                        preset,
+                        origMb,
+                        outMb,
+                        savedPct,
+                        dest
+                ));
+                row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                row.setPadding(dp(6), dp(8), dp(6), dp(8));
+                if (!dest.isEmpty()) {
+                    row.setOnClickListener(v -> openFolder(new File(dest), false));
+                }
+                list.addView(row);
+            }
+        }
+
+        new AlertDialog.Builder(this)
+                .setTitle("Compression History")
+                .setView(scroll)
+                .setPositiveButton("Close", null)
+                .setNeutralButton("Clear History", (d, w) -> {
+                    prefs().edit().remove(KEY_HISTORY).apply();
+                    Toast.makeText(this, "History cleared.", Toast.LENGTH_SHORT).show();
+                })
+                .show();
+    }
+
+    private void showBackupRestoreDialog() {
+        if (isFinishing() || isDestroyed()) return;
+
+        new AlertDialog.Builder(this)
+                .setTitle("Backup / Restore Settings")
+                .setMessage("Export your presets, default config, share mode, and save folder to a JSON file, or restore from a saved backup.")
+                .setPositiveButton("Export Backup", (d, w) -> {
+                    Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("application/json");
+                    intent.putExtra(Intent.EXTRA_TITLE, "super_compressor_backup.json");
+                    try {
+                        startActivityForResult(intent, REQ_EXPORT_BACKUP);
+                    } catch (Exception e) {
+                        Toast.makeText(this, "Unable to open file saver.", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNeutralButton("Import Backup", (d, w) -> {
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("*/*");
+                    try {
+                        startActivityForResult(intent, REQ_IMPORT_BACKUP);
+                    } catch (Exception e) {
+                        Toast.makeText(this, "Unable to open file picker.", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void exportSettingsToUri(Uri uri) {
+        try {
+            JSONObject root = new JSONObject();
+            root.put("version", 1);
+            root.put(KEY_DEFAULT_PRESET, new JSONObject(prefs().getString(KEY_DEFAULT_PRESET, Preset.createBalancedDefault().toJson().toString())));
+            root.put(KEY_CUSTOM_PRESETS, new JSONArray(prefs().getString(KEY_CUSTOM_PRESETS, "[]")));
+            String customPath = prefs().getString(KEY_CUSTOM_SAVE_PATH, "");
+            root.put(KEY_CUSTOM_SAVE_PATH, customPath);
+            root.put(KEY_AUTO_START_SHARE, isAutoStartOnShare());
+
+            try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                if (out != null) {
+                    out.write(root.toString(2).getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            Toast.makeText(this, "Settings backup exported.", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "Export failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void importSettingsFromUri(Uri uri) {
+        try {
+            StringBuilder sb = new StringBuilder();
+            try (InputStream in = getContentResolver().openInputStream(uri);
+                 BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    sb.append(line).append('\n');
+                }
+            }
+            JSONObject root = new JSONObject(sb.toString());
+            SharedPreferences.Editor ed = prefs().edit();
+            if (root.has(KEY_DEFAULT_PRESET)) {
+                Preset p = Preset.fromJson(root.getJSONObject(KEY_DEFAULT_PRESET));
+                ed.putString(KEY_DEFAULT_PRESET, p.toJson().toString());
+                activePreset = p;
+            }
+            if (root.has(KEY_CUSTOM_PRESETS)) {
+                ed.putString(KEY_CUSTOM_PRESETS, root.getJSONArray(KEY_CUSTOM_PRESETS).toString());
+            }
+            if (root.has(KEY_CUSTOM_SAVE_PATH)) {
+                String cp = root.optString(KEY_CUSTOM_SAVE_PATH, "");
+                if (cp.isEmpty()) ed.remove(KEY_CUSTOM_SAVE_PATH);
+                else ed.putString(KEY_CUSTOM_SAVE_PATH, cp);
+            }
+            if (root.has(KEY_AUTO_START_SHARE)) {
+                ed.putBoolean(KEY_AUTO_START_SHARE, root.optBoolean(KEY_AUTO_START_SHARE, false));
+            }
+            ed.apply();
+            updateMainConfigSummary();
+            Toast.makeText(this, "Settings restored successfully.", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "Import failed: invalid backup file.", Toast.LENGTH_LONG).show();
+        }
     }
 
     private void promptDeleteOrTrashOriginals(ArrayList<MediaItem> successfulItems) {
@@ -1042,7 +2217,7 @@ public class MainActivity extends Activity {
     }
 
     private void openPendingDestination() {
-        File dir = pendingDestinationDir != null ? pendingDestinationDir : ensureBaseCompressedDir();
+        File dir = pendingDestinationDir != null ? pendingDestinationDir : ensureSaveBaseDir();
         boolean finishAfter = pendingFinishAfterOpen;
         pendingDestinationDir = null;
         pendingFinishAfterOpen = false;
@@ -1083,7 +2258,7 @@ public class MainActivity extends Activity {
         }
 
         if (!opened) {
-            Toast.makeText(this, "Saved to " + relPath, Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "Saved to " + formatRelativePathForDisplay(folder), Toast.LENGTH_LONG).show();
         }
 
         if (finishAfter) {
@@ -1100,18 +2275,14 @@ public class MainActivity extends Activity {
         return "DCIM/Compressed";
     }
 
-    private String formatRelativeDisplay(File folder) {
-        return formatRelativePathForDocuments(folder);
-    }
-
-    private File getUniqueImageOutputFile(File outDir, String baseName) {
-        File candidate = new File(outDir, baseName + "_webp.jpg");
-        int counter = 1;
-        while (candidate.exists()) {
-            candidate = new File(outDir, baseName + "_" + counter + "_webp.jpg");
-            counter++;
+    private String formatRelativePathForDisplay(File folder) {
+        String rootPath = Environment.getExternalStorageDirectory().getAbsolutePath();
+        String folderPath = folder.getAbsolutePath();
+        if (folderPath.equals(rootPath)) return "/";
+        if (folderPath.startsWith(rootPath + "/")) {
+            return folderPath.substring(rootPath.length() + 1);
         }
-        return candidate;
+        return folderPath;
     }
 
     private File getUniqueOutputFile(File outDir, String baseName, String extensionWithDot) {
