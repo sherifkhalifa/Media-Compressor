@@ -1194,9 +1194,10 @@ public class MainActivity extends Activity {
                             }
                         }
                     }
+                    final boolean isTruncated = truncated;
                     String statusSuffix = !indexingComplete.get() ? " (scanning...)" : "";
                     pathHeader.setText("Search \"" + query + "\": " + displayDirs.size()
-                            + (truncated ? "+" : "") + " folder(s)" + statusSuffix
+                            + (isTruncated ? "+" : "") + " folder(s)" + statusSuffix
                             + "  •  " + selectedPaths.size() + " selected");
                 } else {
                     pathHeader.setText("Location: " + relDisplay + "  •  " + selectedPaths.size() + " selected");
@@ -1306,6 +1307,7 @@ public class MainActivity extends Activity {
                     });
                     row.addView(openSubBtn);
 
+                    final boolean rowTruncated = truncated;
                     Runnable applySelectionVisual = () -> {
                         boolean nowSelected = selectedPaths.contains(subPath);
                         GradientDrawable updatedBg = new GradientDrawable();
@@ -1316,7 +1318,7 @@ public class MainActivity extends Activity {
                         if (searchMode) {
                             String statusSuffix = !indexingComplete.get() ? " (scanning...)" : "";
                             pathHeader.setText("Search \"" + query + "\": " + displayDirs.size()
-                                    + (truncated ? "+" : "") + " folder(s)" + statusSuffix
+                                    + (rowTruncated ? "+" : "") + " folder(s)" + statusSuffix
                                     + "  •  " + selectedPaths.size() + " selected");
                         } else {
                             pathHeader.setText("Location: " + relDisplay + "  •  " + selectedPaths.size() + " selected");
