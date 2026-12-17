@@ -13,6 +13,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -26,6 +27,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -59,7 +61,6 @@ public class MainActivity extends Activity {
     private static final int REQ_STORAGE_LEGACY = 102;
     private static final int REQ_TRASH = 123;
     private static final int REQ_PICK_FILES = 201;
-    private static final int REQ_PICK_FOLDER = 202;
 
     private static final int NOTIFY_ID = 1;
     private static final String CHANNEL_ID = "CompressorChannel";
@@ -82,6 +83,7 @@ public class MainActivity extends Activity {
 
     private static class MediaItem {
         final Uri uri;
+        final File sourceFile;
         final String displayName;
         final String mimeType;
         final MediaType mediaType;
@@ -89,8 +91,18 @@ public class MainActivity extends Activity {
 
         MediaItem(Uri uri, String displayName, String mimeType, MediaType mediaType, String parentFolder) {
             this.uri = uri;
+            this.sourceFile = null;
             this.displayName = displayName;
             this.mimeType = mimeType;
+            this.mediaType = mediaType;
+            this.parentFolder = parentFolder;
+        }
+
+        MediaItem(File sourceFile, MediaType mediaType, String parentFolder) {
+            this.uri = null;
+            this.sourceFile = sourceFile;
+            this.displayName = sourceFile.getName();
+            this.mimeType = null;
             this.mediaType = mediaType;
             this.parentFolder = parentFolder;
         }
@@ -99,9 +111,6 @@ public class MainActivity extends Activity {
     private ProgressDialog progressDialog;
     private NotificationManager notificationManager;
     private Notification.Builder notificationBuilder;
-
-    private final ArrayList<Uri> queuedFolderUris = new ArrayList<>();
-    private final ArrayList<String> queuedFolderNames = new ArrayList<>();
 
     private File pendingDestinationDir;
     private boolean pendingFinishAfterOpen = false;
@@ -184,10 +193,10 @@ public class MainActivity extends Activity {
         });
         root.addView(pickFilesBtn, createButtonLayoutParams());
 
-        Button pickFolderBtn = createMenuButton("Pick Folder(s)");
+        Button pickFolderBtn = createMenuButton("Pick Folder(s) (Multi-Select)");
         pickFolderBtn.setOnClickListener(v -> {
             if (!ensureStorageReadyForAction()) return;
-            launchFolderPicker();
+            showMultiSelectFolderBrowser();
         });
         root.addView(pickFolderBtn, createButtonLayoutParams());
 
@@ -313,14 +322,232 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void launchFolderPicker() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        try {
-            startActivityForResult(intent, REQ_PICK_FOLDER);
-        } catch (Exception e) {
-            Toast.makeText(this, "No folder picker available on this device.", Toast.LENGTH_SHORT).show();
+    private void showMultiSelectFolderBrowser() {
+        if (isFinishing() || isDestroyed()) return;
+
+        final File storageRoot = Environment.getExternalStorageDirectory();
+        final File compressedDir = ensureBaseCompressedDir();
+        final File[] currentDirHolder = new File[]{storageRoot};
+        final Set<String> selectedPaths = new LinkedHashSet<>();
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(dp(16), dp(12), dp(16), dp(4));
+
+        TextView pathHeader = new TextView(this);
+        pathHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        pathHeader.setPadding(dp(4), 0, dp(4), dp(8));
+        container.addView(pathHeader);
+
+        TextView hintView = new TextView(this);
+        hintView.setText("Check one or more folders. Tap a folder name to open it.");
+        hintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        hintView.setPadding(dp(4), 0, dp(4), dp(10));
+        container.addView(hintView);
+
+        ScrollView scrollView = new ScrollView(this);
+        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(360)
+        );
+        scrollView.setLayoutParams(scrollLp);
+
+        LinearLayout listLayout = new LinearLayout(this);
+        listLayout.setOrientation(LinearLayout.VERTICAL);
+        scrollView.addView(listLayout);
+        container.addView(scrollView);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Select Folder(s) (0)")
+                .setView(container)
+                .setPositiveButton("Compress Selected", (d, w) -> {
+                    if (!selectedPaths.isEmpty()) {
+                        scanSelectedFoldersAndCompress(new ArrayList<>(selectedPaths));
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .create();
+
+        final Runnable refreshList = new Runnable() {
+            @Override
+            public void run() {
+                File cur = currentDirHolder[0];
+                String rootAbs = storageRoot.getAbsolutePath();
+                String curAbs = cur.getAbsolutePath();
+                String relDisplay = curAbs.equals(rootAbs)
+                        ? "/"
+                        : curAbs.substring(Math.min(rootAbs.length(), curAbs.length()));
+                pathHeader.setText("Location: " + relDisplay);
+
+                dialog.setTitle("Select Folder(s) (" + selectedPaths.size() + ")");
+                Button posBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+                if (posBtn != null) {
+                    posBtn.setEnabled(!selectedPaths.isEmpty());
+                    posBtn.setText(selectedPaths.isEmpty()
+                            ? "Compress Selected"
+                            : "Compress (" + selectedPaths.size() + ")");
+                }
+
+                listLayout.removeAllViews();
+
+                if (!curAbs.equals(rootAbs) && cur.getParentFile() != null) {
+                    TextView upRow = new TextView(MainActivity.this);
+                    upRow.setText(".. (Up to parent folder)");
+                    upRow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                    upRow.setPadding(dp(8), dp(12), dp(8), dp(12));
+                    upRow.setOnClickListener(v -> {
+                        currentDirHolder[0] = cur.getParentFile();
+                        this.run();
+                    });
+                    listLayout.addView(upRow);
+                }
+
+                File[] children = cur.listFiles();
+                if (children == null) {
+                    TextView empty = new TextView(MainActivity.this);
+                    empty.setText("Unable to list this directory.");
+                    empty.setPadding(dp(8), dp(12), dp(8), dp(12));
+                    listLayout.addView(empty);
+                    return;
+                }
+
+                ArrayList<File> subDirs = new ArrayList<>();
+                for (File f : children) {
+                    if (f.isDirectory() && !f.getName().startsWith(".") && !isCompressedDirectory(f, compressedDir)) {
+                        subDirs.add(f);
+                    }
+                }
+                subDirs.sort((a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+
+                if (subDirs.isEmpty()) {
+                    TextView none = new TextView(MainActivity.this);
+                    none.setText("(No subfolders here)");
+                    none.setPadding(dp(8), dp(12), dp(8), dp(12));
+                    listLayout.addView(none);
+                    return;
+                }
+
+                for (File sub : subDirs) {
+                    LinearLayout row = new LinearLayout(MainActivity.this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setPadding(dp(4), dp(6), dp(4), dp(6));
+
+                    CheckBox cb = new CheckBox(MainActivity.this);
+                    String subPath = sub.getAbsolutePath();
+                    cb.setChecked(selectedPaths.contains(subPath));
+                    cb.setOnCheckedChangeListener((buttonView, isChecked) -> {
+                        if (isChecked) {
+                            selectedPaths.add(subPath);
+                        } else {
+                            selectedPaths.remove(subPath);
+                        }
+                        dialog.setTitle("Select Folder(s) (" + selectedPaths.size() + ")");
+                        Button pBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+                        if (pBtn != null) {
+                            pBtn.setEnabled(!selectedPaths.isEmpty());
+                            pBtn.setText(selectedPaths.isEmpty()
+                                    ? "Compress Selected"
+                                    : "Compress (" + selectedPaths.size() + ")");
+                        }
+                    });
+                    row.addView(cb);
+
+                    TextView label = new TextView(MainActivity.this);
+                    label.setText(sub.getName() + "/");
+                    label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                    label.setPadding(dp(8), dp(8), dp(8), dp(8));
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                            0,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            1.0f
+                    );
+                    label.setLayoutParams(lp);
+                    label.setOnClickListener(v -> {
+                        currentDirHolder[0] = sub;
+                        this.run();
+                    });
+                    row.addView(label);
+
+                    listLayout.addView(row);
+                }
+            }
+        };
+
+        dialog.show();
+        refreshList.run();
+    }
+
+    private void scanSelectedFoldersAndCompress(List<String> folderPaths) {
+        if (folderPaths.isEmpty()) return;
+
+        ProgressDialog scanDialog = new ProgressDialog(this);
+        scanDialog.setTitle("Super Compressor");
+        scanDialog.setMessage("Scanning selected folders...");
+        scanDialog.setIndeterminate(true);
+        scanDialog.setCancelable(false);
+        scanDialog.show();
+
+        File compressedDir = ensureBaseCompressedDir();
+
+        new Thread(() -> {
+            ArrayList<MediaItem> foundItems = new ArrayList<>();
+            Set<String> seenFiles = new HashSet<>();
+
+            for (String path : folderPaths) {
+                File folder = new File(path);
+                if (!folder.exists() || !folder.isDirectory() || isCompressedDirectory(folder, compressedDir)) {
+                    continue;
+                }
+                String parentFolderName = sanitizeFolderName(folder.getName());
+                scanDirectoryRecursive(folder, parentFolderName, compressedDir, foundItems, seenFiles);
+            }
+
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed() && scanDialog.isShowing()) {
+                    scanDialog.dismiss();
+                }
+                if (foundItems.isEmpty()) {
+                    Toast.makeText(MainActivity.this, "No supported photo, video, or .ts files found.", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                startCompression(foundItems, false);
+            });
+        }).start();
+    }
+
+    private void scanDirectoryRecursive(
+            File dir,
+            String selectedFolderName,
+            File compressedDir,
+            List<MediaItem> outItems,
+            Set<String> seenFiles
+    ) {
+        if (isCompressedDirectory(dir, compressedDir)) {
+            return;
         }
+        File[] children = dir.listFiles();
+        if (children == null) return;
+
+        Arrays.sort(children, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+
+        for (File child : children) {
+            if (child.getName().startsWith(".")) continue;
+            if (child.isDirectory()) {
+                scanDirectoryRecursive(child, selectedFolderName, compressedDir, outItems, seenFiles);
+            } else if (child.isFile()) {
+                MediaType type = detectMediaType(child.getName(), null);
+                if (type != MediaType.UNSUPPORTED && seenFiles.add(child.getAbsolutePath())) {
+                    outItems.add(new MediaItem(child, type, selectedFolderName));
+                }
+            }
+        }
+    }
+
+    private boolean isCompressedDirectory(File dir, File compressedDir) {
+        String p = dir.getAbsolutePath().toLowerCase(Locale.US);
+        String c = compressedDir.getAbsolutePath().toLowerCase(Locale.US);
+        return p.equals(c) || p.startsWith(c + "/") || p.endsWith("/dcim/compressed");
     }
 
     private void handleShareIntent(Intent intent) {
@@ -401,165 +628,7 @@ public class MainActivity extends Activity {
                 return;
             }
             startCompression(items, false);
-            return;
         }
-
-        if (requestCode == REQ_PICK_FOLDER) {
-            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
-                if (!queuedFolderUris.isEmpty()) {
-                    showFolderQueueDialog();
-                }
-                return;
-            }
-
-            Uri treeUri = data.getData();
-            try {
-                getContentResolver().takePersistableUriPermission(
-                        treeUri,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION
-                );
-            } catch (Exception ignored) {
-            }
-
-            if (!queuedFolderUris.contains(treeUri)) {
-                queuedFolderUris.add(treeUri);
-                String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
-                String folderName = getTreeFolderName(treeUri, rootDocId);
-                queuedFolderNames.add(folderName);
-            }
-
-            showFolderQueueDialog();
-        }
-    }
-
-    private void showFolderQueueDialog() {
-        if (isFinishing() || isDestroyed()) return;
-
-        StringBuilder msg = new StringBuilder();
-        for (String name : queuedFolderNames) {
-            msg.append("• ").append(name).append("\n");
-        }
-        msg.append("\nSubfolders will be scanned recursively (skipping DCIM/Compressed).");
-
-        new AlertDialog.Builder(this)
-                .setTitle("Queued Folders (" + queuedFolderUris.size() + ")")
-                .setMessage(msg.toString())
-                .setPositiveButton("Start Compressing", (dialog, which) -> scanQueuedFoldersAndCompress())
-                .setNeutralButton("Add Another Folder", (dialog, which) -> launchFolderPicker())
-                .setNegativeButton("Cancel", (dialog, which) -> {
-                    queuedFolderUris.clear();
-                    queuedFolderNames.clear();
-                })
-                .setCancelable(false)
-                .show();
-    }
-
-    private void scanQueuedFoldersAndCompress() {
-        final ArrayList<Uri> treesToScan = new ArrayList<>(queuedFolderUris);
-        final ArrayList<String> treeNames = new ArrayList<>(queuedFolderNames);
-        queuedFolderUris.clear();
-        queuedFolderNames.clear();
-
-        if (treesToScan.isEmpty()) return;
-
-        ProgressDialog scanDialog = new ProgressDialog(this);
-        scanDialog.setTitle("Super Compressor");
-        scanDialog.setMessage("Scanning selected folders...");
-        scanDialog.setIndeterminate(true);
-        scanDialog.setCancelable(false);
-        scanDialog.show();
-
-        new Thread(() -> {
-            ArrayList<MediaItem> foundItems = new ArrayList<>();
-            Set<String> seenUris = new HashSet<>();
-
-            for (int i = 0; i < treesToScan.size(); i++) {
-                Uri treeUri = treesToScan.get(i);
-                String rootFolderName = sanitizeFolderName(treeNames.get(i));
-                try {
-                    String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
-                    scanTreeRecursive(treeUri, rootDocId, rootFolderName, foundItems, seenUris);
-                } catch (Exception ignored) {
-                }
-            }
-
-            runOnUiThread(() -> {
-                if (!isFinishing() && !isDestroyed() && scanDialog.isShowing()) {
-                    scanDialog.dismiss();
-                }
-                if (foundItems.isEmpty()) {
-                    Toast.makeText(MainActivity.this, "No supported media files found in selected folder(s).", Toast.LENGTH_LONG).show();
-                    return;
-                }
-                startCompression(foundItems, false);
-            });
-        }).start();
-    }
-
-    private void scanTreeRecursive(
-            Uri treeUri,
-            String parentDocId,
-            String selectedFolderName,
-            List<MediaItem> outItems,
-            Set<String> seenUris
-    ) {
-        if (isCompressedFolderDocId(parentDocId)) {
-            return;
-        }
-
-        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
-        String[] projection = new String[]{
-                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_MIME_TYPE
-        };
-
-        try (Cursor cursor = getContentResolver().query(childrenUri, projection, null, null, null)) {
-            if (cursor == null) return;
-            int idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
-            int nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
-            int mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
-
-            while (cursor.moveToNext()) {
-                String docId = idCol >= 0 ? cursor.getString(idCol) : null;
-                String displayName = nameCol >= 0 ? cursor.getString(nameCol) : null;
-                String mime = mimeCol >= 0 ? cursor.getString(mimeCol) : null;
-                if (docId == null) continue;
-
-                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
-                    if (!isCompressedFolderDocId(docId)) {
-                        scanTreeRecursive(treeUri, docId, selectedFolderName, outItems, seenUris);
-                    }
-                } else {
-                    MediaType type = detectMediaType(displayName, mime);
-                    if (type != MediaType.UNSUPPORTED) {
-                        Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
-                        if (seenUris.add(fileUri.toString())) {
-                            outItems.add(new MediaItem(fileUri, displayName, mime, type, selectedFolderName));
-                        }
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-        }
-    }
-
-    private boolean isUnderDcim(String docId) {
-        String rel = docPathPart(docId).toLowerCase(Locale.US);
-        return rel.equals("dcim") || rel.startsWith("dcim/");
-    }
-
-    private boolean isCompressedFolderDocId(String docId) {
-        if (docId == null) return false;
-        String rel = docPathPart(docId).toLowerCase(Locale.US);
-        return rel.equals("dcim/compressed")
-                || rel.startsWith("dcim/compressed/")
-                || rel.endsWith("/dcim/compressed");
-    }
-
-    private String docPathPart(String docId) {
-        int colon = docId.indexOf(':');
-        return colon >= 0 && colon + 1 < docId.length() ? docId.substring(colon + 1) : docId;
     }
 
     private void startCompression(List<MediaItem> items, boolean finishAfter) {
@@ -598,7 +667,7 @@ public class MainActivity extends Activity {
 
         new Thread(() -> {
             boolean hasError = false;
-            ArrayList<Uri> successfulUris = new ArrayList<>();
+            ArrayList<MediaItem> successfulItems = new ArrayList<>();
             Set<String> destinationPaths = new LinkedHashSet<>();
             int totalFiles = items.size();
 
@@ -606,28 +675,36 @@ public class MainActivity extends Activity {
                 MediaItem item = items.get(i);
                 int currentFileNum = i + 1;
 
-                runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed() && progressDialog != null) {
-                        progressDialog.setIndeterminate(false);
-                        progressDialog.setProgress(0);
-                        progressDialog.setMessage("Copying file " + currentFileNum + " of " + totalFiles + "...");
-                    }
-                    notificationBuilder.setContentText("Copying file " + currentFileNum + " of " + totalFiles + "...")
-                            .setProgress(100, 0, true);
-                    notificationManager.notify(NOTIFY_ID, notificationBuilder.build());
-                });
-
                 String origName = item.displayName != null ? item.displayName : getFileName(item.uri);
                 String ext = getExtensionLower(origName);
-                String inputPath = copyToCache(item.uri, ext);
-                if (inputPath == null) {
-                    hasError = true;
-                    continue;
+
+                File inputFile;
+                boolean deleteTempInputAfter = false;
+
+                if (item.sourceFile != null && item.sourceFile.exists()) {
+                    inputFile = item.sourceFile;
+                } else {
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed() && progressDialog != null) {
+                            progressDialog.setIndeterminate(false);
+                            progressDialog.setProgress(0);
+                            progressDialog.setMessage("Copying file " + currentFileNum + " of " + totalFiles + "...");
+                        }
+                        notificationBuilder.setContentText("Copying file " + currentFileNum + " of " + totalFiles + "...")
+                                .setProgress(100, 0, true);
+                        notificationManager.notify(NOTIFY_ID, notificationBuilder.build());
+                    });
+
+                    String inputPath = copyToCache(item.uri, ext);
+                    if (inputPath == null) {
+                        hasError = true;
+                        continue;
+                    }
+                    inputFile = new File(inputPath);
+                    deleteTempInputAfter = true;
                 }
 
-                File inputFile = new File(inputPath);
                 long originalSize = inputFile.length();
-
                 String baseName = stripExtension(origName);
                 if (baseName.isEmpty()) {
                     baseName = "compressed_" + System.currentTimeMillis();
@@ -643,7 +720,7 @@ public class MainActivity extends Activity {
                 }
 
                 boolean isVideo = item.mediaType == MediaType.VIDEO;
-                boolean itemSuccess = false;
+                boolean itemSuccess;
 
                 if (isVideo) {
                     itemSuccess = compressVideoWithGuard(
@@ -670,13 +747,15 @@ public class MainActivity extends Activity {
                 }
 
                 if (itemSuccess) {
-                    successfulUris.add(item.uri);
+                    successfulItems.add(item);
                     destinationPaths.add(outDir.getAbsolutePath());
                 } else {
                     hasError = true;
                 }
 
-                inputFile.delete();
+                if (deleteTempInputAfter) {
+                    inputFile.delete();
+                }
             }
 
             final File targetOpenDir;
@@ -706,8 +785,8 @@ public class MainActivity extends Activity {
                 pendingDestinationDir = targetOpenDir;
                 pendingFinishAfterOpen = finishAfter;
 
-                if (!successfulUris.isEmpty()) {
-                    promptDeleteOrTrashOriginals(successfulUris);
+                if (!successfulItems.isEmpty()) {
+                    promptDeleteOrTrashOriginals(successfulItems);
                 } else {
                     openPendingDestination();
                 }
@@ -812,7 +891,6 @@ public class MainActivity extends Activity {
 
         long targetBitrate = TARGET_VIDEO_BITRATE_BPS;
         if (sourceVideoBitrate > 0 && sourceVideoBitrate <= TARGET_VIDEO_BITRATE_BPS) {
-            // Source is already <= 3 Mbps: cap bitrate below source to prevent file inflation
             targetBitrate = Math.max(MIN_VIDEO_BITRATE_BPS, (long) (sourceVideoBitrate * 0.75));
         }
 
@@ -856,7 +934,6 @@ public class MainActivity extends Activity {
 
         FFmpegSession session = FFmpegKit.execute(cmd);
 
-        // Fallback if stream-copy audio fails inside .mp4 container (common on some .ts streams)
         if (!ReturnCode.isSuccess(session.getReturnCode())) {
             tempMp4.delete();
             String audioFallbackCmd = "-y -fflags +genpts -i \"" + escapeQuotes(inputFile.getAbsolutePath())
@@ -879,7 +956,6 @@ public class MainActivity extends Activity {
             return false;
         }
 
-        // "Don't grow bigger" guard: keep original instead of saving a larger or equal file
         if (originalSize > 0 && tempMp4.length() >= originalSize) {
             tempMp4.delete();
             String keepExt = (origExt != null && !origExt.isEmpty()) ? origExt : ".mp4";
@@ -897,15 +973,15 @@ public class MainActivity extends Activity {
         return true;
     }
 
-    private void promptDeleteOrTrashOriginals(ArrayList<Uri> successfulUris) {
+    private void promptDeleteOrTrashOriginals(ArrayList<MediaItem> successfulItems) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             ArrayList<Uri> mediaStoreUris = new ArrayList<>();
-            for (Uri u : successfulUris) {
-                if ("media".equals(u.getAuthority())) {
-                    mediaStoreUris.add(u);
+            for (MediaItem item : successfulItems) {
+                if (item.uri != null && "media".equals(item.uri.getAuthority())) {
+                    mediaStoreUris.add(item.uri);
                 }
             }
-            if (mediaStoreUris.size() == successfulUris.size()) {
+            if (!mediaStoreUris.isEmpty() && mediaStoreUris.size() == successfulItems.size()) {
                 try {
                     PendingIntent trashIntent = MediaStore.createTrashRequest(getContentResolver(), mediaStoreUris, true);
                     startIntentSenderForResult(trashIntent.getIntentSender(), REQ_TRASH, null, 0, 0, 0);
@@ -915,18 +991,18 @@ public class MainActivity extends Activity {
             }
         }
 
-        showPermanentDeleteDialog(successfulUris);
+        showPermanentDeleteDialog(successfulItems);
     }
 
-    private void showPermanentDeleteDialog(ArrayList<Uri> successfulUris) {
+    private void showPermanentDeleteDialog(ArrayList<MediaItem> successfulItems) {
         if (isFinishing() || isDestroyed()) return;
 
         new AlertDialog.Builder(MainActivity.this)
                 .setTitle("Original Files")
                 .setMessage("Do you want to delete the original file(s) now?")
                 .setPositiveButton("Delete", (dialog, which) -> {
-                    for (Uri u : successfulUris) {
-                        deleteUriFile(u);
+                    for (MediaItem item : successfulItems) {
+                        deleteMediaItemFile(item);
                     }
                     Toast.makeText(MainActivity.this, "Original file(s) deleted.", Toast.LENGTH_SHORT).show();
                     openPendingDestination();
@@ -940,11 +1016,22 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    private void deleteUriFile(Uri u) {
+    private void deleteMediaItemFile(MediaItem item) {
+        if (item.sourceFile != null) {
+            String path = item.sourceFile.getAbsolutePath();
+            if (item.sourceFile.delete()) {
+                MediaScannerConnection.scanFile(this, new String[]{path}, null, null);
+            }
+            return;
+        }
+
+        Uri u = item.uri;
+        if (u == null) return;
         String realPath = getRealPathFromURI(u);
         if (realPath != null) {
             File f = new File(realPath);
             if (f.exists() && f.delete()) {
+                MediaScannerConnection.scanFile(this, new String[]{realPath}, null, null);
                 return;
             }
         }
@@ -1112,34 +1199,6 @@ public class MainActivity extends Activity {
         return "";
     }
 
-    private String getTreeFolderName(Uri treeUri, String rootDocId) {
-        try {
-            Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId);
-            try (Cursor c = getContentResolver().query(
-                    docUri,
-                    new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME},
-                    null,
-                    null,
-                    null
-            )) {
-                if (c != null && c.moveToFirst()) {
-                    int idx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
-                    if (idx >= 0) {
-                        String name = sanitizeFolderName(c.getString(idx));
-                        if (!name.isEmpty()) return name;
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-        }
-
-        String rel = docPathPart(rootDocId);
-        int slash = rel.lastIndexOf('/');
-        String fallback = slash >= 0 ? rel.substring(slash + 1) : rel;
-        fallback = sanitizeFolderName(fallback);
-        return fallback.isEmpty() ? "Folder" : fallback;
-    }
-
     private String sanitizeFolderName(String raw) {
         if (raw == null) return "";
         String cleaned = raw.replace('/', '_').replace('\\', '_').trim();
@@ -1189,6 +1248,7 @@ public class MainActivity extends Activity {
     }
 
     private String getFileName(Uri uri) {
+        if (uri == null) return null;
         String result = null;
         if (uri.getScheme() != null && "content".equals(uri.getScheme())) {
             try (Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {

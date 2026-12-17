@@ -14,14 +14,14 @@ Lightweight media compressor for **Android** and **Windows** using FFmpeg.
 ## Android App
 
 ### Releases & Obtainium Updates
-- Signed ABI-split release APKs (`arm64-v8a` and `armeabi-v7a`) are published automatically under **Releases** (`Android APK v1.0.x`).
+- Signed `arm64-v8a` release APKs (`app-arm64-v8a-release.apk`) are published automatically under **Releases** (`Android APK v1.0.x`).
 - Windows script releases use a separate tag (`windows-v1.0.x`) with **Latest** reserved strictly for Android APK releases so **Obtainium** updates cleanly without version conflicts.
 
 ### Usage
 - **Share Sheet:** Share 1 or more photos, videos, or `.ts` files to **Super Compressor** from any gallery or file manager to compress immediately.
 - **Launcher Menu:** Open **Super Compressor** directly to:
   - **Pick Files (Multi-Select)**
-  - **Pick Folder(s)** (queue multiple folders; scans subfolders recursively while skipping `DCIM/Compressed`)
+  - **Pick Folder(s) (Multi-Select)** (in-app folder browser with checkboxes to select multiple folders at once; scans subfolders recursively while skipping `DCIM/Compressed`)
   - **Open Compressed Folder**
 - Outputs are saved to `/storage/emulated/0/DCIM/Compressed/<ParentFolder>/`, and the destination folder opens automatically when compression completes.
 
