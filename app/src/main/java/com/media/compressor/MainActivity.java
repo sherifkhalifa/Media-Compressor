@@ -20,6 +20,7 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.media.ExifInterface;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
@@ -102,6 +103,7 @@ public class MainActivity extends Activity {
     private static final String KEY_CUSTOM_PRESETS = "custom_presets_json";
     private static final String KEY_CUSTOM_SAVE_PATH = "custom_save_path";
     private static final String KEY_AUTO_START_SHARE = "auto_start_share";
+    private static final String KEY_PRESERVE_METADATA = "preserve_metadata";
     private static final String KEY_HISTORY = "compression_history_json";
     private static final String KEY_RECYCLE_BIN = "recycle_bin_json";
     private static final int MAX_HISTORY_ENTRIES = 200;
@@ -412,6 +414,7 @@ public class MainActivity extends Activity {
 
     private Runnable currentBackAction;
     private boolean isOnLauncherScreen = false;
+    private boolean isOnSettingsScreen = false;
 
     private Button permissionButton;
     private Button mainRecycleBinBtn;
@@ -574,6 +577,15 @@ public class MainActivity extends Activity {
         updateMainConfigSummary();
     }
 
+    private boolean isPreserveMetadataEnabled() {
+        return prefs().getBoolean(KEY_PRESERVE_METADATA, true);
+    }
+
+    private void setPreserveMetadataEnabled(boolean enabled) {
+        prefs().edit().putBoolean(KEY_PRESERVE_METADATA, enabled).apply();
+        updateMainConfigSummary();
+    }
+
     private void resetAllToDefaults() {
         Preset def = Preset.createBalancedDefault();
         activePreset = def.copy();
@@ -581,6 +593,7 @@ public class MainActivity extends Activity {
                 .putString(KEY_DEFAULT_PRESET, def.toJson().toString())
                 .remove(KEY_CUSTOM_SAVE_PATH)
                 .putBoolean(KEY_AUTO_START_SHARE, false)
+                .putBoolean(KEY_PRESERVE_METADATA, true)
                 .apply();
         updateMainConfigSummary();
     }
@@ -590,6 +603,7 @@ public class MainActivity extends Activity {
         setTitle("Super Compressor");
         currentBackAction = null;
         isOnLauncherScreen = true;
+        isOnSettingsScreen = false;
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -701,9 +715,9 @@ public class MainActivity extends Activity {
         mainRecycleBinBtn.setOnClickListener(v -> showHistoryScreen(3));
         root.addView(mainRecycleBinBtn, createButtonLayoutParams());
 
-        Button backupBtn = createStyledButton("Backup / Restore Settings", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
-        backupBtn.setOnClickListener(v -> showBackupRestoreScreen());
-        root.addView(backupBtn, createButtonLayoutParams());
+        Button settingsBtn = createStyledButton("Settings (Dates, Tags, Backup & Restore)", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
+        settingsBtn.setOnClickListener(v -> showSettingsScreen());
+        root.addView(settingsBtn, createButtonLayoutParams());
 
         statusText = new TextView(this);
         statusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -723,15 +737,18 @@ public class MainActivity extends Activity {
         File saveDir = ensureSaveBaseDir();
         String relSave = formatRelativePathForDisplay(saveDir);
         String shareMode = isAutoStartOnShare() ? "Auto-start ON" : "1-tap Confirm";
+        String metaMode = isPreserveMetadataEnabled() ? "ON" : "OFF";
         activeConfigText.setText(
                 "Active Preset: " + activePreset.name + "\n"
                         + describePresetFull(activePreset) + "\n"
-                        + "Save Folder: " + relSave + "  |  Share: " + shareMode
+                        + "Save Folder: " + relSave + "  |  Share: " + shareMode + "\n"
+                        + "Preserve Dates & Tags: " + metaMode
         );
     }
 
     private LinearLayout createSubScreenBase(String screenTitle, Runnable onBack, LinearLayout outContentHost) {
         isOnLauncherScreen = false;
+        isOnSettingsScreen = false;
         setTitle(screenTitle);
         currentBackAction = onBack;
 
@@ -2386,17 +2403,93 @@ public class MainActivity extends Activity {
                 .show());
     }
 
-    // --- SCREEN 7: BACKUP / RESTORE SETTINGS (SEPARATE WINDOW) ---
-    private void showBackupRestoreScreen() {
+    // --- SCREEN 7: SETTINGS (DATES, TAGS, SHARE, SAVE LOCATION, BACKUP & RESTORE) ---
+    private void showSettingsScreen() {
         LinearLayout content = new LinearLayout(this);
-        LinearLayout screen = createSubScreenBase("Backup / Restore Settings", this::buildLauncherMenu, content);
+        LinearLayout screen = createSubScreenBase("Settings", this::buildLauncherMenu, content);
+        isOnSettingsScreen = true;
 
-        TextView desc = new TextView(this);
-        desc.setText("Export your default preset, custom saved presets, share auto-start toggle, and save location to a JSON file—or restore them from a previous backup.");
-        desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        desc.setSingleLine(false);
-        desc.setPadding(0, dp(8), 0, dp(18));
-        content.addView(desc);
+        // 1. Dates & Metadata card
+        content.addView(makeSectionTitle("File Dates & Metadata"));
+
+        LinearLayout metaCard = new LinearLayout(this);
+        metaCard.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable metaBg = new GradientDrawable();
+        metaBg.setColor(0xFFF0FDF4);
+        metaBg.setCornerRadius(dp(12));
+        metaBg.setStroke(dp(1), 0xFF86EFAC);
+        metaCard.setBackground(metaBg);
+        metaCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        CheckBox preserveMetaCheck = new CheckBox(this);
+        preserveMetaCheck.setText("Keep original dates & tags (Date Modified, EXIF, GPS, video creation_time)");
+        preserveMetaCheck.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        preserveMetaCheck.setTextColor(0xFF0F172A);
+        preserveMetaCheck.setTypeface(Typeface.DEFAULT_BOLD);
+        preserveMetaCheck.setSingleLine(false);
+        preserveMetaCheck.setChecked(isPreserveMetadataEnabled());
+        preserveMetaCheck.setOnCheckedChangeListener((buttonView, isChecked) -> setPreserveMetadataEnabled(isChecked));
+        metaCard.addView(preserveMetaCheck, createMatchWrapParams(dp(4)));
+
+        TextView metaNote = new TextView(this);
+        metaNote.setText("Default: ON. Copies embedded media tags (creation_time, GPS, camera/EXIF info for JPEG/MP4/WebP/PNG) and restores the original file Date Modified timestamp. Note: Android does not allow normal apps to overwrite the low-level filesystem Date Created (birth time) without root, so Gallery apps and file managers read the preserved embedded tags and Date Modified instead.");
+        metaNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        metaNote.setTextColor(0xFF166534);
+        metaNote.setSingleLine(false);
+        metaCard.addView(metaNote, createMatchWrapParams(0));
+
+        content.addView(metaCard, createMatchWrapParams(dp(14)));
+
+        // 2. Sharing behavior
+        content.addView(makeSectionTitle("Sharing"));
+
+        LinearLayout shareCard = new LinearLayout(this);
+        shareCard.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable shareBg = new GradientDrawable();
+        shareBg.setColor(0xFFEFF6FF);
+        shareBg.setCornerRadius(dp(12));
+        shareBg.setStroke(dp(1), 0xFF93C5FD);
+        shareCard.setBackground(shareBg);
+        shareCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        Switch autoStartSwitch = new Switch(this);
+        autoStartSwitch.setText("Auto-start on Share (skip confirmation screen)");
+        autoStartSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        autoStartSwitch.setTextColor(0xFF0F172A);
+        autoStartSwitch.setTypeface(Typeface.DEFAULT_BOLD);
+        autoStartSwitch.setSingleLine(false);
+        autoStartSwitch.setChecked(isAutoStartOnShare());
+        autoStartSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> setAutoStartOnShare(isChecked));
+        shareCard.addView(autoStartSwitch, createMatchWrapParams(0));
+
+        content.addView(shareCard, createMatchWrapParams(dp(14)));
+
+        // 3. Storage / Save Location
+        content.addView(makeSectionTitle("Storage"));
+
+        TextView currentSaveTv = new TextView(this);
+        currentSaveTv.setText("Save Folder: " + formatRelativePathForDisplay(ensureSaveBaseDir()));
+        currentSaveTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        currentSaveTv.setSingleLine(false);
+        currentSaveTv.setPadding(0, 0, 0, dp(8));
+        content.addView(currentSaveTv);
+
+        Button changeSaveBtn = createStyledButton("Change Save Location", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
+        changeSaveBtn.setOnClickListener(v -> {
+            if (!ensureStorageReadyForAction()) return;
+            showSaveLocationScreen(this::showSettingsScreen);
+        });
+        content.addView(changeSaveBtn, createButtonLayoutParams());
+
+        // 4. Backup & Restore
+        content.addView(makeSectionTitle("Backup & Restore"));
+
+        TextView backupDesc = new TextView(this);
+        backupDesc.setText("Export your default preset, custom saved presets, dates/tags setting, share auto-start toggle, and save location to a JSON file—or restore them from a previous backup.");
+        backupDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        backupDesc.setSingleLine(false);
+        backupDesc.setPadding(0, 0, 0, dp(10));
+        content.addView(backupDesc);
 
         Button exportBtn = createStyledButton("Export Settings Backup (.json)", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
         exportBtn.setOnClickListener(v -> {
@@ -2424,6 +2517,22 @@ public class MainActivity extends Activity {
             }
         });
         content.addView(importBtn, createButtonLayoutParams());
+
+        // 5. Reset
+        content.addView(makeSectionTitle("Reset"));
+
+        Button resetAllBtn = createStyledButton("Reset All Settings to Defaults", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
+        resetAllBtn.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("Reset Settings")
+                .setMessage("Restore default preset, keep dates & tags ON, turn Auto-start on Share OFF, and reset the save folder to DCIM/Compressed? (Custom saved presets and history are kept.)")
+                .setPositiveButton("Reset", (d, w) -> {
+                    resetAllToDefaults();
+                    Toast.makeText(this, "Settings reset to defaults.", Toast.LENGTH_SHORT).show();
+                    showSettingsScreen();
+                })
+                .setNegativeButton("Cancel", null)
+                .show());
+        content.addView(resetAllBtn, createButtonLayoutParams());
 
         setContentView(screen);
     }
@@ -3269,6 +3378,7 @@ public class MainActivity extends Activity {
         isProcessing = true;
 
         final Preset preset = presetUsed != null ? presetUsed.copy() : Preset.createBalancedDefault();
+        final boolean preserveMeta = isPreserveMetadataEnabled();
         final File saveBaseDir = ensureSaveBaseDir();
         final int totalFiles = items.size();
 
@@ -3421,6 +3531,7 @@ public class MainActivity extends Activity {
                 String resolvedOrigPath = item.sourceFile != null
                         ? item.sourceFile.getAbsolutePath()
                         : getRealPathFromURI(item.uri);
+                long origLastModifiedMs = queryOriginalLastModifiedMs(item, resolvedOrigPath);
 
                 if (item.sourceFile != null && item.sourceFile.exists()) {
                     inputFile = item.sourceFile;
@@ -3437,6 +3548,9 @@ public class MainActivity extends Activity {
                         continue;
                     }
                     inputFile = new File(inputPath);
+                    if (preserveMeta && origLastModifiedMs > 0) {
+                        applyFileTimestamp(inputFile, origLastModifiedMs);
+                    }
                     deleteTempInputAfter = true;
                 }
 
@@ -3483,6 +3597,8 @@ public class MainActivity extends Activity {
                             totalFiles,
                             saveBaseDir,
                             preset,
+                            preserveMeta,
+                            origLastModifiedMs,
                             fileReporter
                     );
                 } else {
@@ -3497,11 +3613,17 @@ public class MainActivity extends Activity {
                             totalFiles,
                             saveBaseDir,
                             preset,
+                            preserveMeta,
+                            origLastModifiedMs,
                             fileReporter
                     );
                 }
 
                 if (outFile != null && outFile.exists() && outFile.length() > 0) {
+                    if (preserveMeta && origLastModifiedMs > 0) {
+                        applyFileTimestamp(outFile, origLastModifiedMs);
+                    }
+                    MediaScannerConnection.scanFile(this, new String[]{outFile.getAbsolutePath()}, null, null);
                     long outputBytes = outFile.length();
                     ProcessedRecord rec = new ProcessedRecord();
                     rec.itemId = batchId + "_" + createdRecords.size();
@@ -3724,6 +3846,8 @@ public class MainActivity extends Activity {
             int totalFiles,
             File logDir,
             Preset preset,
+            boolean preserveMeta,
+            long origLastModifiedMs,
             ProgressCallback reporter
     ) {
         String fmt = preset.imageFormat != null ? preset.imageFormat : IMG_FMT_WEBP_JPG;
@@ -3744,8 +3868,9 @@ public class MainActivity extends Activity {
         }
 
         File tempImg = new File(outDir, ".tmp_img_" + System.currentTimeMillis() + tmpExt);
+        String metaArg = preserveMeta ? " -map_metadata 0" : "";
         String cmd = "-y -i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
-                + scaleArg + " " + codecArgs + " \""
+                + scaleArg + metaArg + " " + codecArgs + " \""
                 + escapeQuotes(tempImg.getAbsolutePath()) + "\"";
 
         if (reporter != null) {
@@ -3759,6 +3884,13 @@ public class MainActivity extends Activity {
         });
 
         FFmpegSession session = FFmpegKit.execute(cmd);
+        if ((!ReturnCode.isSuccess(session.getReturnCode()) || !tempImg.exists() || tempImg.length() == 0) && preserveMeta) {
+            tempImg.delete();
+            String fallbackCmd = "-y -i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
+                    + scaleArg + " " + codecArgs + " \""
+                    + escapeQuotes(tempImg.getAbsolutePath()) + "\"";
+            session = FFmpegKit.execute(fallbackCmd);
+        }
         FFmpegKitConfig.enableStatisticsCallback(null);
 
         if (!ReturnCode.isSuccess(session.getReturnCode()) || !tempImg.exists() || tempImg.length() == 0) {
@@ -3774,6 +3906,9 @@ public class MainActivity extends Activity {
             String keepExt = (origExt != null && !origExt.isEmpty()) ? origExt : ".jpg";
             File keepDest = getUniqueOutputFile(outDir, baseName, keepExt);
             if (copyFile(inputFile, keepDest)) {
+                if (preserveMeta && origLastModifiedMs > 0) {
+                    applyFileTimestamp(keepDest, origLastModifiedMs);
+                }
                 return keepDest;
             }
             return null;
@@ -3796,6 +3931,14 @@ public class MainActivity extends Activity {
             appendErrorLog(logDir, origName, "Failed to finalize image output " + finalOut.getName());
             return null;
         }
+        if (preserveMeta) {
+            if (IMG_FMT_JPG.equals(fmt)) {
+                copyExifTags(inputFile, finalOut);
+            }
+            if (origLastModifiedMs > 0) {
+                applyFileTimestamp(finalOut, origLastModifiedMs);
+            }
+        }
         return finalOut;
     }
 
@@ -3810,6 +3953,8 @@ public class MainActivity extends Activity {
             int totalFiles,
             File logDir,
             Preset preset,
+            boolean preserveMeta,
+            long origLastModifiedMs,
             ProgressCallback reporter
     ) {
         long totalDurationMs = 0;
@@ -3860,6 +4005,7 @@ public class MainActivity extends Activity {
         String codec = CODEC_H264.equals(preset.videoCodec) ? CODEC_H264 : CODEC_HEVC;
         String scaleArg = buildScaleFilter(preset.videoMaxRes);
         String audioArg = AUDIO_AAC.equals(preset.audioMode) ? "-c:a aac -b:a 128k" : "-c:a copy";
+        String metaArg = preserveMeta ? " -map_metadata 0 -movflags +use_metadata_tags" : "";
 
         File tempMp4 = new File(outDir, ".tmp_vid_" + System.currentTimeMillis() + ".mp4");
 
@@ -3880,7 +4026,7 @@ public class MainActivity extends Activity {
         });
 
         String cmd = "-y -fflags +genpts -i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
-                + scaleArg + " -c:v " + codec + " -b:v " + bitrateArg + " " + audioArg + " \""
+                + scaleArg + metaArg + " -c:v " + codec + " -b:v " + bitrateArg + " " + audioArg + " \""
                 + escapeQuotes(tempMp4.getAbsolutePath()) + "\"";
 
         FFmpegSession session = FFmpegKit.execute(cmd);
@@ -3889,9 +4035,19 @@ public class MainActivity extends Activity {
             tempMp4.delete();
             maxVidFrac[0] = 0.02;
             String audioFallbackCmd = "-y -fflags +genpts -i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
-                    + scaleArg + " -c:v " + codec + " -b:v " + bitrateArg + " -c:a aac -b:a 128k \""
+                    + scaleArg + metaArg + " -c:v " + codec + " -b:v " + bitrateArg + " -c:a aac -b:a 128k \""
                     + escapeQuotes(tempMp4.getAbsolutePath()) + "\"";
             session = FFmpegKit.execute(audioFallbackCmd);
+        }
+
+        if ((!ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) && preserveMeta) {
+            tempMp4.delete();
+            maxVidFrac[0] = 0.02;
+            String noMetaAudio = AUDIO_COPY.equals(preset.audioMode) ? "-c:a aac -b:a 128k" : audioArg;
+            String noMetaCmd = "-y -fflags +genpts -i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
+                    + scaleArg + " -c:v " + codec + " -b:v " + bitrateArg + " " + noMetaAudio + " \""
+                    + escapeQuotes(tempMp4.getAbsolutePath()) + "\"";
+            session = FFmpegKit.execute(noMetaCmd);
         }
 
         FFmpegKitConfig.enableStatisticsCallback(null);
@@ -3907,6 +4063,9 @@ public class MainActivity extends Activity {
             String keepExt = (origExt != null && !origExt.isEmpty()) ? origExt : ".mp4";
             File keepDest = getUniqueOutputFile(outDir, baseName, keepExt);
             if (copyFile(inputFile, keepDest)) {
+                if (preserveMeta && origLastModifiedMs > 0) {
+                    applyFileTimestamp(keepDest, origLastModifiedMs);
+                }
                 return keepDest;
             }
             return null;
@@ -3919,7 +4078,130 @@ public class MainActivity extends Activity {
             appendErrorLog(logDir, origName, "Failed to finalize output " + finalOut.getName());
             return null;
         }
+        if (preserveMeta && origLastModifiedMs > 0) {
+            applyFileTimestamp(finalOut, origLastModifiedMs);
+        }
         return finalOut;
+    }
+
+    private long queryOriginalLastModifiedMs(MediaItem item, String resolvedOrigPath) {
+        try {
+            if (item.sourceFile != null && item.sourceFile.exists()) {
+                long t = item.sourceFile.lastModified();
+                if (t > 0) return t;
+            }
+            if (resolvedOrigPath != null && !resolvedOrigPath.isEmpty()) {
+                File f = new File(resolvedOrigPath);
+                if (f.exists()) {
+                    long t = f.lastModified();
+                    if (t > 0) return t;
+                }
+            }
+            if (item.uri != null && "content".equalsIgnoreCase(item.uri.getScheme())) {
+                try (Cursor c = getContentResolver().query(
+                        item.uri,
+                        new String[]{DocumentsContract.Document.COLUMN_LAST_MODIFIED},
+                        null,
+                        null,
+                        null
+                )) {
+                    if (c != null && c.moveToFirst()) {
+                        int idx = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED);
+                        if (idx >= 0 && !c.isNull(idx)) {
+                            long val = c.getLong(idx);
+                            if (val > 0) return val;
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+
+                try (Cursor c = getContentResolver().query(
+                        item.uri,
+                        new String[]{MediaStore.MediaColumns.DATE_TAKEN, MediaStore.MediaColumns.DATE_MODIFIED},
+                        null,
+                        null,
+                        null
+                )) {
+                    if (c != null && c.moveToFirst()) {
+                        int takenIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_TAKEN);
+                        if (takenIdx >= 0 && !c.isNull(takenIdx)) {
+                            long takenMs = c.getLong(takenIdx);
+                            if (takenMs > 0) return takenMs;
+                        }
+                        int modIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
+                        if (modIdx >= 0 && !c.isNull(modIdx)) {
+                            long modSec = c.getLong(modIdx);
+                            if (modSec > 0) return modSec * 1000L;
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return 0L;
+    }
+
+    private void applyFileTimestamp(File file, long lastModifiedMs) {
+        if (file == null || lastModifiedMs <= 0 || !file.exists()) return;
+        try {
+            file.setLastModified(lastModifiedMs);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void copyExifTags(File src, File dst) {
+        if (src == null || dst == null || !src.exists() || !dst.exists()) return;
+        try {
+            ExifInterface srcExif = new ExifInterface(src.getAbsolutePath());
+            ExifInterface dstExif = new ExifInterface(dst.getAbsolutePath());
+            // Skip TAG_ORIENTATION because FFmpeg already applies rotation to output pixels
+            String[] tags = new String[]{
+                    ExifInterface.TAG_DATETIME,
+                    ExifInterface.TAG_DATETIME_ORIGINAL,
+                    ExifInterface.TAG_DATETIME_DIGITIZED,
+                    ExifInterface.TAG_SUBSEC_TIME,
+                    ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,
+                    ExifInterface.TAG_SUBSEC_TIME_DIGITIZED,
+                    ExifInterface.TAG_MAKE,
+                    ExifInterface.TAG_MODEL,
+                    ExifInterface.TAG_SOFTWARE,
+                    ExifInterface.TAG_ARTIST,
+                    ExifInterface.TAG_COPYRIGHT,
+                    ExifInterface.TAG_IMAGE_DESCRIPTION,
+                    ExifInterface.TAG_USER_COMMENT,
+                    ExifInterface.TAG_GPS_LATITUDE,
+                    ExifInterface.TAG_GPS_LATITUDE_REF,
+                    ExifInterface.TAG_GPS_LONGITUDE,
+                    ExifInterface.TAG_GPS_LONGITUDE_REF,
+                    ExifInterface.TAG_GPS_ALTITUDE,
+                    ExifInterface.TAG_GPS_ALTITUDE_REF,
+                    ExifInterface.TAG_GPS_TIMESTAMP,
+                    ExifInterface.TAG_GPS_DATESTAMP,
+                    ExifInterface.TAG_GPS_PROCESSING_METHOD,
+                    ExifInterface.TAG_EXPOSURE_TIME,
+                    ExifInterface.TAG_F_NUMBER,
+                    ExifInterface.TAG_ISO_SPEED_RATINGS,
+                    ExifInterface.TAG_FLASH,
+                    ExifInterface.TAG_FOCAL_LENGTH,
+                    ExifInterface.TAG_WHITE_BALANCE
+            };
+            boolean anyCopied = false;
+            for (String tag : tags) {
+                try {
+                    String value = srcExif.getAttribute(tag);
+                    if (value != null) {
+                        dstExif.setAttribute(tag, value);
+                        anyCopied = true;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            if (anyCopied) {
+                dstExif.saveAttributes();
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     private JSONArray loadHistoryArray() {
@@ -4455,6 +4737,8 @@ public class MainActivity extends Activity {
                         continue;
                     }
 
+                    long preserveTime = origFile.exists() ? origFile.lastModified() : newFile.lastModified();
+
                     // Safe 3-step replace: stage into original folder before moving original to Recycle Bin
                     File staged = new File(origParent, ".tmp_move_" + System.currentTimeMillis() + "_" + newFile.getName());
                     if (!copyFile(newFile, staged) || !staged.exists() || staged.length() == 0) {
@@ -4480,6 +4764,10 @@ public class MainActivity extends Activity {
                         staged.delete();
                         failed++;
                         continue;
+                    }
+
+                    if (isPreserveMetadataEnabled() && preserveTime > 0) {
+                        applyFileTimestamp(finalDest, preserveTime);
                     }
 
                     newFile.delete();
@@ -4524,6 +4812,7 @@ public class MainActivity extends Activity {
             String customPath = prefs().getString(KEY_CUSTOM_SAVE_PATH, "");
             root.put(KEY_CUSTOM_SAVE_PATH, customPath);
             root.put(KEY_AUTO_START_SHARE, isAutoStartOnShare());
+            root.put(KEY_PRESERVE_METADATA, isPreserveMetadataEnabled());
 
             try (OutputStream out = getContentResolver().openOutputStream(uri)) {
                 if (out != null) {
@@ -4564,11 +4853,17 @@ public class MainActivity extends Activity {
             if (root.has(KEY_AUTO_START_SHARE)) {
                 ed.putBoolean(KEY_AUTO_START_SHARE, root.optBoolean(KEY_AUTO_START_SHARE, false));
             }
+            if (root.has(KEY_PRESERVE_METADATA)) {
+                ed.putBoolean(KEY_PRESERVE_METADATA, root.optBoolean(KEY_PRESERVE_METADATA, true));
+            }
             ed.apply();
             if (mainAutoStartSwitch != null) {
                 mainAutoStartSwitch.setChecked(isAutoStartOnShare());
             }
             updateMainConfigSummary();
+            if (isOnSettingsScreen) {
+                showSettingsScreen();
+            }
             Toast.makeText(this, "Settings restored successfully.", Toast.LENGTH_SHORT).show();
         } catch (Exception e) {
             Toast.makeText(this, "Import failed: invalid backup file.", Toast.LENGTH_LONG).show();
