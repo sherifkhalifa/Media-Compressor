@@ -672,35 +672,6 @@ public class MainActivity extends Activity {
         openFolderBtn.setOnClickListener(v -> openFolder(ensureSaveBaseDir(), false));
         root.addView(openFolderBtn, createButtonLayoutParams());
 
-        Button basicPresetsBtn = createStyledButton("Basic Presets", BTN_BASIC_INDIGO, BTN_BASIC_INDIGO_PRESSED, Color.WHITE);
-        basicPresetsBtn.setOnClickListener(v -> showBasicPresetScreen(
-                activePreset,
-                chosen -> {
-                    activePreset = chosen;
-                    buildLauncherMenu();
-                },
-                this::buildLauncherMenu
-        ));
-        root.addView(basicPresetsBtn, createButtonLayoutParams());
-
-        Button advPresetsBtn = createStyledButton("Advanced Presets", BTN_ADV_PURPLE, BTN_ADV_PURPLE_PRESSED, Color.WHITE);
-        advPresetsBtn.setOnClickListener(v -> showAdvancedPresetScreen(
-                activePreset,
-                chosen -> {
-                    activePreset = chosen;
-                    buildLauncherMenu();
-                },
-                this::buildLauncherMenu
-        ));
-        root.addView(advPresetsBtn, createButtonLayoutParams());
-
-        Button saveLocationBtn = createStyledButton("Change Save Location", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
-        saveLocationBtn.setOnClickListener(v -> {
-            if (!ensureStorageReadyForAction()) return;
-            showSaveLocationScreen(this::buildLauncherMenu);
-        });
-        root.addView(saveLocationBtn, createButtonLayoutParams());
-
         Button historyBtn = createStyledButton("Compression History", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
         historyBtn.setOnClickListener(v -> showHistoryScreen(0));
         root.addView(historyBtn, createButtonLayoutParams());
@@ -715,7 +686,7 @@ public class MainActivity extends Activity {
         mainRecycleBinBtn.setOnClickListener(v -> showHistoryScreen(3));
         root.addView(mainRecycleBinBtn, createButtonLayoutParams());
 
-        Button settingsBtn = createStyledButton("Settings (Dates, Tags, Backup & Restore)", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
+        Button settingsBtn = createStyledButton("Settings (Presets, Save Folder, Dates, Backup)", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
         settingsBtn.setOnClickListener(v -> showSettingsScreen());
         root.addView(settingsBtn, createButtonLayoutParams());
 
@@ -2403,13 +2374,47 @@ public class MainActivity extends Activity {
                 .show());
     }
 
-    // --- SCREEN 7: SETTINGS (DATES, TAGS, SHARE, SAVE LOCATION, BACKUP & RESTORE) ---
+    // --- SCREEN 7: SETTINGS (PRESETS, DATES, TAGS, SHARE, SAVE LOCATION, BACKUP & RESTORE) ---
     private void showSettingsScreen() {
         LinearLayout content = new LinearLayout(this);
         LinearLayout screen = createSubScreenBase("Settings", this::buildLauncherMenu, content);
         isOnSettingsScreen = true;
 
-        // 1. Dates & Metadata card
+        // 1. Presets (Basic & Advanced)
+        content.addView(makeSectionTitle("Presets"));
+
+        if (activePreset != null) {
+            TextView presetSummaryTv = new TextView(this);
+            presetSummaryTv.setText("Active Preset: " + activePreset.name + "\n" + describePresetFull(activePreset));
+            presetSummaryTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            presetSummaryTv.setSingleLine(false);
+            presetSummaryTv.setPadding(0, 0, 0, dp(8));
+            content.addView(presetSummaryTv);
+        }
+
+        Button basicPresetsBtn = createStyledButton("Basic Presets", BTN_BASIC_INDIGO, BTN_BASIC_INDIGO_PRESSED, Color.WHITE);
+        basicPresetsBtn.setOnClickListener(v -> showBasicPresetScreen(
+                activePreset,
+                chosen -> {
+                    activePreset = chosen;
+                    showSettingsScreen();
+                },
+                this::showSettingsScreen
+        ));
+        content.addView(basicPresetsBtn, createButtonLayoutParams());
+
+        Button advPresetsBtn = createStyledButton("Advanced Presets", BTN_ADV_PURPLE, BTN_ADV_PURPLE_PRESSED, Color.WHITE);
+        advPresetsBtn.setOnClickListener(v -> showAdvancedPresetScreen(
+                activePreset,
+                chosen -> {
+                    activePreset = chosen;
+                    showSettingsScreen();
+                },
+                this::showSettingsScreen
+        ));
+        content.addView(advPresetsBtn, createButtonLayoutParams());
+
+        // 2. Dates & Metadata card
         content.addView(makeSectionTitle("File Dates & Metadata"));
 
         LinearLayout metaCard = new LinearLayout(this);
