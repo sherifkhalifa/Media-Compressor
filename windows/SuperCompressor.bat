@@ -4,6 +4,11 @@ TITLE Windows Super Compressor
 
 :: --- 1. CONFIG & INI DEFAULTS (MATCHES ANDROID DEFAULTS) ---
 set "INI_FILE=%~dp0SuperCompressor.ini"
+set "EXIFTOOL_EXE="
+if exist "%~dp0exiftool.exe" set "EXIFTOOL_EXE=%~dp0exiftool.exe"
+if not defined EXIFTOOL_EXE (
+    for /f "delims=" %%E in ('where exiftool.exe 2^>nul') do if not defined EXIFTOOL_EXE set "EXIFTOOL_EXE=%%E"
+)
 set "FFMPEG_EXE="
 set "FFPROBE_EXE="
 
@@ -647,14 +652,18 @@ if /I not "!outdir!"=="!LAST_OUTDIR!" (
     set "LAST_OUTDIR=!outdir!"
 )
 
-:: Save original timestamps via PowerShell BEFORE compressing/moving
+:: Save original timestamps and attributes via PowerShell BEFORE compressing/moving
 set "ORIG_CT_TICKS="
 set "ORIG_MT_TICKS="
+set "ORIG_AT_TICKS="
+set "ORIG_ATTRS="
 if "!cfg_preserve_meta!"=="1" (
     set "PS_IN=!file!"
-    for /f "usebackq tokens=1,2 delims=|" %%C in (`powershell -NoProfile -Command "$it=Get-Item -LiteralPath $env:PS_IN; '' + $it.CreationTimeUtc.Ticks + [char]124 + $it.LastWriteTimeUtc.Ticks" 2^>nul`) do (
+    for /f "usebackq tokens=1,2,3,4 delims=|" %%C in (`powershell -NoProfile -Command "$it=Get-Item -LiteralPath $env:PS_IN; '' + $it.CreationTimeUtc.Ticks + [char]124 + $it.LastWriteTimeUtc.Ticks + [char]124 + $it.LastAccessTimeUtc.Ticks + [char]124 + [int]$it.Attributes" 2^>nul`) do (
         set "ORIG_CT_TICKS=%%C"
         set "ORIG_MT_TICKS=%%D"
+        set "ORIG_AT_TICKS=%%E"
+        set "ORIG_ATTRS=%%F"
     )
 )
 
@@ -729,7 +738,7 @@ if /I "!cfg_a_mode!"=="aac_128" (
 
 set "metaArg="
 if "!cfg_preserve_meta!"=="1" (
-    set "metaArg=-map_metadata 0 -map_metadata:s:v? 0:s:v? -map_metadata:s:a? 0:s:a? -movflags +use_metadata_tags"
+    set "metaArg=-map_metadata 0 -map_metadata:s:v? 0:s:v? -map_metadata:s:a? 0:s:a? -map_chapters 0 -movflags +use_metadata_tags"
 )
 
 "!FFMPEG_EXE!" -y -hide_banner -loglevel warning -stats -fflags +genpts -i "!inFile!" !scaleArg! !metaArg! -c:v !video_engine! -b:v !targetKbps!k !audioArg! "!tmpFile!"
@@ -818,6 +827,10 @@ set "SKIP_SIZE_GUARD=0"
 if "!isFakeWebp!"=="1" if /I "!cfg_i_fmt!"=="jpg" (
     if /I "!origExt!"==".jpg" set "SKIP_SIZE_GUARD=1"
     if /I "!origExt!"==".jpeg" set "SKIP_SIZE_GUARD=1"
+)
+
+if "!cfg_preserve_meta!"=="1" if defined EXIFTOOL_EXE (
+    "!EXIFTOOL_EXE!" -q -q -overwrite_original -m -TagsFromFile "!inFile!" -all:all -icc_profile "-Orientation=" "!tmpFile!" >nul 2>&1
 )
 
 call :FinalizeOutput "!inFile!" "!tmpFile!" "!outDir!" "!cleanBase!" "!outExt!" "!origExt!" "!origSize!"
@@ -911,11 +924,13 @@ echo   Saved: "!UNIQUE_NAME!"
 exit /b 0
 
 :ApplyTimestamps
-if not defined ORIG_CT_TICKS if not defined ORIG_MT_TICKS exit /b 0
+if not defined ORIG_CT_TICKS if not defined ORIG_MT_TICKS if not defined ORIG_AT_TICKS if not defined ORIG_ATTRS exit /b 0
 set "PS_DEST=%~1"
 set "PS_CT=!ORIG_CT_TICKS!"
 set "PS_MT=!ORIG_MT_TICKS!"
-powershell -NoProfile -Command "$it=Get-Item -LiteralPath $env:PS_DEST; if($env:PS_CT){ $it.CreationTimeUtc=[DateTime]::new([int64]$env:PS_CT,'Utc') }; if($env:PS_MT){ $it.LastWriteTimeUtc=[DateTime]::new([int64]$env:PS_MT,'Utc') }" >nul 2>&1
+set "PS_AT=!ORIG_AT_TICKS!"
+set "PS_ATTR=!ORIG_ATTRS!"
+powershell -NoProfile -Command "$it=Get-Item -LiteralPath $env:PS_DEST; try{ if($env:PS_CT){ $it.CreationTimeUtc=[DateTime]::new([int64]$env:PS_CT,'Utc') } }catch{}; try{ if($env:PS_MT){ $it.LastWriteTimeUtc=[DateTime]::new([int64]$env:PS_MT,'Utc') } }catch{}; try{ if($env:PS_AT){ $it.LastAccessTimeUtc=[DateTime]::new([int64]$env:PS_AT,'Utc') } }catch{}; try{ if($env:PS_ATTR){ $it.Attributes=[System.IO.FileAttributes]([int]$env:PS_ATTR) } }catch{}" >nul 2>&1
 exit /b 0
 
 :GetUniqueName

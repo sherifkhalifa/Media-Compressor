@@ -2437,7 +2437,7 @@ public class MainActivity extends Activity {
         metaCard.addView(preserveMetaCheck, createMatchWrapParams(dp(4)));
 
         TextView metaNote = new TextView(this);
-        metaNote.setText("Default: ON. Copies embedded media tags (creation_time, GPS, camera/EXIF info for JPEG/MP4/WebP/PNG) and restores the original file Date Modified timestamp.");
+        metaNote.setText("Default: ON. Losslessly splices original image metadata blocks (JPEG APP1 EXIF/XMP, APP2 ICC, APP13, COM; PNG chunks with CRC check; WebP EXIF/XMP/ICCP + VP8X), copies video tags & chapters, and restores original Date Modified.");
         metaNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         metaNote.setTextColor(0xFF166534);
         metaNote.setSingleLine(false);
@@ -3872,9 +3872,13 @@ public class MainActivity extends Activity {
             codecArgs = "-c:v libwebp -q:v " + preset.imageQuality + " -compression_level 6";
         }
 
+        MetadataSplicer.ExtractedMeta srcMeta = preserveMeta ? MetadataSplicer.extract(inputFile) : null;
+        boolean useNoAutoRotate = preserveMeta && !IMG_FMT_PNG.equals(fmt) && srcMeta != null && srcMeta.hasExif();
+
         File tempImg = new File(outDir, ".tmp_img_" + System.currentTimeMillis() + tmpExt);
         String metaArg = preserveMeta ? " -map_metadata 0" : "";
-        String cmd = "-y -i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
+        String noAutoRotateArg = useNoAutoRotate ? "-noautorotate " : "";
+        String cmd = "-y " + noAutoRotateArg + "-i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
                 + scaleArg + metaArg + " " + codecArgs + " \""
                 + escapeQuotes(tempImg.getAbsolutePath()) + "\"";
 
@@ -3891,10 +3895,25 @@ public class MainActivity extends Activity {
         FFmpegSession session = FFmpegKit.execute(cmd);
         if ((!ReturnCode.isSuccess(session.getReturnCode()) || !tempImg.exists() || tempImg.length() == 0) && preserveMeta) {
             tempImg.delete();
+            useNoAutoRotate = false;
             String fallbackCmd = "-y -i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
                     + scaleArg + " " + codecArgs + " \""
                     + escapeQuotes(tempImg.getAbsolutePath()) + "\"";
             session = FFmpegKit.execute(fallbackCmd);
+        }
+
+        boolean splicedOk = false;
+        if (ReturnCode.isSuccess(session.getReturnCode()) && tempImg.exists() && tempImg.length() > 0 && preserveMeta) {
+            splicedOk = MetadataSplicer.spliceInto(tempImg, srcMeta);
+            if (useNoAutoRotate && !splicedOk) {
+                // Splice failed verification: re-encode with autorotate so image is never left sideways
+                tempImg.delete();
+                useNoAutoRotate = false;
+                String rotateFallbackCmd = "-y -i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
+                        + scaleArg + metaArg + " " + codecArgs + " \""
+                        + escapeQuotes(tempImg.getAbsolutePath()) + "\"";
+                session = FFmpegKit.execute(rotateFallbackCmd);
+            }
         }
         FFmpegKitConfig.enableStatisticsCallback(null);
 
@@ -3941,7 +3960,7 @@ public class MainActivity extends Activity {
             return null;
         }
         if (preserveMeta) {
-            if (IMG_FMT_JPG.equals(fmt)) {
+            if (!splicedOk && IMG_FMT_JPG.equals(fmt)) {
                 copyExifTags(inputFile, finalOut);
             }
             if (origLastModifiedMs > 0) {
@@ -4014,7 +4033,7 @@ public class MainActivity extends Activity {
         String codec = CODEC_H264.equals(preset.videoCodec) ? CODEC_H264 : CODEC_HEVC;
         String scaleArg = buildScaleFilter(preset.videoMaxRes);
         String audioArg = AUDIO_AAC.equals(preset.audioMode) ? "-c:a aac -b:a 128k" : "-c:a copy";
-        String metaArg = preserveMeta ? " -map_metadata 0 -movflags +use_metadata_tags" : "";
+        String metaArg = preserveMeta ? " -map_metadata 0 -map_metadata:s:v? 0:s:v? -map_metadata:s:a? 0:s:a? -map_chapters 0 -movflags +use_metadata_tags" : "";
 
         File tempMp4 = new File(outDir, ".tmp_vid_" + System.currentTimeMillis() + ".mp4");
 
