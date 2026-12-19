@@ -2437,7 +2437,7 @@ public class MainActivity extends Activity {
         metaCard.addView(preserveMetaCheck, createMatchWrapParams(dp(4)));
 
         TextView metaNote = new TextView(this);
-        metaNote.setText("Default: ON. Copies embedded media tags (creation_time, GPS, camera/EXIF info for JPEG/MP4/WebP/PNG) and restores the original file Date Modified timestamp. Note: Android does not allow normal apps to overwrite the low-level filesystem Date Created (birth time) without root, so Gallery apps and file managers read the preserved embedded tags and Date Modified instead.");
+        metaNote.setText("Default: ON. Copies embedded media tags (creation_time, GPS, camera/EXIF info for JPEG/MP4/WebP/PNG) and restores the original file Date Modified timestamp.");
         metaNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         metaNote.setTextColor(0xFF166534);
         metaNote.setSingleLine(false);
@@ -3906,7 +3906,11 @@ public class MainActivity extends Activity {
 
         long outSize = tempImg.length();
 
-        if (!IMG_FMT_PNG.equals(fmt) && originalSize > 0 && outSize >= originalSize) {
+        boolean isFakeWebp = isFakeWebpName(baseName, origExt);
+        String cleanBase = stripFakeWebpSuffix(baseName, origExt);
+        boolean skipSizeGuard = IMG_FMT_PNG.equals(fmt) || (isFakeWebp && IMG_FMT_JPG.equals(fmt));
+
+        if (!skipSizeGuard && originalSize > 0 && outSize >= originalSize) {
             tempImg.delete();
             String keepExt = (origExt != null && !origExt.isEmpty()) ? origExt : ".jpg";
             File keepDest = getUniqueOutputFile(outDir, baseName, keepExt);
@@ -3921,13 +3925,13 @@ public class MainActivity extends Activity {
 
         File finalOut;
         if (IMG_FMT_WEBP_JPG.equals(fmt)) {
-            finalOut = getUniqueOutputFile(outDir, baseName, "_webp.jpg");
+            finalOut = getUniqueOutputFile(outDir, cleanBase, "_webp.jpg");
         } else if (IMG_FMT_WEBP.equals(fmt)) {
-            finalOut = getUniqueOutputFile(outDir, baseName, ".webp");
+            finalOut = getUniqueOutputFile(outDir, cleanBase, ".webp");
         } else if (IMG_FMT_PNG.equals(fmt)) {
-            finalOut = getUniqueOutputFile(outDir, baseName, ".png");
+            finalOut = getUniqueOutputFile(outDir, cleanBase, ".png");
         } else {
-            finalOut = getUniqueOutputFile(outDir, baseName, ".jpg");
+            finalOut = getUniqueOutputFile(outDir, cleanBase, ".jpg");
         }
 
         boolean moved = moveOrCopyFile(tempImg, finalOut);
@@ -5281,6 +5285,30 @@ public class MainActivity extends Activity {
         int dot = fileName.lastIndexOf('.');
         if (dot > 0) return fileName.substring(0, dot);
         return fileName;
+    }
+
+    private boolean isFakeWebpName(String baseName, String origExt) {
+        if (baseName == null || baseName.length() <= 5) return false;
+        String ext = origExt != null ? origExt.toLowerCase(Locale.US) : "";
+        if (!".jpg".equals(ext) && !".jpeg".equals(ext)) return false;
+        String lower = baseName.toLowerCase(Locale.US);
+        return lower.endsWith("_webp") || lower.endsWith(".webp");
+    }
+
+    private String stripFakeWebpSuffix(String baseName, String origExt) {
+        if (baseName == null || baseName.isEmpty()) return baseName;
+        String ext = origExt != null ? origExt.toLowerCase(Locale.US) : "";
+        if (!".jpg".equals(ext) && !".jpeg".equals(ext) && !".webp".equals(ext)) return baseName;
+        String cleaned = baseName;
+        while (cleaned.length() > 5) {
+            String lower = cleaned.toLowerCase(Locale.US);
+            if (lower.endsWith("_webp") || lower.endsWith(".webp")) {
+                cleaned = cleaned.substring(0, cleaned.length() - 5);
+            } else {
+                break;
+            }
+        }
+        return cleaned;
     }
 
     private String copyToCache(Uri uri, String ext) {

@@ -751,6 +751,8 @@ if errorlevel 1 (
     exit /b 1
 )
 
+set "ORIG_BASE=!baseName!"
+set "SKIP_SIZE_GUARD=0"
 call :FinalizeOutput "!inFile!" "!tmpFile!" "!outDir!" "!baseName!" ".mp4" "!origExt!" "!origSize!"
 exit /b 0
 
@@ -804,7 +806,40 @@ if errorlevel 1 (
     exit /b 1
 )
 
-call :FinalizeOutput "!inFile!" "!tmpFile!" "!outDir!" "!baseName!" "!outExt!" "!origExt!" "!origSize!"
+set "ORIG_BASE=!baseName!"
+set "cleanBase=!baseName!"
+set "isFakeWebp=0"
+set "checkWebpSuffix=0"
+if /I "!origExt!"==".jpg" (set "checkWebpSuffix=1")
+if /I "!origExt!"==".jpeg" (set "checkWebpSuffix=1")
+if /I "!origExt!"==".webp" (set "checkWebpSuffix=1")
+if "!checkWebpSuffix!"=="1" call :StripWebpSuffix cleanBase isFakeWebp
+set "SKIP_SIZE_GUARD=0"
+if "!isFakeWebp!"=="1" if /I "!cfg_i_fmt!"=="jpg" (
+    if /I "!origExt!"==".jpg" set "SKIP_SIZE_GUARD=1"
+    if /I "!origExt!"==".jpeg" set "SKIP_SIZE_GUARD=1"
+)
+
+call :FinalizeOutput "!inFile!" "!tmpFile!" "!outDir!" "!cleanBase!" "!outExt!" "!origExt!" "!origSize!"
+exit /b 0
+
+:StripWebpSuffix
+set "swVal=!%~1!"
+:StripWebpLoop
+if not "!swVal:~5!"=="" (
+    set "swTail=!swVal:~-5!"
+    if /I "!swTail!"=="_webp" (
+        set "swVal=!swVal:~0,-5!"
+        set "%~2=1"
+        goto :StripWebpLoop
+    )
+    if /I "!swTail!"==".webp" (
+        set "swVal=!swVal:~0,-5!"
+        set "%~2=1"
+        goto :StripWebpLoop
+    )
+)
+set "%~1=!swVal!"
 exit /b 0
 
 :FinalizeOutput
@@ -837,12 +872,12 @@ set "sOrig=00000000000000000000!fOrigSize!"
 set "sNew=!sNew:~-20!"
 set "sOrig=!sOrig:~-20!"
 
-if "!sNew!" GEQ "!sOrig!" if /I not "!fOutExt!"==".png" (
+if "!SKIP_SIZE_GUARD!"=="0" if "!sNew!" GEQ "!sOrig!" if /I not "!fOutExt!"==".png" (
     del /f /q "!fTmp!" >nul 2>&1
     if "!cfg_replace_orig!"=="1" (
         echo   Kept original ^(already optimal^).
     ) else (
-        call :GetUniqueName "!fDir!" "!fBase!" "!fOrigExt!"
+        call :GetUniqueName "!fDir!" "!ORIG_BASE!" "!fOrigExt!"
         copy /Y "!fIn!" "!fDir!\!UNIQUE_NAME!" >nul
         if "!cfg_preserve_meta!"=="1" call :ApplyTimestamps "!fDir!\!UNIQUE_NAME!"
         echo   Kept original copy in output folder.
