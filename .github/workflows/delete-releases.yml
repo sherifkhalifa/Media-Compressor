@@ -44,14 +44,34 @@ jobs:
             exit 0
           fi
 
-          KEEP_ID=""
+          KEEP_ANDROID_ID=""
+          KEEP_WINDOWS_ID=""
           if [ "$MODE" = "keep_latest" ]; then
-            KEEP_ID="$(gh api "repos/${REPO}/releases/latest" --jq '.id' 2>/dev/null || true)"
-            if [ -z "$KEEP_ID" ] || [ "$KEEP_ID" = "null" ]; then
-              KEEP_ID="$(printf '%s' "$RELEASES_JSON" | jq -r '.[0].id')"
+            LATEST_ID="$(gh api "repos/${REPO}/releases/latest" --jq '.id' 2>/dev/null || true)"
+            if [ -n "$LATEST_ID" ] && [ "$LATEST_ID" != "null" ]; then
+              LATEST_TAG="$(printf '%s' "$RELEASES_JSON" | jq -r --arg id "$LATEST_ID" '.[] | select((.id | tostring) == $id) | .tag_name // ""' | head -n 1)"
+              if [[ "$LATEST_TAG" == windows-* ]]; then
+                KEEP_WINDOWS_ID="$LATEST_ID"
+              else
+                KEEP_ANDROID_ID="$LATEST_ID"
+              fi
             fi
-            KEEP_TAG="$(printf '%s' "$RELEASES_JSON" | jq -r --arg id "$KEEP_ID" '.[] | select((.id | tostring) == $id) | .tag_name // "(no tag)"' | head -n 1)"
-            echo "Keeping latest release: ID=${KEEP_ID} (${KEEP_TAG})"
+
+            if [ -z "$KEEP_ANDROID_ID" ]; then
+              KEEP_ANDROID_ID="$(printf '%s' "$RELEASES_JSON" | jq -r '[.[] | select((.tag_name // "") | startswith("windows-") | not)][0].id // empty')"
+            fi
+            if [ -z "$KEEP_WINDOWS_ID" ]; then
+              KEEP_WINDOWS_ID="$(printf '%s' "$RELEASES_JSON" | jq -r '[.[] | select((.tag_name // "") | startswith("windows-"))][0].id // empty')"
+            fi
+
+            if [ -n "$KEEP_ANDROID_ID" ]; then
+              A_TAG="$(printf '%s' "$RELEASES_JSON" | jq -r --arg id "$KEEP_ANDROID_ID" '.[] | select((.id | tostring) == $id) | .tag_name // "(no tag)"' | head -n 1)"
+              echo "Keeping latest Android release: ID=${KEEP_ANDROID_ID} (${A_TAG})"
+            fi
+            if [ -n "$KEEP_WINDOWS_ID" ]; then
+              W_TAG="$(printf '%s' "$RELEASES_JSON" | jq -r --arg id "$KEEP_WINDOWS_ID" '.[] | select((.id | tostring) == $id) | .tag_name // "(no tag)"' | head -n 1)"
+              echo "Keeping latest Windows release: ID=${KEEP_WINDOWS_ID} (${W_TAG})"
+            fi
           fi
 
           DELETED=0
@@ -63,8 +83,8 @@ jobs:
             TAG="$(printf '%s' "$item" | jq -r '.tag_name // ""')"
             NAME="$(printf '%s' "$item" | jq -r '.name // ""')"
 
-            if [ -n "$KEEP_ID" ] && [ "$ID" = "$KEEP_ID" ]; then
-              echo "Skipping latest release: ${NAME:-$TAG} (ID=${ID})"
+            if { [ -n "$KEEP_ANDROID_ID" ] && [ "$ID" = "$KEEP_ANDROID_ID" ]; } || { [ -n "$KEEP_WINDOWS_ID" ] && [ "$ID" = "$KEEP_WINDOWS_ID" ]; }; then
+              echo "Skipping kept release: ${NAME:-$TAG} (ID=${ID})"
               KEPT=$((KEPT + 1))
               continue
             fi
