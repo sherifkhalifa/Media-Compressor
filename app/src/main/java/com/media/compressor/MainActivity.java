@@ -2539,6 +2539,52 @@ public class MainActivity extends Activity {
                 .show());
         content.addView(resetAllBtn, createButtonLayoutParams());
 
+        // 6. About / FFmpeg Version
+        content.addView(makeSectionTitle("About"));
+
+        LinearLayout aboutCard = new LinearLayout(this);
+        aboutCard.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable aboutBg = new GradientDrawable();
+        aboutBg.setColor(0xFFF1F5F9);
+        aboutBg.setCornerRadius(dp(12));
+        aboutBg.setStroke(dp(1), 0xFFCBD5E1);
+        aboutCard.setBackground(aboutBg);
+        aboutCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        String appVer = "Unknown";
+        try {
+            String vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (vn != null && !vn.isEmpty()) appVer = vn;
+        } catch (Exception ignored) {
+        }
+
+        String ffmpegVer = "Unavailable";
+        try {
+            String v = FFmpegKitConfig.getFFmpegVersion();
+            if (v != null && !v.trim().isEmpty()) ffmpegVer = v.trim();
+        } catch (Throwable ignored) {
+        }
+
+        String kitVer = "8.1.9";
+        try {
+            String v = FFmpegKitConfig.getVersion();
+            if (v != null && !v.trim().isEmpty()) kitVer = v.trim();
+        } catch (Throwable ignored) {
+        }
+
+        TextView aboutTv = new TextView(this);
+        aboutTv.setText(
+                "Super Compressor v" + appVer + "\n"
+                        + "FFmpeg version: " + ffmpegVer + "\n"
+                        + "FFmpeg-Kit: " + kitVer
+        );
+        aboutTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        aboutTv.setTextColor(0xFF334155);
+        aboutTv.setSingleLine(false);
+        aboutCard.addView(aboutTv, createMatchWrapParams(0));
+
+        content.addView(aboutCard, createMatchWrapParams(dp(14)));
+
         setContentView(screen);
     }
 

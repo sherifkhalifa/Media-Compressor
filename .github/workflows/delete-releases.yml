@@ -1,0 +1,86 @@
+name: Delete Previous Releases
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Which releases to delete'
+        required: true
+        type: choice
+        default: 'keep_latest'
+        options:
+          - keep_latest
+          - all
+      delete_tags:
+        description: 'Also delete the matching Git tags'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  delete-releases:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      MODE: ${{ inputs.mode }}
+      DELETE_TAGS: ${{ inputs.delete_tags }}
+    steps:
+      - name: Delete GitHub Releases
+        run: |
+          set -euo pipefail
+
+          echo "Mode: ${MODE}"
+          echo "Delete tags: ${DELETE_TAGS}"
+
+          RELEASES_JSON="$(gh api "repos/${REPO}/releases" --paginate | jq -s 'add // [] | sort_by(.published_at // .created_at) | reverse')"
+          TOTAL="$(printf '%s' "$RELEASES_JSON" | jq 'length')"
+
+          if [ "$TOTAL" -eq 0 ]; then
+            echo "No releases found."
+            exit 0
+          fi
+
+          KEEP_ID=""
+          if [ "$MODE" = "keep_latest" ]; then
+            KEEP_ID="$(gh api "repos/${REPO}/releases/latest" --jq '.id' 2>/dev/null || true)"
+            if [ -z "$KEEP_ID" ] || [ "$KEEP_ID" = "null" ]; then
+              KEEP_ID="$(printf '%s' "$RELEASES_JSON" | jq -r '.[0].id')"
+            fi
+            KEEP_TAG="$(printf '%s' "$RELEASES_JSON" | jq -r --arg id "$KEEP_ID" '.[] | select((.id | tostring) == $id) | .tag_name // "(no tag)"' | head -n 1)"
+            echo "Keeping latest release: ID=${KEEP_ID} (${KEEP_TAG})"
+          fi
+
+          DELETED=0
+          KEPT=0
+
+          while IFS= read -r item; do
+            [ -z "$item" ] && continue
+            ID="$(printf '%s' "$item" | jq -r '.id')"
+            TAG="$(printf '%s' "$item" | jq -r '.tag_name // ""')"
+            NAME="$(printf '%s' "$item" | jq -r '.name // ""')"
+
+            if [ -n "$KEEP_ID" ] && [ "$ID" = "$KEEP_ID" ]; then
+              echo "Skipping latest release: ${NAME:-$TAG} (ID=${ID})"
+              KEPT=$((KEPT + 1))
+              continue
+            fi
+
+            echo "Deleting release: ${NAME:-$TAG} (ID=${ID}, tag=${TAG:-none})"
+            gh api -X DELETE "repos/${REPO}/releases/${ID}" >/dev/null
+            DELETED=$((DELETED + 1))
+
+            if [ "$DELETE_TAGS" = "true" ] && [ -n "$TAG" ]; then
+              ENCODED_TAG="$(jq -rn --arg t "$TAG" '$t | @uri')"
+              if gh api -X DELETE "repos/${REPO}/git/refs/tags/${ENCODED_TAG}" >/dev/null 2>&1; then
+                echo "  Deleted tag: ${TAG}"
+              else
+                echo "  Tag not found or already deleted: ${TAG}"
+              fi
+            fi
+          done < <(printf '%s' "$RELEASES_JSON" | jq -c '.[]')
+
+          echo "Done. Deleted: ${DELETED}, Kept: ${KEPT}."
