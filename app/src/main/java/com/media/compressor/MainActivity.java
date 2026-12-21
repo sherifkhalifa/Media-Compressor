@@ -105,6 +105,8 @@ public class MainActivity extends Activity {
     private static final String KEY_AUTO_START_SHARE = "auto_start_share";
     private static final String KEY_PRESERVE_METADATA = "preserve_metadata";
     private static final String KEY_DELETE_ORIGINAL_DEFAULT = "delete_original_default";
+    private static final String KEY_CREATE_PARENT_FOLDER = "create_parent_folder";
+    private static final String KEY_AUTO_NOMEDIA = "auto_create_nomedia";
     private static final String KEY_HISTORY = "compression_history_json";
     private static final String KEY_RECYCLE_BIN = "recycle_bin_json";
     private static final int MAX_HISTORY_ENTRIES = 200;
@@ -193,7 +195,7 @@ public class MainActivity extends Activity {
             p.imageFormat = IMG_FMT_WEBP_JPG;
             p.imageQuality = 84;
             p.imageMaxRes = 0;
-            p.preserveParentFolder = true;
+            p.preserveParentFolder = false;
             return p;
         }
 
@@ -418,9 +420,9 @@ public class MainActivity extends Activity {
     private boolean isOnSettingsScreen = false;
 
     private Button permissionButton;
-    private Button mainRecycleBinBtn;
     private TextView statusText;
     private TextView activeConfigText;
+    private TextView mainSaveFolderLabel;
     private Switch mainAutoStartSwitch;
 
     @Override
@@ -475,10 +477,6 @@ public class MainActivity extends Activity {
             }
             if (mainAutoStartSwitch != null) {
                 mainAutoStartSwitch.setChecked(isAutoStartOnShare());
-            }
-            if (mainRecycleBinBtn != null) {
-                int binCount = getRecycleBinCount();
-                mainRecycleBinBtn.setText("Recycle Bin (" + binCount + " • 30d Auto-Delete)");
             }
             updateMainConfigSummary();
         }
@@ -562,9 +560,9 @@ public class MainActivity extends Activity {
 
     private void setCustomSavePath(String path) {
         if (path == null || path.trim().isEmpty()) {
-            prefs().edit().remove(KEY_CUSTOM_SAVE_PATH).apply();
+            prefs().edit().remove(KEY_CUSTOM_SAVE_PATH).commit();
         } else {
-            prefs().edit().putString(KEY_CUSTOM_SAVE_PATH, path.trim()).apply();
+            prefs().edit().putString(KEY_CUSTOM_SAVE_PATH, path.trim()).commit();
         }
         updateMainConfigSummary();
     }
@@ -596,6 +594,37 @@ public class MainActivity extends Activity {
         updateMainConfigSummary();
     }
 
+    private boolean isCreateParentFolderEnabled() {
+        return prefs().getBoolean(KEY_CREATE_PARENT_FOLDER, false);
+    }
+
+    private void setCreateParentFolderEnabled(boolean enabled) {
+        prefs().edit().putBoolean(KEY_CREATE_PARENT_FOLDER, enabled).commit();
+        updateMainConfigSummary();
+    }
+
+    private boolean isAutoNoMediaEnabled() {
+        return prefs().getBoolean(KEY_AUTO_NOMEDIA, true);
+    }
+
+    private void setAutoNoMediaEnabled(boolean enabled) {
+        prefs().edit().putBoolean(KEY_AUTO_NOMEDIA, enabled).apply();
+    }
+
+    private void ensureNoMediaFile(File dir) {
+        if (!isAutoNoMediaEnabled() || dir == null) return;
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        File nomedia = new File(dir, ".nomedia");
+        if (!nomedia.exists()) {
+            try {
+                nomedia.createNewFile();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     private void resetAllToDefaults() {
         Preset def = Preset.createBalancedDefault();
         activePreset = def.copy();
@@ -605,7 +634,9 @@ public class MainActivity extends Activity {
                 .putBoolean(KEY_AUTO_START_SHARE, false)
                 .putBoolean(KEY_PRESERVE_METADATA, true)
                 .putBoolean(KEY_DELETE_ORIGINAL_DEFAULT, false)
-                .apply();
+                .putBoolean(KEY_CREATE_PARENT_FOLDER, false)
+                .putBoolean(KEY_AUTO_NOMEDIA, true)
+                .commit();
         updateMainConfigSummary();
     }
 
@@ -655,7 +686,9 @@ public class MainActivity extends Activity {
 
         // Save Folder display + quick Change / Subfolder card on main screen
         root.addView(buildSaveFolderCard(
-                activePreset,
+                isCreateParentFolderEnabled(),
+                true,
+                null,
                 () -> {
                     if (!ensureStorageReadyForAction()) return;
                     showSaveLocationScreen(this::buildLauncherMenu);
@@ -700,16 +733,6 @@ public class MainActivity extends Activity {
         historyBtn.setOnClickListener(v -> showHistoryScreen(0));
         root.addView(historyBtn, createButtonLayoutParams());
 
-        int binCount = getRecycleBinCount();
-        mainRecycleBinBtn = createStyledButton(
-                "Recycle Bin (" + binCount + " • 30d Auto-Delete)",
-                BTN_WARNING_ORANGE,
-                BTN_WARNING_ORANGE_PRESSED,
-                Color.WHITE
-        );
-        mainRecycleBinBtn.setOnClickListener(v -> showHistoryScreen(3));
-        root.addView(mainRecycleBinBtn, createButtonLayoutParams());
-
         Button settingsBtn = createStyledButton("Settings (Presets, Save Folder, Dates, Backup)", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
         settingsBtn.setOnClickListener(v -> showSettingsScreen());
         root.addView(settingsBtn, createButtonLayoutParams());
@@ -728,9 +751,13 @@ public class MainActivity extends Activity {
     }
 
     private void updateMainConfigSummary() {
-        if (activeConfigText == null || activePreset == null) return;
         File saveDir = ensureSaveBaseDir();
         String relSave = formatRelativePathForDisplay(saveDir);
+        boolean keepParent = isCreateParentFolderEnabled();
+        if (mainSaveFolderLabel != null) {
+            mainSaveFolderLabel.setText("Save to: " + relSave + (keepParent ? "/<ParentFolder>/" : "/"));
+        }
+        if (activeConfigText == null || activePreset == null) return;
         String shareMode = isAutoStartOnShare() ? "Auto-start ON" : "1-tap Confirm";
         String metaMode = isPreserveMetadataEnabled() ? "ON" : "OFF";
         String delMode = isDeleteOriginalDefault() ? "ON (30d Bin)" : "OFF";
@@ -742,7 +769,13 @@ public class MainActivity extends Activity {
         );
     }
 
-    private LinearLayout buildSaveFolderCard(Preset presetRef, Runnable onChangeFolder, Runnable onSubfolder) {
+    private LinearLayout buildSaveFolderCard(
+            boolean createParentFolder,
+            boolean isMainCard,
+            TextView[] outLabelRef,
+            Runnable onChangeFolder,
+            Runnable onSubfolder
+    ) {
         LinearLayout folderCard = new LinearLayout(this);
         folderCard.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg = new GradientDrawable();
@@ -753,34 +786,46 @@ public class MainActivity extends Activity {
         folderCard.setPadding(dp(12), dp(10), dp(12), dp(10));
 
         String relPath = formatRelativePathForDisplay(ensureSaveBaseDir());
-        boolean keepParent = presetRef != null && presetRef.preserveParentFolder;
         TextView label = new TextView(this);
-        label.setText("Save to: " + relPath + (keepParent ? "/<ParentFolder>/" : "/"));
+        label.setText("Save to: " + relPath + (createParentFolder ? "/<ParentFolder>/" : "/"));
         label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         label.setTextColor(0xFF0F172A);
         label.setTypeface(Typeface.DEFAULT_BOLD);
         label.setSingleLine(false);
+        if (isMainCard) {
+            mainSaveFolderLabel = label;
+        }
+        if (outLabelRef != null && outLabelRef.length > 0) {
+            outLabelRef[0] = label;
+        }
         folderCard.addView(label, createMatchWrapParams(dp(8)));
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setBaselineAligned(false);
 
         Button changeBtn = createStyledButton("Change Folder", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
         changeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        changeBtn.setMinHeight(dp(42));
-        changeBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+        changeBtn.setMinHeight(dp(46));
+        changeBtn.setMinimumHeight(dp(46));
+        changeBtn.setGravity(Gravity.CENTER);
+        changeBtn.setPadding(dp(8), dp(10), dp(8), dp(10));
+        changeBtn.setMaxLines(2);
         changeBtn.setOnClickListener(v -> onChangeFolder.run());
-        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        leftLp.setMargins(0, 0, dp(4), 0);
+        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+        leftLp.setMargins(0, 0, dp(5), 0);
         row.addView(changeBtn, leftLp);
 
-        Button subBtn = createStyledButton("New / Pick Subfolder", BTN_PRIMARY_BLUE, BTN_PRIMARY_BLUE_PRESSED, Color.WHITE);
+        Button subBtn = createStyledButton("New Subfolder", BTN_PRIMARY_BLUE, BTN_PRIMARY_BLUE_PRESSED, Color.WHITE);
         subBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        subBtn.setMinHeight(dp(42));
-        subBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+        subBtn.setMinHeight(dp(46));
+        subBtn.setMinimumHeight(dp(46));
+        subBtn.setGravity(Gravity.CENTER);
+        subBtn.setPadding(dp(8), dp(10), dp(8), dp(10));
+        subBtn.setMaxLines(2);
         subBtn.setOnClickListener(v -> onSubfolder.run());
-        LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        rightLp.setMargins(dp(4), 0, 0, 0);
+        LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+        rightLp.setMargins(dp(5), 0, 0, 0);
         row.addView(subBtn, rightLp);
 
         folderCard.addView(row, createMatchWrapParams(0));
@@ -790,6 +835,7 @@ public class MainActivity extends Activity {
     private LinearLayout createSubScreenBase(String screenTitle, Runnable onBack, LinearLayout outContentHost) {
         isOnLauncherScreen = false;
         isOnSettingsScreen = false;
+        mainSaveFolderLabel = null;
         setTitle(screenTitle);
         currentBackAction = onBack;
 
@@ -1036,11 +1082,14 @@ public class MainActivity extends Activity {
                 idx -> working.imageMaxRes = imgResVals[idx]);
 
         CheckBox preserveFolderCb = new CheckBox(this);
-        preserveFolderCb.setText("Save into <ParentFolder> subfolder");
+        preserveFolderCb.setText("Create parent folder matching original folder name (default: OFF)");
         preserveFolderCb.setSingleLine(false);
-        preserveFolderCb.setChecked(working.preserveParentFolder);
+        preserveFolderCb.setChecked(isCreateParentFolderEnabled());
         preserveFolderCb.setPadding(0, dp(10), 0, dp(12));
-        preserveFolderCb.setOnCheckedChangeListener((b, checked) -> working.preserveParentFolder = checked);
+        preserveFolderCb.setOnCheckedChangeListener((b, checked) -> {
+            working.preserveParentFolder = checked;
+            setCreateParentFolderEnabled(checked);
+        });
         content.addView(preserveFolderCb);
 
         Button applyBtn = createStyledButton("Apply This Preset", BTN_SUCCESS_GREEN, BTN_SUCCESS_GREEN_PRESSED, Color.WHITE);
@@ -1412,6 +1461,7 @@ public class MainActivity extends Activity {
                         Toast.makeText(this, "Could not create subfolder. Check storage permission.", Toast.LENGTH_LONG).show();
                         return;
                     }
+                    ensureNoMediaFile(target);
                     setCustomSavePath(target.getAbsolutePath());
                     String msg = exactMatchHolder[0] != null
                             ? "Using existing folder: " + formatRelativePathForDisplay(target)
@@ -1813,41 +1863,55 @@ public class MainActivity extends Activity {
         final int activeTab = (initialTab >= 0 && initialTab <= 3) ? initialTab : 0;
         LinearLayout content = new LinearLayout(this);
         String screenTitle = activeTab == 3 ? "Recycle Bin (30-Day)" : "Compression History";
-        LinearLayout screen = createSubScreenBase(screenTitle, this::buildLauncherMenu, content);
+        // Back on tabs 1..3 returns to tab 0 (Batches); Back on tab 0 returns to Home screen
+        Runnable backAction = (activeTab == 0) ? this::buildLauncherMenu : () -> showHistoryScreen(0);
+        LinearLayout screen = createSubScreenBase(screenTitle, backAction, content);
 
         int binCount = getRecycleBinCount();
 
-        // 2x2 Tab Grid so all 4 tab labels fit completely with zero clipping on any screen
-        LinearLayout tabRow1 = new LinearLayout(this);
-        tabRow1.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout tabRow2 = new LinearLayout(this);
-        tabRow2.setOrientation(LinearLayout.HORIZONTAL);
+        // Single clean horizontal tab bar with active bottom underline indicator
+        LinearLayout tabBar = new LinearLayout(this);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        tabBar.setBackgroundColor(Color.WHITE);
 
-        String[] tabNames = new String[]{"Batches", "Old Files", "New Files", "Recycle Bin (" + binCount + ")"};
+        String[] tabNames = new String[]{"Batches", "Old", "New", "Bin (" + binCount + ")"};
         for (int t = 0; t < 4; t++) {
             final int tabIdx = t;
             boolean isActive = (t == activeTab);
             int activeColor = (t == 3) ? BTN_WARNING_ORANGE : BTN_PRIMARY_BLUE;
-            int activePressed = (t == 3) ? BTN_WARNING_ORANGE_PRESSED : BTN_PRIMARY_BLUE_PRESSED;
-            Button tabBtn = isActive
-                    ? createStyledButton(tabNames[t], activeColor, activePressed, Color.WHITE)
-                    : createOutlineButton(tabNames[t], BTN_CARD_BORDER, BTN_CARD_BG, BTN_CARD_PRESSED, BTN_CARD_TEXT);
-            tabBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            tabBtn.setPadding(dp(8), dp(9), dp(8), dp(9));
-            tabBtn.setOnClickListener(v -> showHistoryScreen(tabIdx));
+
+            LinearLayout tabItem = new LinearLayout(this);
+            tabItem.setOrientation(LinearLayout.VERTICAL);
+            tabItem.setGravity(Gravity.CENTER_HORIZONTAL);
+            tabItem.setClickable(true);
+            tabItem.setFocusable(true);
+            tabItem.setBackgroundColor(isActive ? 0xFFF8FAFC : Color.WHITE);
+            tabItem.setOnClickListener(v -> showHistoryScreen(tabIdx));
+
+            TextView tabLabel = new TextView(this);
+            tabLabel.setText(tabNames[t]);
+            tabLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            tabLabel.setGravity(Gravity.CENTER);
+            tabLabel.setSingleLine(true);
+            tabLabel.setTypeface(isActive ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            tabLabel.setTextColor(isActive ? activeColor : 0xFF64748B);
+            tabLabel.setPadding(dp(4), dp(12), dp(4), dp(10));
+            tabItem.addView(tabLabel, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+            ));
+
+            View indicator = new View(this);
+            indicator.setBackgroundColor(isActive ? activeColor : 0xFFE2E8F0);
+            tabItem.addView(indicator, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp(isActive ? 3 : 1)
+            ));
 
             LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
-            if (t % 2 == 1) tlp.leftMargin = dp(6);
-            else tlp.rightMargin = dp(6);
-
-            if (t < 2) {
-                tabRow1.addView(tabBtn, tlp);
-            } else {
-                tabRow2.addView(tabBtn, tlp);
-            }
+            tabBar.addView(tabItem, tlp);
         }
-        content.addView(tabRow1, createMatchWrapParams(dp(6)));
-        content.addView(tabRow2, createMatchWrapParams(dp(12)));
+        content.addView(tabBar, createMatchWrapParams(dp(12)));
 
         if (activeTab == 3) {
             buildHistoryRecycleBinTab(content);
@@ -2471,6 +2535,10 @@ public class MainActivity extends Activity {
         infoBox.addView(info);
         content.addView(infoBox, createMatchWrapParams(dp(12)));
 
+        Button openBinFolderBtn = createStyledButton("Open Recycle Bin Folder", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
+        openBinFolderBtn.setOnClickListener(v -> openFolder(getRecycleBinDir(), false));
+        content.addView(openBinFolderBtn, createButtonLayoutParams());
+
         if (entries.isEmpty()) {
             TextView empty = new TextView(this);
             empty.setText("Recycle Bin is empty.");
@@ -2806,11 +2874,42 @@ public class MainActivity extends Activity {
         });
         content.addView(subfolderBtn, createButtonLayoutParams());
 
+        LinearLayout folderOptsCard = new LinearLayout(this);
+        folderOptsCard.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable foBg = new GradientDrawable();
+        foBg.setColor(0xFFF0FDFA);
+        foBg.setCornerRadius(dp(12));
+        foBg.setStroke(dp(1), 0xFF5EEAD4);
+        folderOptsCard.setBackground(foBg);
+        folderOptsCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        Switch parentFolderSwitch = new Switch(this);
+        parentFolderSwitch.setText("Create parent folder matching original folder name");
+        parentFolderSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        parentFolderSwitch.setTextColor(0xFF0F172A);
+        parentFolderSwitch.setTypeface(Typeface.DEFAULT_BOLD);
+        parentFolderSwitch.setSingleLine(false);
+        parentFolderSwitch.setChecked(isCreateParentFolderEnabled());
+        parentFolderSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> setCreateParentFolderEnabled(isChecked));
+        folderOptsCard.addView(parentFolderSwitch, createMatchWrapParams(dp(8)));
+
+        Switch noMediaSwitch = new Switch(this);
+        noMediaSwitch.setText("Auto-create .nomedia in output folder (hide from Gallery)");
+        noMediaSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        noMediaSwitch.setTextColor(0xFF0F172A);
+        noMediaSwitch.setTypeface(Typeface.DEFAULT_BOLD);
+        noMediaSwitch.setSingleLine(false);
+        noMediaSwitch.setChecked(isAutoNoMediaEnabled());
+        noMediaSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> setAutoNoMediaEnabled(isChecked));
+        folderOptsCard.addView(noMediaSwitch, createMatchWrapParams(0));
+
+        content.addView(folderOptsCard, createMatchWrapParams(dp(14)));
+
         // 4. Backup & Restore
         content.addView(makeSectionTitle("Backup & Restore"));
 
         TextView backupDesc = new TextView(this);
-        backupDesc.setText("Export your default preset, custom saved presets, dates/tags setting, delete originals default, share auto-start toggle, and save location to a JSON file—or restore them from a previous backup.");
+        backupDesc.setText("Export your default preset, custom saved presets, dates/tags setting, delete originals default, folder options (.nomedia & parent folder), share auto-start toggle, and save location to a JSON file—or restore them from a previous backup.");
         backupDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         backupDesc.setSingleLine(false);
         backupDesc.setPadding(0, 0, 0, dp(10));
@@ -2849,7 +2948,7 @@ public class MainActivity extends Activity {
         Button resetAllBtn = createStyledButton("Reset All Settings to Defaults", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
         resetAllBtn.setOnClickListener(v -> new AlertDialog.Builder(this)
                 .setTitle("Reset Settings")
-                .setMessage("Restore default preset, keep dates & tags ON, turn delete originals default OFF, turn Auto-start on Share OFF, and reset the save folder to DCIM/Compressed? (Custom saved presets and history are kept.)")
+                .setMessage("Restore default preset, keep dates & tags ON, turn delete originals default OFF, turn create parent folder OFF, turn auto-create .nomedia ON, turn Auto-start on Share OFF, and reset the save folder to DCIM/Compressed? (Custom saved presets and history are kept.)")
                 .setPositiveButton("Reset", (d, w) -> {
                     resetAllToDefaults();
                     Toast.makeText(this, "Settings reset to defaults.", Toast.LENGTH_SHORT).show();
@@ -2910,14 +3009,20 @@ public class MainActivity extends Activity {
 
     // --- SCREEN 8: SHARE CONFIRMATION (SEPARATE WINDOW) ---
     private void showShareConfirmationScreen(ArrayList<MediaItem> items, Preset batchPreset) {
-        showShareConfirmationScreen(items, batchPreset, isDeleteOriginalDefault());
+        showShareConfirmationScreen(items, batchPreset, isDeleteOriginalDefault(), isCreateParentFolderEnabled());
     }
 
     private void showShareConfirmationScreen(ArrayList<MediaItem> items, Preset batchPreset, boolean deleteOrigInitial) {
+        showShareConfirmationScreen(items, batchPreset, deleteOrigInitial, isCreateParentFolderEnabled());
+    }
+
+    private void showShareConfirmationScreen(ArrayList<MediaItem> items, Preset batchPreset, boolean deleteOrigInitial, boolean createParentInitial) {
         LinearLayout content = new LinearLayout(this);
         LinearLayout screen = createSubScreenBase("Share to Super Compressor", this::finish, content);
 
         final boolean[] deleteOrigHolder = new boolean[]{deleteOrigInitial};
+        final boolean[] createParentHolder = new boolean[]{createParentInitial};
+        final TextView[] shareSaveLabelRef = new TextView[]{null};
 
         int vidCount = 0;
         int imgCount = 0;
@@ -2942,14 +3047,32 @@ public class MainActivity extends Activity {
         content.addView(detailsView);
 
         // Save Folder display + Change / Subfolder right on Share window
-        content.addView(buildSaveFolderCard(
-                batchPreset,
-                () -> showSaveLocationScreen(() -> showShareConfirmationScreen(items, batchPreset, deleteOrigHolder[0])),
+        LinearLayout saveCard = buildSaveFolderCard(
+                createParentHolder[0],
+                false,
+                shareSaveLabelRef,
+                () -> showSaveLocationScreen(() -> showShareConfirmationScreen(items, batchPreset, deleteOrigHolder[0], createParentHolder[0])),
                 () -> showCreateSubfolderDialog(
                         getDefaultCompressedDir(),
-                        () -> showShareConfirmationScreen(items, batchPreset, deleteOrigHolder[0])
+                        () -> showShareConfirmationScreen(items, batchPreset, deleteOrigHolder[0], createParentHolder[0])
                 )
-        ), createMatchWrapParams(dp(10)));
+        );
+        CheckBox createParentCb = new CheckBox(this);
+        createParentCb.setText("Create parent folder matching original parent folder name");
+        createParentCb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        createParentCb.setTextColor(0xFF0F172A);
+        createParentCb.setSingleLine(false);
+        createParentCb.setChecked(createParentHolder[0]);
+        createParentCb.setPadding(0, dp(8), 0, 0);
+        createParentCb.setOnCheckedChangeListener((b, isChecked) -> {
+            createParentHolder[0] = isChecked;
+            if (shareSaveLabelRef[0] != null) {
+                String rel = formatRelativePathForDisplay(ensureSaveBaseDir());
+                shareSaveLabelRef[0].setText("Save to: " + rel + (isChecked ? "/<ParentFolder>/" : "/"));
+            }
+        });
+        saveCard.addView(createParentCb, createMatchWrapParams(0));
+        content.addView(saveCard, createMatchWrapParams(dp(10)));
 
         // Delete Originals toggle card on Share window
         LinearLayout delCard = new LinearLayout(this);
@@ -3023,11 +3146,11 @@ public class MainActivity extends Activity {
                 new AlertDialog.Builder(this)
                         .setTitle("Confirm Delete Originals")
                         .setMessage("After compression succeeds, " + items.size() + " original file(s) will be moved to the 30-day Recycle Bin (History → Recycle Bin). Start now?")
-                        .setPositiveButton("Confirm & Start", (d, w) -> startCompression(items, batchPreset, true, true))
+                        .setPositiveButton("Confirm & Start", (d, w) -> startCompression(items, batchPreset, true, true, createParentHolder[0]))
                         .setNegativeButton("Cancel", null)
                         .show();
             } else {
-                startCompression(items, batchPreset, true, false);
+                startCompression(items, batchPreset, true, false, createParentHolder[0]);
             }
         });
         content.addView(compressBtn, createButtonLayoutParams());
@@ -3035,16 +3158,16 @@ public class MainActivity extends Activity {
         Button basicPresetBtn = createStyledButton("Basic Presets", BTN_BASIC_INDIGO, BTN_BASIC_INDIGO_PRESSED, Color.WHITE);
         basicPresetBtn.setOnClickListener(v -> showBasicPresetScreen(
                 batchPreset,
-                chosen -> showShareConfirmationScreen(items, chosen, deleteOrigHolder[0]),
-                () -> showShareConfirmationScreen(items, batchPreset, deleteOrigHolder[0])
+                chosen -> showShareConfirmationScreen(items, chosen, deleteOrigHolder[0], createParentHolder[0]),
+                () -> showShareConfirmationScreen(items, batchPreset, deleteOrigHolder[0], createParentHolder[0])
         ));
         content.addView(basicPresetBtn, createButtonLayoutParams());
 
         Button advPresetBtn = createStyledButton("Advanced Presets", BTN_ADV_PURPLE, BTN_ADV_PURPLE_PRESSED, Color.WHITE);
         advPresetBtn.setOnClickListener(v -> showAdvancedPresetScreen(
                 batchPreset,
-                chosen -> showShareConfirmationScreen(items, chosen, deleteOrigHolder[0]),
-                () -> showShareConfirmationScreen(items, batchPreset, deleteOrigHolder[0])
+                chosen -> showShareConfirmationScreen(items, chosen, deleteOrigHolder[0], createParentHolder[0]),
+                () -> showShareConfirmationScreen(items, batchPreset, deleteOrigHolder[0], createParentHolder[0])
         ));
         content.addView(advPresetBtn, createButtonLayoutParams());
 
@@ -3832,6 +3955,10 @@ public class MainActivity extends Activity {
     }
 
     private void startCompression(List<MediaItem> items, Preset presetUsed, boolean finishAfter, boolean deleteOriginalsToBin) {
+        startCompression(items, presetUsed, finishAfter, deleteOriginalsToBin, isCreateParentFolderEnabled());
+    }
+
+    private void startCompression(List<MediaItem> items, Preset presetUsed, boolean finishAfter, boolean deleteOriginalsToBin, boolean createParentFolder) {
         if (isProcessing || items == null || items.isEmpty()) return;
         isProcessing = true;
 
@@ -4019,7 +4146,7 @@ public class MainActivity extends Activity {
                 }
 
                 File outDir = saveBaseDir;
-                if (preset.preserveParentFolder
+                if (createParentFolder
                         && item.parentFolder != null
                         && !item.parentFolder.isEmpty()
                         && !item.parentFolder.equalsIgnoreCase(saveBaseDir.getName())) {
@@ -4028,6 +4155,7 @@ public class MainActivity extends Activity {
                 if (!outDir.exists()) {
                     outDir.mkdirs();
                 }
+                ensureNoMediaFile(outDir);
 
                 final double baseFileFrac = deleteTempInputAfter ? 0.10 : 0.0;
                 final ProgressCallback fileReporter = (rawFrac, stage, indeterminate) -> {
@@ -5334,6 +5462,8 @@ public class MainActivity extends Activity {
             root.put(KEY_AUTO_START_SHARE, isAutoStartOnShare());
             root.put(KEY_PRESERVE_METADATA, isPreserveMetadataEnabled());
             root.put(KEY_DELETE_ORIGINAL_DEFAULT, isDeleteOriginalDefault());
+            root.put(KEY_CREATE_PARENT_FOLDER, isCreateParentFolderEnabled());
+            root.put(KEY_AUTO_NOMEDIA, isAutoNoMediaEnabled());
 
             try (OutputStream out = getContentResolver().openOutputStream(uri)) {
                 if (out != null) {
@@ -5379,6 +5509,12 @@ public class MainActivity extends Activity {
             }
             if (root.has(KEY_DELETE_ORIGINAL_DEFAULT)) {
                 ed.putBoolean(KEY_DELETE_ORIGINAL_DEFAULT, root.optBoolean(KEY_DELETE_ORIGINAL_DEFAULT, false));
+            }
+            if (root.has(KEY_CREATE_PARENT_FOLDER)) {
+                ed.putBoolean(KEY_CREATE_PARENT_FOLDER, root.optBoolean(KEY_CREATE_PARENT_FOLDER, false));
+            }
+            if (root.has(KEY_AUTO_NOMEDIA)) {
+                ed.putBoolean(KEY_AUTO_NOMEDIA, root.optBoolean(KEY_AUTO_NOMEDIA, true));
             }
             ed.apply();
             if (mainAutoStartSwitch != null) {
