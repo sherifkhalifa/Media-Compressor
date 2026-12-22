@@ -1,8 +1,16 @@
 @echo off
+if defined SC_NO_RELAUNCH goto :SC_MAIN
+set "SC_NO_RELAUNCH=1"
+cmd /k ""%~f0" %*"
+exit /b
+
+:SC_MAIN
+chcp 65001 >nul 2>&1
 setlocal enabledelayedexpansion
 TITLE Windows Super Compressor
 
 :: --- 1. CONFIG & INI DEFAULTS (MATCHES ANDROID DEFAULTS) ---
+set "SCRIPT_DIR=%~dp0"
 set "INI_FILE=%~dp0SuperCompressor.ini"
 set "EXIFTOOL_EXE="
 if exist "%~dp0exiftool.exe" set "EXIFTOOL_EXE=%~dp0exiftool.exe"
@@ -26,6 +34,7 @@ set "cfg_preserve_meta=1"
 set "cfg_open_folder=1"
 
 call :LoadIni
+call :SanitizeConfig
 
 :: --- 2. AUTO-DETECT FFMPEG (PATH -> INI -> PROMPT) ---
 for /f "delims=" %%F in ('where ffmpeg 2^>nul') do (
@@ -40,44 +49,48 @@ if not defined FFMPEG_EXE if defined cfg_ffmpeg_path (
     )
 )
 
-if not defined FFMPEG_EXE (
-    echo.
-    echo ========================================================
-    echo [FFmpeg Not Found]
-    echo ========================================================
-    echo FFmpeg was not found in your system PATH.
-    echo.
-    echo How to download FFmpeg:
-    echo   https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases
-    echo   - Download latest release build ^(NOT master^)
-    echo   - Extract ffmpeg.exe ^(and ffprobe.exe / dll files^)
-    echo ========================================================
-    echo.
+if defined FFMPEG_EXE goto :FFmpegReady
+
+echo.
+echo ========================================================
+echo [FFmpeg Not Found]
+echo ========================================================
+echo FFmpeg was not found in your system PATH.
+echo.
+echo How to download FFmpeg:
+echo   https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases
+echo   - Download latest release build ^(NOT master^)
+echo   - Extract ffmpeg.exe ^(and ffprobe.exe / dll files^)
+echo ========================================================
+echo.
+
 :PromptFFmpegPath
-    set "USER_FFMPEG="
-    set /p "USER_FFMPEG=Enter path of ffmpeg (folder or ffmpeg.exe): "
-    if not defined USER_FFMPEG goto :PromptFFmpegPath
-    set "USER_FFMPEG=!USER_FFMPEG:"=!"
-    if "!USER_FFMPEG:~-1!"=="\" set "USER_FFMPEG=!USER_FFMPEG:~0,-1!"
-    if exist "!USER_FFMPEG!\ffmpeg.exe" (
-        set "FFMPEG_EXE=!USER_FFMPEG!\ffmpeg.exe"
-    ) else if exist "!USER_FFMPEG!" (
-        if not exist "!USER_FFMPEG!\" (
-            for %%N in ("!USER_FFMPEG!") do (
-                if /I "%%~nxN"=="ffmpeg.exe" set "FFMPEG_EXE=!USER_FFMPEG!"
-            )
-        )
-    )
-    if not defined FFMPEG_EXE (
-        echo [ERROR] ffmpeg.exe was not found at "!USER_FFMPEG!". Please try again.
-        echo.
-        goto :PromptFFmpegPath
-    )
-    set "cfg_ffmpeg_path=!FFMPEG_EXE!"
-    call :SaveIni
-    echo Saved FFmpeg path to "%INI_FILE%".
-    echo.
+set "USER_FFMPEG="
+set /p "USER_FFMPEG=Enter path of ffmpeg (folder or ffmpeg.exe): "
+if not defined USER_FFMPEG goto :PromptFFmpegPath
+set "USER_FFMPEG=!USER_FFMPEG:"=!"
+if "!USER_FFMPEG:~-1!"=="\" set "USER_FFMPEG=!USER_FFMPEG:~0,-1!"
+if exist "!USER_FFMPEG!\ffmpeg.exe" (
+    set "FFMPEG_EXE=!USER_FFMPEG!\ffmpeg.exe"
+    goto :FFmpegPromptDone
 )
+if exist "!USER_FFMPEG!" if not exist "!USER_FFMPEG!\" (
+    for %%N in ("!USER_FFMPEG!") do (
+        if /I "%%~nxN"=="ffmpeg.exe" set "FFMPEG_EXE=!USER_FFMPEG!"
+    )
+)
+if defined FFMPEG_EXE goto :FFmpegPromptDone
+echo [ERROR] ffmpeg.exe was not found at "!USER_FFMPEG!". Please try again.
+echo.
+goto :PromptFFmpegPath
+
+:FFmpegPromptDone
+set "cfg_ffmpeg_path=!FFMPEG_EXE!"
+call :SaveIni
+echo Saved FFmpeg path to "%INI_FILE%".
+echo.
+
+:FFmpegReady
 set "cfg_ffmpeg_path=!FFMPEG_EXE!"
 
 for %%D in ("!FFMPEG_EXE!") do (
@@ -96,35 +109,60 @@ set "has_intel=0"
 echo Detecting hardware...
 for /f "usebackq delims=" %%A in (`powershell -NoProfile -Command "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name" 2^>nul`) do (
     set "gpu=%%A"
-    echo !gpu! | find /i "NVIDIA" >nul && set "has_nv=1"
-    echo !gpu! | find /i "AMD" >nul && set "has_amd=1"
-    echo !gpu! | find /i "Radeon" >nul && set "has_amd=1"
-    echo !gpu! | find /i "Intel" >nul && set "has_intel=1"
+    if defined gpu (
+        echo "!gpu!" | find /i "NVIDIA" >nul && set "has_nv=1"
+        echo "!gpu!" | find /i "AMD" >nul && set "has_amd=1"
+        echo "!gpu!" | find /i "Radeon" >nul && set "has_amd=1"
+        echo "!gpu!" | find /i "Intel" >nul && set "has_intel=1"
+    )
 )
 call :ResolveVideoEngine
 
-:: --- 4. COLLECT INPUT FILES / FOLDERS ---
-set "QUEUE_FILE=%TEMP%\sc_queue_%RANDOM%_%RANDOM%.txt"
+:: --- 4. COLLECT INPUT FILES / FOLDERS (SAFE FOR !, %, &, (, ), SPACES, UNICODE) ---
+set "SC_RUNID=%RANDOM%_%RANDOM%"
+set "QUEUE_FILE=%TEMP%\sc_queue_%SC_RUNID%.txt"
+set "FIRST_DIR_FILE=%TEMP%\sc_firstdir_%SC_RUNID%.txt"
+set "LAST_DIR_FILE=%TEMP%\sc_lastdir_%SC_RUNID%.txt"
 if exist "%QUEUE_FILE%" del /f /q "%QUEUE_FILE%" >nul 2>&1
+if exist "%FIRST_DIR_FILE%" del /f /q "%FIRST_DIR_FILE%" >nul 2>&1
+if exist "%LAST_DIR_FILE%" del /f /q "%LAST_DIR_FILE%" >nul 2>&1
+
 set "TOTAL_FILES=0"
 set "VIDEO_COUNT=0"
 set "IMAGE_COUNT=0"
 set "HAS_INPUTS=0"
 
-if not "%~1"=="" (
-    set "HAS_INPUTS=1"
-    echo Scanning selected files and folders...
-    call :ScanArgs %*
-)
+if "%~1"=="" goto :AfterArgScan
+set "HAS_INPUTS=1"
+echo Scanning selected files and folders...
+setlocal disabledelayedexpansion
+:ArgLoop
+if "%~1"=="" goto :AfterArgLoop
+if exist "%~1\" goto :ArgIsFolder
+if not exist "%~1" goto :ArgNext
+set "Q_FILE=%~f1"
+set "Q_EXT=%~x1"
+set "Q_DIR=%~dp1"
+set "Q_MODE=FILE"
+call :QueueIfSupported
+goto :ArgNext
+:ArgIsFolder
+set "SCAN_DIR=%~f1"
+call :ScanFolder
+:ArgNext
+shift
+goto :ArgLoop
+:AfterArgLoop
+endlocal & set "TOTAL_FILES=%TOTAL_FILES%" & set "VIDEO_COUNT=%VIDEO_COUNT%" & set "IMAGE_COUNT=%IMAGE_COUNT%"
 
-if "!HAS_INPUTS!"=="0" (
-    goto :OptionsMenu
-)
+:AfterArgScan
+if "!HAS_INPUTS!"=="0" goto :OptionsMenu
 
 if !TOTAL_FILES! EQU 0 (
     echo.
     echo No supported photo, video, or .ts files found.
-    if exist "%QUEUE_FILE%" del /f /q "%QUEUE_FILE%" >nul 2>&1
+    call :CleanupTempFiles
+    echo.
     pause
     exit /b 0
 )
@@ -150,7 +188,7 @@ echo.
 set "CONFIRM_KEY="
 set /p "CONFIRM_KEY=[ENTER] Start   [O] Options (Basic/Advanced)   [Q] Cancel: "
 if /I "!CONFIRM_KEY!"=="O" goto :OptionsMenu
-if /I "!CONFIRM_KEY!"=="Q" goto :CleanupAndExit
+if /I "!CONFIRM_KEY!"=="Q" goto :CancelAndExit
 if not "!CONFIRM_KEY!"=="" goto :ConfirmScreen
 goto :StartCompression
 
@@ -258,7 +296,7 @@ if /I "!OPT_KEY!"=="S" (
     call :SaveIni
     echo.
     echo Saved defaults to "%INI_FILE%".
-    timeout /t 2 >nul
+    timeout /t 2 >nul 2>&1
     goto :OptionsMenu
 )
 if /I "!OPT_KEY!"=="D" (
@@ -276,10 +314,10 @@ if /I "!OPT_KEY!"=="D" (
     call :SaveIni
     echo.
     echo Defaults reset and saved to "%INI_FILE%".
-    timeout /t 2 >nul
+    timeout /t 2 >nul 2>&1
     goto :OptionsMenu
 )
-if /I "!OPT_KEY!"=="Q" goto :CleanupAndExit
+if /I "!OPT_KEY!"=="Q" goto :CancelAndExit
 goto :OptionsMenu
 
 :: --- 7. ADVANCED OPTIONS MENU ---
@@ -318,13 +356,16 @@ if "!ADV_KEY!"=="2" (
     echo.
     set "NEW_BR="
     set /p "NEW_BR=Enter video bitrate in kbps (e.g. 1500, 3000, 5000): "
-    call :ValidatePositiveInt "!NEW_BR!" 350 50000
+    set "VAL_INPUT=!NEW_BR!"
+    set "VAL_MIN=350"
+    set "VAL_MAX=50000"
+    call :ValidatePositiveInt
     if "!VAL_OK!"=="1" (
         set "cfg_v_bitrate=!NEW_BR!"
         set "cfg_preset_name=Custom"
     ) else (
         echo Invalid value. Enter a number between 350 and 50000.
-        timeout /t 2 >nul
+        timeout /t 2 >nul 2>&1
     )
     goto :AdvancedMenu
 )
@@ -352,13 +393,16 @@ if "!ADV_KEY!"=="6" (
     echo.
     set "NEW_Q="
     set /p "NEW_Q=Enter image quality (1-99, recommended 75-92): "
-    call :ValidatePositiveInt "!NEW_Q!" 1 99
+    set "VAL_INPUT=!NEW_Q!"
+    set "VAL_MIN=1"
+    set "VAL_MAX=99"
+    call :ValidatePositiveInt
     if "!VAL_OK!"=="1" (
         set "cfg_i_quality=!NEW_Q!"
         set "cfg_preset_name=Custom"
     ) else (
         echo Invalid value. Enter a number between 1 and 99.
-        timeout /t 2 >nul
+        timeout /t 2 >nul 2>&1
     )
     goto :AdvancedMenu
 )
@@ -390,7 +434,7 @@ if /I "!ADV_KEY!"=="S" (
     call :SaveIni
     echo.
     echo Saved defaults to "%INI_FILE%".
-    timeout /t 2 >nul
+    timeout /t 2 >nul 2>&1
     goto :AdvancedMenu
 )
 goto :AdvancedMenu
@@ -413,54 +457,123 @@ set "KEPT_COUNT=0"
 set "FAILED_COUNT=0"
 set "CUR_INDEX=0"
 set "UNIQUE_OUT_COUNT=0"
-set "LAST_OUTDIR="
-set "FIRST_OUTDIR="
 set "BATCH_ORIG_BYTES=0"
 set "BATCH_NEW_BYTES=0"
+set "DONE_BYTES=0"
+if exist "%FIRST_DIR_FILE%" del /f /q "%FIRST_DIR_FILE%" >nul 2>&1
+if exist "%LAST_DIR_FILE%" del /f /q "%LAST_DIR_FILE%" >nul 2>&1
 
 :: Compute batch start epoch seconds and total bytes safely via PowerShell
 set "START_EPOCH=0"
 for /f "usebackq delims=" %%T in (`powershell -NoProfile -Command "[int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()" 2^>nul`) do set "START_EPOCH=%%T"
 
 set "TOTAL_BYTES=0"
-set "DONE_BYTES=0"
 set "PS_QUEUE=%QUEUE_FILE%"
-for /f "usebackq delims=" %%B in (`powershell -NoProfile -Command "$sum=[int64]0; Get-Content -LiteralPath $env:PS_QUEUE | ForEach-Object { $p=$_.Split([char]124)[0]; if (Test-Path -LiteralPath $p) { $sum += (Get-Item -LiteralPath $p).Length } }; $sum" 2^>nul`) do set "TOTAL_BYTES=%%B"
+for /f "usebackq delims=" %%B in (`powershell -NoProfile -Command "$sum=[int64]0; Get-Content -LiteralPath $env:PS_QUEUE -Encoding UTF8 | ForEach-Object { $p=$_.Split([char]124)[0]; if ($p -and (Test-Path -LiteralPath $p)) { $sum += (Get-Item -LiteralPath $p).Length } }; $sum" 2^>nul`) do set "TOTAL_BYTES=%%B"
 
+:: Process queue with delayed expansion disabled around %%L/%%M so ! in filenames is never eaten
+setlocal disabledelayedexpansion
 for /f "usebackq tokens=1,2 delims=|" %%L in ("%QUEUE_FILE%") do (
-    call :ProcessQueuedFile "%%~L" "%%~M"
+    set "QF_FILE=%%L"
+    set "QF_BASE=%%M"
+    call :ProcessQueuedFile
 )
+endlocal & set "CUR_INDEX=%CUR_INDEX%" & set "PROCESSED_COUNT=%PROCESSED_COUNT%" & set "KEPT_COUNT=%KEPT_COUNT%" & set "FAILED_COUNT=%FAILED_COUNT%" & set "UNIQUE_OUT_COUNT=%UNIQUE_OUT_COUNT%" & set "DONE_BYTES=%DONE_BYTES%" & set "BATCH_ORIG_BYTES=%BATCH_ORIG_BYTES%" & set "BATCH_NEW_BYTES=%BATCH_NEW_BYTES%"
 
 echo.
 echo ========================================================
 echo  Finished! Compressed: !PROCESSED_COUNT!  ^|  Kept Original: !KEPT_COUNT!  ^|  Failed: !FAILED_COUNT!
 set "PS_O=!BATCH_ORIG_BYTES!"
 set "PS_N=!BATCH_NEW_BYTES!"
-if not defined BATCH_ORIG_BYTES set "PS_O=0"
-if not defined BATCH_NEW_BYTES set "PS_N=0"
+if not defined PS_O set "PS_O=0"
+if not defined PS_N set "PS_N=0"
 for /f "usebackq delims=" %%S in (`powershell -NoProfile -Command "$o=[double]$env:PS_O; $n=[double]$env:PS_N; if($o -gt 0){ $pct=[math]::Round((($o-$n)*100.0)/$o,1); '{0:N2} MB to {1:N2} MB ({2}%% saved)' -f ($o/1MB), ($n/1MB), $pct } else { 'No size change' }" 2^>nul`) do echo  Size: %%S
 echo ========================================================
 TITLE Windows Super Compressor - Done
 
-if "!cfg_open_folder!"=="1" (
-    set "TARGET_OPEN_DIR=!LAST_OUTDIR!"
-    if !UNIQUE_OUT_COUNT! GTR 1 if defined FIRST_OUTDIR set "TARGET_OPEN_DIR=!FIRST_OUTDIR!"
-    if defined TARGET_OPEN_DIR if exist "!TARGET_OPEN_DIR!\" (
-        start "" explorer "!TARGET_OPEN_DIR!"
-    )
-)
+if "!cfg_open_folder!"=="1" call :OpenResultFolder
 
+call :CleanupTempFiles
+if !FAILED_COUNT! GTR 0 (
+    echo.
+    echo [NOTICE] !FAILED_COUNT! file^(s^) failed. Review the error messages above.
+    echo This window will stay open so you can read the details.
+    echo.
+    pause
+    exit /b 1
+)
 echo.
 pause
-goto :CleanupAndExit
+exit 0
 
-:CleanupAndExit
+:CancelAndExit
+call :CleanupTempFiles
+exit 0
+
+:CleanupTempFiles
 if exist "%QUEUE_FILE%" del /f /q "%QUEUE_FILE%" >nul 2>&1
+if exist "%FIRST_DIR_FILE%" del /f /q "%FIRST_DIR_FILE%" >nul 2>&1
+if exist "%LAST_DIR_FILE%" del /f /q "%LAST_DIR_FILE%" >nul 2>&1
+exit /b 0
+
+:OpenResultFolder
+set "TARGET_OPEN_DIR="
+if exist "%LAST_DIR_FILE%" (
+    for /f "usebackq delims=" %%D in ("%LAST_DIR_FILE%") do set "TARGET_OPEN_DIR=%%D"
+)
+if !UNIQUE_OUT_COUNT! GTR 1 if exist "%FIRST_DIR_FILE%" (
+    for /f "usebackq delims=" %%D in ("%FIRST_DIR_FILE%") do set "TARGET_OPEN_DIR=%%D"
+)
+if not defined TARGET_OPEN_DIR exit /b 0
+if exist "!TARGET_OPEN_DIR!\" start "" explorer "!TARGET_OPEN_DIR!"
 exit /b 0
 
 :: =======================================================================
 :: HELPERS
 :: =======================================================================
+
+:SanitizeConfig
+if /I not "!cfg_v_codec!"=="h264" set "cfg_v_codec=hevc"
+set "VAL_INPUT=!cfg_v_bitrate!"
+set "VAL_MIN=350"
+set "VAL_MAX=50000"
+call :ValidatePositiveInt
+if not "!VAL_OK!"=="1" set "cfg_v_bitrate=3000"
+
+set "vResOk=0"
+if "!cfg_v_maxres!"=="0" set "vResOk=1"
+if "!cfg_v_maxres!"=="1080" set "vResOk=1"
+if "!cfg_v_maxres!"=="720" set "vResOk=1"
+if "!cfg_v_maxres!"=="480" set "vResOk=1"
+if "!vResOk!"=="0" set "cfg_v_maxres=0"
+
+if /I not "!cfg_a_mode!"=="aac_128" set "cfg_a_mode=copy"
+
+set "iFmtOk=0"
+if /I "!cfg_i_fmt!"=="webp_jpg" set "iFmtOk=1"
+if /I "!cfg_i_fmt!"=="webp" set "iFmtOk=1"
+if /I "!cfg_i_fmt!"=="jpg" set "iFmtOk=1"
+if /I "!cfg_i_fmt!"=="png" set "iFmtOk=1"
+if "!iFmtOk!"=="0" set "cfg_i_fmt=webp_jpg"
+
+set "VAL_INPUT=!cfg_i_quality!"
+set "VAL_MIN=1"
+set "VAL_MAX=99"
+call :ValidatePositiveInt
+if not "!VAL_OK!"=="1" set "cfg_i_quality=84"
+
+set "iResOk=0"
+if "!cfg_i_maxres!"=="0" set "iResOk=1"
+if "!cfg_i_maxres!"=="2560" set "iResOk=1"
+if "!cfg_i_maxres!"=="1920" set "iResOk=1"
+if "!cfg_i_maxres!"=="1280" set "iResOk=1"
+if "!cfg_i_maxres!"=="1024" set "iResOk=1"
+if "!iResOk!"=="0" set "cfg_i_maxres=0"
+
+if not "!cfg_replace_orig!"=="0" set "cfg_replace_orig=1"
+if not "!cfg_preserve_meta!"=="0" set "cfg_preserve_meta=1"
+if not "!cfg_open_folder!"=="0" set "cfg_open_folder=1"
+exit /b 0
 
 :PickImageFormat
 echo.
@@ -478,13 +591,11 @@ exit /b 0
 
 :ValidatePositiveInt
 set "VAL_OK=0"
-set "vCheck=%~1"
-set "vMin=%~2"
-set "vMax=%~3"
-if not defined vCheck exit /b 0
-for /f "delims=0123456789" %%Z in ("!vCheck!") do exit /b 0
-set /a "vNum=vCheck" 2>nul
-if !vNum! GEQ !vMin! if !vNum! LEQ !vMax! set "VAL_OK=1"
+if not defined VAL_INPUT exit /b 0
+for /f "delims=0123456789" %%Z in ("!VAL_INPUT!") do exit /b 0
+set "vNum=0"
+set /a "vNum=VAL_INPUT" 2>nul
+if !vNum! GEQ !VAL_MIN! if !vNum! LEQ !VAL_MAX! set "VAL_OK=1"
 exit /b 0
 
 :LoadIni
@@ -568,53 +679,73 @@ if "!cfg_preserve_meta!"=="1" (
 if "!cfg_open_folder!"=="1" (set "SUM_OPEN=YES") else (set "SUM_OPEN=NO")
 exit /b 0
 
-:ScanArgs
-for %%A in (%*) do (
-    if exist "%%~A\" (
-        echo "%%~fA\" | find /i "\compressed-bat\" >nul
-        if errorlevel 1 (
-            set "CUR_BASE_OUT=%%~fA\compressed-bat"
-            for /R "%%~A" %%F in (*.*) do call :QueueIfSupported "%%~F" "!CUR_BASE_OUT!"
-        )
-    ) else (
-        if exist "%%~A" call :QueueIfSupported "%%~fA" ""
-    )
+:: Called with disabledelayedexpansion active
+:ScanFolder
+set "CUR_BASE_OUT=%SCAN_DIR%\compressed-bat"
+setlocal enabledelayedexpansion
+echo(!SCAN_DIR!\| find /i "\compressed-bat\" >nul
+if not errorlevel 1 (
+    endlocal
+    exit /b 0
+)
+endlocal
+for /R "%SCAN_DIR%" %%F in (*.*) do (
+    set "Q_FILE=%%~fF"
+    set "Q_EXT=%%~xF"
+    set "Q_DIR=%%~dpF"
+    set "Q_MODE=FOLDER"
+    call :QueueIfSupported
 )
 exit /b 0
 
+:: Called with disabledelayedexpansion active
 :QueueIfSupported
-set "qFile=%~1"
-set "qBaseOut=%~2"
-set "qExt=%~x1"
-set "qDir=%~dp1"
-echo "!qDir!" | find /i "\compressed-bat\" >nul && exit /b 0
-
 set "isVideo=0"
 set "isImage=0"
 for %%X in (.ts .m2ts .mts .mp4 .mov .avi .mkv .rmvb .wmv .webm .m4v .flv .3gp) do (
-    if /I "!qExt!"=="%%X" set "isVideo=1"
+    if /I "%Q_EXT%"=="%%X" set "isVideo=1"
 )
 for %%X in (.jpg .jpeg .png .bmp .webp .heic .heif .tif .tiff) do (
-    if /I "!qExt!"=="%%X" set "isImage=1"
+    if /I "%Q_EXT%"=="%%X" set "isImage=1"
 )
-if !isVideo!==0 if !isImage!==0 exit /b 0
-
-if "!isVideo!"=="1" set /a VIDEO_COUNT+=1
-if "!isImage!"=="1" set /a IMAGE_COUNT+=1
+if "%isVideo%"=="0" if "%isImage%"=="0" exit /b 0
+setlocal enabledelayedexpansion
+echo(!Q_DIR!| find /i "\compressed-bat\" >nul
+if not errorlevel 1 (
+    endlocal
+    exit /b 0
+)
+set "Q_OUT_BASE="
+if "!Q_MODE!"=="FOLDER" set "Q_OUT_BASE=!CUR_BASE_OUT!"
+>> "%QUEUE_FILE%" echo(!Q_FILE!^|!Q_OUT_BASE!
+endlocal
+if "%isVideo%"=="1" set /a VIDEO_COUNT+=1
+if "%isImage%"=="1" set /a IMAGE_COUNT+=1
 set /a TOTAL_FILES+=1
->> "%QUEUE_FILE%" echo !qFile!^|!qBaseOut!
 exit /b 0
 
+:: Called with disabledelayedexpansion active; reads QF_FILE and QF_BASE
 :ProcessQueuedFile
-set "file=%~1"
-set "baseOutOverride=%~2"
-if not exist "!file!" exit /b 0
+if not defined QF_FILE exit /b 0
+if not exist "%QF_FILE%" exit /b 0
 
-set "ext=%~x1"
-set "nameOnly=%~n1"
-set "fileName=%~nx1"
-set "dirWithSlash=%~dp1"
-set "origSize=%~z1"
+set "ext="
+set "nameOnly="
+set "fileName="
+set "dirWithSlash="
+set "origSize=0"
+for %%I in ("%QF_FILE%") do (
+    set "ext=%%~xI"
+    set "nameOnly=%%~nI"
+    set "fileName=%%~nxI"
+    set "dirWithSlash=%%~dpI"
+    set "origSize=%%~zI"
+)
+
+setlocal enabledelayedexpansion
+set "file=!QF_FILE!"
+set "baseOutOverride=!QF_BASE!"
+if not defined origSize set "origSize=0"
 
 set "isVideo=0"
 for %%X in (.ts .m2ts .mts .mp4 .mov .avi .mkv .rmvb .wmv .webm .m4v .flv .3gp) do (
@@ -622,7 +753,7 @@ for %%X in (.ts .m2ts .mts .mp4 .mov .avi .mkv .rmvb .wmv .webm .m4v .flv .3gp) 
 )
 
 set /a CUR_INDEX+=1
-call :PrintProgress "!fileName!"
+call :PrintProgress
 
 if "!cfg_replace_orig!"=="1" (
     set "outdir=!dirWithSlash!"
@@ -633,24 +764,36 @@ if "!cfg_replace_orig!"=="1" (
     if not "!dirNoSlash:~-1!"==":" (
         for %%P in ("!dirNoSlash!") do set "parentName=%%~nxP"
     )
-    if not "!baseOutOverride!"=="" (
+    if defined baseOutOverride (
         set "baseCompressed=!baseOutOverride!"
     ) else (
         set "baseCompressed=!dirWithSlash!compressed-bat"
     )
-    if not "!parentName!"=="" (
+    if defined parentName (
         set "outdir=!baseCompressed!\!parentName!"
     ) else (
         set "outdir=!baseCompressed!"
     )
-    if not exist "!outdir!\" mkdir "!outdir!"
+    if not exist "!outdir!\" mkdir "!outdir!" 2>nul
 )
 
-if not defined FIRST_OUTDIR set "FIRST_OUTDIR=!outdir!"
-if /I not "!outdir!"=="!LAST_OUTDIR!" (
-    set /a UNIQUE_OUT_COUNT+=1
-    set "LAST_OUTDIR=!outdir!"
+if not exist "!outdir!\" (
+    echo   [ERROR] Cannot create or access output folder: "!outdir!"
+    set /a FAILED_COUNT+=1
+    goto :PQF_UpdateBytes
 )
+
+if exist "%FIRST_DIR_FILE%" goto :PQF_CheckLastDir
+> "%FIRST_DIR_FILE%" echo(!outdir!
+:PQF_CheckLastDir
+set "PREV_LAST_DIR="
+if exist "%LAST_DIR_FILE%" (
+    for /f "usebackq delims=" %%D in ("%LAST_DIR_FILE%") do set "PREV_LAST_DIR=%%D"
+)
+if /I "!outdir!"=="!PREV_LAST_DIR!" goto :PQF_AfterTrackDirs
+set /a UNIQUE_OUT_COUNT+=1
+> "%LAST_DIR_FILE%" echo(!outdir!
+:PQF_AfterTrackDirs
 
 :: Save original timestamps and attributes via PowerShell BEFORE compressing/moving
 set "ORIG_CT_TICKS="
@@ -669,53 +812,59 @@ if "!cfg_preserve_meta!"=="1" (
 
 set "OUT_SIZE=!origSize!"
 if "!isVideo!"=="1" (
-    call :CompressVideo "!file!" "!outdir!" "!nameOnly!" "!ext!" "!origSize!"
+    call :CompressVideo
 ) else (
-    call :CompressImage "!file!" "!outdir!" "!nameOnly!" "!ext!" "!origSize!"
+    call :CompressImage
 )
 
+:PQF_UpdateBytes
 :: Update batch progress counters (64-bit safe via PowerShell)
 set "PS_DONE=!DONE_BYTES!"
 set "PS_ADD=!origSize!"
 set "PS_BO=!BATCH_ORIG_BYTES!"
 set "PS_BN=!BATCH_NEW_BYTES!"
 set "PS_OUT=!OUT_SIZE!"
+if not defined PS_DONE set "PS_DONE=0"
+if not defined PS_ADD set "PS_ADD=0"
 if not defined PS_BO set "PS_BO=0"
 if not defined PS_BN set "PS_BN=0"
+if not defined PS_OUT set "PS_OUT=0"
 for /f "usebackq tokens=1,2,3 delims=|" %%M in (`powershell -NoProfile -Command "'' + ([int64]$env:PS_DONE + [int64]$env:PS_ADD) + [char]124 + ([int64]$env:PS_BO + [int64]$env:PS_ADD) + [char]124 + ([int64]$env:PS_BN + [int64]$env:PS_OUT)" 2^>nul`) do (
     set "DONE_BYTES=%%M"
     set "BATCH_ORIG_BYTES=%%N"
     set "BATCH_NEW_BYTES=%%O"
 )
+endlocal & set "CUR_INDEX=%CUR_INDEX%" & set "PROCESSED_COUNT=%PROCESSED_COUNT%" & set "KEPT_COUNT=%KEPT_COUNT%" & set "FAILED_COUNT=%FAILED_COUNT%" & set "UNIQUE_OUT_COUNT=%UNIQUE_OUT_COUNT%" & set "DONE_BYTES=%DONE_BYTES%" & set "BATCH_ORIG_BYTES=%BATCH_ORIG_BYTES%" & set "BATCH_NEW_BYTES=%BATCH_NEW_BYTES%"
 exit /b 0
 
+:: Runs inside enabledelayedexpansion; reads fileName, CUR_INDEX, TOTAL_FILES, DONE_BYTES, TOTAL_BYTES, START_EPOCH
 :PrintProgress
-set "pName=%~1"
+set "PROG_STR=working..."
 set "PS_DONE=!DONE_BYTES!"
 set "PS_TOT=!TOTAL_BYTES!"
 set "PS_START=!START_EPOCH!"
+if not defined PS_DONE set "PS_DONE=0"
+if not defined PS_TOT set "PS_TOT=0"
+if not defined PS_START set "PS_START=0"
 for /f "usebackq delims=" %%P in (`powershell -NoProfile -Command "$d=[double]$env:PS_DONE; $t=[double]$env:PS_TOT; $now=[int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $el=[math]::Max(0, $now - [int64]$env:PS_START); $pct=0; if($t -gt 0){ $pct=[math]::Min(99,[math]::Round(($d*100.0)/$t)) }; $eta='estimating...'; if($d -gt 0 -and $el -ge 2){ $rem=[int64]($el * (($t-$d)/$d)); $eta=('~{0}m {1:00}s' -f [int][math]::Floor($rem/60), ($rem%%60)) }; ('{0}%% - Elapsed {1}m {2:00}s - ETA {3}' -f $pct, [int][math]::Floor($el/60), ($el%%60), $eta)" 2^>nul`) do (
     set "PROG_STR=%%P"
 )
-TITLE [!CUR_INDEX!/!TOTAL_FILES!] !PROG_STR! - !pName!
+TITLE [!CUR_INDEX!/!TOTAL_FILES!] !PROG_STR! - !fileName!
 echo.
 echo [!CUR_INDEX!/!TOTAL_FILES!] !PROG_STR!
-echo   Processing: "!pName!"
+echo   Processing: "!fileName!"
 exit /b 0
 
+:: Runs inside enabledelayedexpansion; reads file, outdir, nameOnly, ext, origSize
 :CompressVideo
-set "inFile=%~1"
-set "outDir=%~2"
-set "baseName=%~3"
-set "origExt=%~4"
-set "origSize=%~5"
-set "tmpFile=!outDir!\.tmp_vid_!RANDOM!_!RANDOM!.mp4"
+set "tmpFile=!outdir!\.tmp_vid_!RANDOM!_!RANDOM!.mp4"
+set "useEngine=!video_engine!"
 
 :: Compute target bitrate with source-bitrate cap (uses ffprobe if available)
 set "targetKbps=!cfg_v_bitrate!"
 if defined FFPROBE_EXE (
     set "srcBps="
-    for /f "usebackq delims=" %%B in (`"!FFPROBE_EXE!" -v error -select_streams v:0 -show_entries stream^=bit_rate -of default^=nw^=1:nk^=1 "!inFile!" 2^>nul`) do (
+    for /f "usebackq delims=" %%B in (`"!FFPROBE_EXE!" -v error -select_streams v:0 -show_entries stream^=bit_rate -of default^=nw^=1:nk^=1 "!file!" 2^>nul`) do (
         if not defined srcBps set "srcBps=%%B"
     )
     if defined srcBps (
@@ -725,10 +874,11 @@ if defined FFPROBE_EXE (
     )
 )
 
+:: IMPORTANT: Never wrap scaleArg in if (...) because parentheses inside if(gte(...)) break cmd.exe parsing!
 set "scaleArg="
-if not "!cfg_v_maxres!"=="0" (
-    set "scaleArg=-vf "scale='if(gte(iw,ih),min(!cfg_v_maxres!,iw),-2)':'if(lt(iw,ih),min(!cfg_v_maxres!,ih),-2)'""
-)
+if "!cfg_v_maxres!"=="0" goto :CV_AfterScale
+set scaleArg=-vf "scale='if(gte(iw,ih),min(!cfg_v_maxres!,iw),-2)':'if(lt(iw,ih),min(!cfg_v_maxres!,ih),-2)'"
+:CV_AfterScale
 
 if /I "!cfg_a_mode!"=="aac_128" (
     set "audioArg=-c:a aac -b:a 128k"
@@ -737,51 +887,64 @@ if /I "!cfg_a_mode!"=="aac_128" (
 )
 
 set "metaArg="
-if "!cfg_preserve_meta!"=="1" (
-    set "metaArg=-map_metadata 0 -map_metadata:s:v? 0:s:v? -map_metadata:s:a? 0:s:a? -map_chapters 0 -movflags +use_metadata_tags"
-)
+if "!cfg_preserve_meta!"=="1" set "metaArg=-map_metadata 0 -map_metadata:s:v? 0:s:v? -map_metadata:s:a? 0:s:a? -map_chapters 0 -movflags +use_metadata_tags"
 
-"!FFMPEG_EXE!" -y -hide_banner -loglevel warning -stats -fflags +genpts -i "!inFile!" !scaleArg! !metaArg! -c:v !video_engine! -b:v !targetKbps!k !audioArg! "!tmpFile!"
-if errorlevel 1 if /I "!cfg_a_mode!"=="copy" (
+"!FFMPEG_EXE!" -y -hide_banner -loglevel warning -stats -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! -b:v !targetKbps!k !audioArg! "!tmpFile!"
+set "FF_RC=!errorlevel!"
+
+if not "!FF_RC!"=="0" if /I "!cfg_a_mode!"=="copy" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
     echo   Retrying with AAC 128k audio...
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel warning -stats -fflags +genpts -i "!inFile!" !scaleArg! !metaArg! -c:v !video_engine! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
-)
-if errorlevel 1 if "!cfg_preserve_meta!"=="1" (
-    if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-    echo   Retrying without metadata flags...
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel warning -stats -fflags +genpts -i "!inFile!" !scaleArg! -c:v !video_engine! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel warning -stats -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+    set "FF_RC=!errorlevel!"
 )
 
-if errorlevel 1 (
+if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-    echo   [ERROR] Failed to compress: "%~nx1"
+    echo   Retrying without metadata flags...
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel warning -stats -fflags +genpts -i "!file!" !scaleArg! -c:v !useEngine! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+    set "FF_RC=!errorlevel!"
+)
+
+if not "!FF_RC!"=="0" if /I not "!useEngine!"=="libx265" if /I not "!useEngine!"=="libx264" (
+    if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+    if /I "!cfg_v_codec!"=="h264" (set "useEngine=libx264") else (set "useEngine=libx265")
+    echo   Hardware encoder failed. Retrying with CPU encoder ^(!useEngine!^)...
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel warning -stats -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+    set "FF_RC=!errorlevel!"
+    if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
+        if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+        "!FFMPEG_EXE!" -y -hide_banner -loglevel warning -stats -fflags +genpts -i "!file!" !scaleArg! -c:v !useEngine! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+        set "FF_RC=!errorlevel!"
+    )
+)
+
+if not "!FF_RC!"=="0" (
+    if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+    echo   [ERROR] Failed to compress: "!fileName!"
     set /a FAILED_COUNT+=1
     exit /b 1
 )
 
-set "ORIG_BASE=!baseName!"
+set "ORIG_BASE=!nameOnly!"
+set "F_BASE=!nameOnly!"
+set "F_OUT_EXT=.mp4"
 set "SKIP_SIZE_GUARD=0"
-call :FinalizeOutput "!inFile!" "!tmpFile!" "!outDir!" "!baseName!" ".mp4" "!origExt!" "!origSize!"
+call :FinalizeOutput
 exit /b 0
 
+:: Runs inside enabledelayedexpansion; reads file, outdir, nameOnly, ext, origSize
 :CompressImage
-set "inFile=%~1"
-set "outDir=%~2"
-set "baseName=%~3"
-set "origExt=%~4"
-set "origSize=%~5"
-
 set "tmpExt=.webp"
-set "outExt=_webp.jpg"
+set "F_OUT_EXT=_webp.jpg"
 set "codecArgs=-c:v libwebp -q:v !cfg_i_quality! -compression_level 6"
 if /I "!cfg_i_fmt!"=="webp" (
     set "tmpExt=.webp"
-    set "outExt=.webp"
+    set "F_OUT_EXT=.webp"
 )
 if /I "!cfg_i_fmt!"=="jpg" (
     set "tmpExt=.jpg"
-    set "outExt=.jpg"
+    set "F_OUT_EXT=.jpg"
     set /a "qscale=((100 - cfg_i_quality) * 29 / 99) + 2"
     if !qscale! LSS 2 set "qscale=2"
     if !qscale! GTR 31 set "qscale=31"
@@ -789,143 +952,154 @@ if /I "!cfg_i_fmt!"=="jpg" (
 )
 if /I "!cfg_i_fmt!"=="png" (
     set "tmpExt=.png"
-    set "outExt=.png"
+    set "F_OUT_EXT=.png"
     set "codecArgs=-c:v png"
 )
 
+:: IMPORTANT: Never wrap scaleArg in if (...) because parentheses inside if(gte(...)) break cmd.exe parsing!
 set "scaleArg="
-if not "!cfg_i_maxres!"=="0" (
-    set "scaleArg=-vf "scale='if(gte(iw,ih),min(!cfg_i_maxres!,iw),-2)':'if(lt(iw,ih),min(!cfg_i_maxres!,ih),-2)'""
-)
+if "!cfg_i_maxres!"=="0" goto :CI_AfterScale
+set scaleArg=-vf "scale='if(gte(iw,ih),min(!cfg_i_maxres!,iw),-2)':'if(lt(iw,ih),min(!cfg_i_maxres!,ih),-2)'"
+:CI_AfterScale
 
 set "metaArg="
 if "!cfg_preserve_meta!"=="1" set "metaArg=-map_metadata 0"
 
-set "tmpFile=!outDir!\.tmp_img_!RANDOM!_!RANDOM!!tmpExt!"
-"!FFMPEG_EXE!" -y -hide_banner -loglevel warning -i "!inFile!" !scaleArg! !metaArg! !codecArgs! "!tmpFile!"
-if errorlevel 1 if "!cfg_preserve_meta!"=="1" (
+set "tmpFile=!outdir!\.tmp_img_!RANDOM!_!RANDOM!!tmpExt!"
+"!FFMPEG_EXE!" -y -hide_banner -loglevel warning -i "!file!" !scaleArg! !metaArg! !codecArgs! "!tmpFile!"
+set "FF_RC=!errorlevel!"
+if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel warning -i "!inFile!" !scaleArg! !codecArgs! "!tmpFile!"
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel warning -i "!file!" !scaleArg! !codecArgs! "!tmpFile!"
+    set "FF_RC=!errorlevel!"
 )
 
-if errorlevel 1 (
+if not "!FF_RC!"=="0" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-    echo   [ERROR] Failed to compress: "%~nx1"
+    echo   [ERROR] Failed to compress: "!fileName!"
     set /a FAILED_COUNT+=1
     exit /b 1
 )
 
-set "ORIG_BASE=!baseName!"
-set "cleanBase=!baseName!"
+set "ORIG_BASE=!nameOnly!"
+set "cleanBase=!nameOnly!"
 set "isFakeWebp=0"
 set "checkWebpSuffix=0"
-if /I "!origExt!"==".jpg" (set "checkWebpSuffix=1")
-if /I "!origExt!"==".jpeg" (set "checkWebpSuffix=1")
-if /I "!origExt!"==".webp" (set "checkWebpSuffix=1")
-if "!checkWebpSuffix!"=="1" call :StripWebpSuffix cleanBase isFakeWebp
+if /I "!ext!"==".jpg" set "checkWebpSuffix=1"
+if /I "!ext!"==".jpeg" set "checkWebpSuffix=1"
+if /I "!ext!"==".webp" set "checkWebpSuffix=1"
+if "!checkWebpSuffix!"=="1" call :StripWebpSuffix
+set "F_BASE=!cleanBase!"
+
 set "SKIP_SIZE_GUARD=0"
 if "!isFakeWebp!"=="1" if /I "!cfg_i_fmt!"=="jpg" (
-    if /I "!origExt!"==".jpg" set "SKIP_SIZE_GUARD=1"
-    if /I "!origExt!"==".jpeg" set "SKIP_SIZE_GUARD=1"
+    if /I "!ext!"==".jpg" set "SKIP_SIZE_GUARD=1"
+    if /I "!ext!"==".jpeg" set "SKIP_SIZE_GUARD=1"
 )
 
 if "!cfg_preserve_meta!"=="1" if defined EXIFTOOL_EXE (
-    "!EXIFTOOL_EXE!" -q -q -overwrite_original -m -TagsFromFile "!inFile!" -all:all -icc_profile "-Orientation=" "!tmpFile!" >nul 2>&1
+    "!EXIFTOOL_EXE!" -q -q -overwrite_original -m -TagsFromFile "!file!" -all:all -icc_profile "-Orientation=" "!tmpFile!" >nul 2>&1
 )
 
-call :FinalizeOutput "!inFile!" "!tmpFile!" "!outDir!" "!cleanBase!" "!outExt!" "!origExt!" "!origSize!"
+call :FinalizeOutput
 exit /b 0
 
+:: Runs inside enabledelayedexpansion; updates cleanBase and isFakeWebp
 :StripWebpSuffix
-set "swVal=!%~1!"
 :StripWebpLoop
-if not "!swVal:~5!"=="" (
-    set "swTail=!swVal:~-5!"
+if not "!cleanBase:~5!"=="" (
+    set "swTail=!cleanBase:~-5!"
     if /I "!swTail!"=="_webp" (
-        set "swVal=!swVal:~0,-5!"
-        set "%~2=1"
+        set "cleanBase=!cleanBase:~0,-5!"
+        set "isFakeWebp=1"
         goto :StripWebpLoop
     )
     if /I "!swTail!"==".webp" (
-        set "swVal=!swVal:~0,-5!"
-        set "%~2=1"
+        set "cleanBase=!cleanBase:~0,-5!"
+        set "isFakeWebp=1"
         goto :StripWebpLoop
     )
 )
-set "%~1=!swVal!"
 exit /b 0
 
+:: Runs inside enabledelayedexpansion; reads file, tmpFile, outdir, F_BASE, F_OUT_EXT, ext, origSize, ORIG_BASE, SKIP_SIZE_GUARD
 :FinalizeOutput
-set "fIn=%~1"
-set "fTmp=%~2"
-set "fDir=%~3"
-set "fBase=%~4"
-set "fOutExt=%~5"
-set "fOrigExt=%~6"
-set "fOrigSize=%~7"
-
-if not exist "!fTmp!" (
+if not exist "!tmpFile!" (
     echo   [ERROR] Output missing.
     set /a FAILED_COUNT+=1
     exit /b 1
 )
 
 set "newSize=0"
-for %%S in ("!fTmp!") do set "newSize=%%~zS"
+for %%S in ("!tmpFile!") do set "newSize=%%~zS"
+if not defined newSize set "newSize=0"
 if "!newSize!"=="0" (
-    del /f /q "!fTmp!" >nul 2>&1
+    del /f /q "!tmpFile!" >nul 2>&1
     echo   [ERROR] Empty output produced.
     set /a FAILED_COUNT+=1
     exit /b 1
 )
 
 :: 64-bit safe silent size guard (never overwrite/keep a larger file)
+if not defined origSize set "origSize=0"
 set "sNew=00000000000000000000!newSize!"
-set "sOrig=00000000000000000000!fOrigSize!"
+set "sOrig=00000000000000000000!origSize!"
 set "sNew=!sNew:~-20!"
 set "sOrig=!sOrig:~-20!"
 
-if "!SKIP_SIZE_GUARD!"=="0" if "!sNew!" GEQ "!sOrig!" if /I not "!fOutExt!"==".png" (
-    del /f /q "!fTmp!" >nul 2>&1
+if "!SKIP_SIZE_GUARD!"=="0" if "!sNew!" GEQ "!sOrig!" if /I not "!F_OUT_EXT!"==".png" (
+    del /f /q "!tmpFile!" >nul 2>&1
     if "!cfg_replace_orig!"=="1" (
         echo   Kept original ^(already optimal^).
     ) else (
-        call :GetUniqueName "!fDir!" "!ORIG_BASE!" "!fOrigExt!"
-        copy /Y "!fIn!" "!fDir!\!UNIQUE_NAME!" >nul
-        if "!cfg_preserve_meta!"=="1" call :ApplyTimestamps "!fDir!\!UNIQUE_NAME!"
+        set "U_BASE=!ORIG_BASE!"
+        set "U_EXT=!ext!"
+        call :GetUniqueName
+        copy /Y "!file!" "!outdir!\!UNIQUE_NAME!" >nul
+        if "!cfg_preserve_meta!"=="1" (
+            set "TS_DEST=!outdir!\!UNIQUE_NAME!"
+            call :ApplyTimestamps
+        )
         echo   Kept original copy in output folder.
     )
-    set "OUT_SIZE=!fOrigSize!"
+    set "OUT_SIZE=!origSize!"
     set /a KEPT_COUNT+=1
     exit /b 0
 )
 
 if "!cfg_replace_orig!"=="1" (
-    set "PS_TARGET=!fIn!"
+    set "PS_TARGET=!file!"
     powershell -NoProfile -Command "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:PS_TARGET, 'OnlyErrorDialogs', 'SendToRecycleBin')" >nul 2>&1
-    if exist "!fIn!" (
+    if exist "!file!" (
         echo   [WARN] Could not recycle original; saving compressed file alongside it.
     )
 )
 
-call :GetUniqueName "!fDir!" "!fBase!" "!fOutExt!"
-move /Y "!fTmp!" "!fDir!\!UNIQUE_NAME!" >nul
-if errorlevel 1 (
-    del /f /q "!fTmp!" >nul 2>&1
+set "U_BASE=!F_BASE!"
+set "U_EXT=!F_OUT_EXT!"
+call :GetUniqueName
+move /Y "!tmpFile!" "!outdir!\!UNIQUE_NAME!" >nul
+set "MV_RC=!errorlevel!"
+if not "!MV_RC!"=="0" (
+    del /f /q "!tmpFile!" >nul 2>&1
     echo   [ERROR] Failed to finalize output file.
     set /a FAILED_COUNT+=1
     exit /b 1
 )
 
-if "!cfg_preserve_meta!"=="1" call :ApplyTimestamps "!fDir!\!UNIQUE_NAME!"
+if "!cfg_preserve_meta!"=="1" (
+    set "TS_DEST=!outdir!\!UNIQUE_NAME!"
+    call :ApplyTimestamps
+)
 set "OUT_SIZE=!newSize!"
 set /a PROCESSED_COUNT+=1
 echo   Saved: "!UNIQUE_NAME!"
 exit /b 0
 
+:: Runs inside enabledelayedexpansion; reads TS_DEST and ORIG_*_TICKS / ORIG_ATTRS
 :ApplyTimestamps
 if not defined ORIG_CT_TICKS if not defined ORIG_MT_TICKS if not defined ORIG_AT_TICKS if not defined ORIG_ATTRS exit /b 0
-set "PS_DEST=%~1"
+set "PS_DEST=!TS_DEST!"
 set "PS_CT=!ORIG_CT_TICKS!"
 set "PS_MT=!ORIG_MT_TICKS!"
 set "PS_AT=!ORIG_AT_TICKS!"
@@ -933,16 +1107,14 @@ set "PS_ATTR=!ORIG_ATTRS!"
 powershell -NoProfile -Command "$it=Get-Item -LiteralPath $env:PS_DEST; try{ if($env:PS_CT){ $it.CreationTimeUtc=[DateTime]::new([int64]$env:PS_CT,'Utc') } }catch{}; try{ if($env:PS_MT){ $it.LastWriteTimeUtc=[DateTime]::new([int64]$env:PS_MT,'Utc') } }catch{}; try{ if($env:PS_AT){ $it.LastAccessTimeUtc=[DateTime]::new([int64]$env:PS_AT,'Utc') } }catch{}; try{ if($env:PS_ATTR){ $it.Attributes=[System.IO.FileAttributes]([int]$env:PS_ATTR) } }catch{}" >nul 2>&1
 exit /b 0
 
+:: Runs inside enabledelayedexpansion; reads outdir, U_BASE, U_EXT; sets UNIQUE_NAME
 :GetUniqueName
-set "uDir=%~1"
-set "uBase=%~2"
-set "uSuffix=%~3"
-set "UNIQUE_NAME=!uBase!!uSuffix!"
-if not exist "!uDir!\!UNIQUE_NAME!" exit /b 0
+set "UNIQUE_NAME=!U_BASE!!U_EXT!"
+if not exist "!outdir!\!UNIQUE_NAME!" exit /b 0
 set "uIdx=1"
 :UniqueLoop
-set "UNIQUE_NAME=!uBase!_!uIdx!!uSuffix!"
-if exist "!uDir!\!UNIQUE_NAME!" (
+set "UNIQUE_NAME=!U_BASE!_!uIdx!!U_EXT!"
+if exist "!outdir!\!UNIQUE_NAME!" (
     set /a uIdx+=1
     goto :UniqueLoop
 )
