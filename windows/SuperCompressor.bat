@@ -712,21 +712,21 @@ if /I "!cfg_i_fmt!"=="png" set "SUM_IMG_FMT=.png"
 
 if "!cfg_i_maxres!"=="0" (set "SUM_IRES=Original res") else (set "SUM_IRES=!cfg_i_maxres!px max")
 
-set "SUM_VIDEO=!SUM_CODEC! !cfg_v_bitrate!k ^| !SUM_VRES! ^| !SUM_AUDIO!"
-set "SUM_IMAGE=!SUM_IMG_FMT! ^| Q!cfg_i_quality! ^| !SUM_IRES!"
+set "SUM_VIDEO=!SUM_CODEC! !cfg_v_bitrate!k | !SUM_VRES! | !SUM_AUDIO!"
+set "SUM_IMAGE=!SUM_IMG_FMT! | Q!cfg_i_quality! | !SUM_IRES!"
 
 if "!cfg_replace_orig!"=="1" (
-    set "SUM_MODE=Replace original ^(move old to Recycle Bin^)"
+    set "SUM_MODE=Replace original (move old to Recycle Bin)"
 ) else (
-    set "SUM_MODE=Keep original ^(save in compressed-bat folder^)"
+    set "SUM_MODE=Keep original (save in compressed-bat folder)"
 )
 if "!cfg_preserve_meta!"=="1" (
-    set "SUM_META=Keep original ^(Created + Modified + Tags^)"
+    set "SUM_META=Keep original (Created + Modified + Tags)"
 ) else (
-    set "SUM_META=OFF ^(new dates, strip metadata^)"
+    set "SUM_META=OFF (new dates, strip metadata)"
 )
 if "!cfg_open_folder!"=="1" (set "SUM_OPEN=YES") else (set "SUM_OPEN=NO")
-if "!cfg_skip_small!"=="1" (set "SUM_SKIP_SMALL=ON ^(skip small videos fast^)") else (set "SUM_SKIP_SMALL=OFF")
+if "!cfg_skip_small!"=="1" (set "SUM_SKIP_SMALL=ON (skip small videos fast)") else (set "SUM_SKIP_SMALL=OFF")
 exit /b 0
 
 :: Called with disabledelayedexpansion active
@@ -1044,13 +1044,13 @@ set "metaArg="
 if "!cfg_preserve_meta!"=="1" set "metaArg=-map_metadata 0 -map_chapters 0 -movflags +use_metadata_tags"
 
 :: Pass 1: fastest mode (GPU decode + fastest GPU/CPU encode preset + full tags)
-"!FFMPEG_EXE!" -y -hide_banner -loglevel error -stats -stats_period 1 -hwaccel auto -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k !audioArg! "!tmpFile!"
+"!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -hwaccel auto -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k !audioArg! "!tmpFile!"
 set "FF_RC=!errorlevel!"
 
 :: Pass 2: retry without GPU decode if this file's format isn't supported by hwaccel
 if not "!FF_RC!"=="0" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel error -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k !audioArg! "!tmpFile!"
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k !audioArg! "!tmpFile!"
     set "FF_RC=!errorlevel!"
 )
 
@@ -1058,7 +1058,7 @@ if not "!FF_RC!"=="0" (
 if not "!FF_RC!"=="0" if /I "!cfg_a_mode!"=="copy" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
     echo   Trying compatible audio...
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel error -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
     set "FF_RC=!errorlevel!"
 )
 
@@ -1066,7 +1066,7 @@ if not "!FF_RC!"=="0" if /I "!cfg_a_mode!"=="copy" (
 if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
     echo   Trying simpler tag copy...
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel error -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! -map_metadata 0 -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! -map_metadata 0 -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
     set "FF_RC=!errorlevel!"
 )
 
@@ -1076,11 +1076,11 @@ if not "!FF_RC!"=="0" if /I not "!useEngine!"=="libx265" if /I not "!useEngine!"
     if /I "!cfg_v_codec!"=="h264" (set "useEngine=libx264") else (set "useEngine=libx265")
     set "useSpeed=-preset superfast -threads 0"
     echo   Trying backup speed mode...
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel error -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
     set "FF_RC=!errorlevel!"
     if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
         if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-        "!FFMPEG_EXE!" -y -hide_banner -loglevel error -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! -map_metadata 0 -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+        "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! -map_metadata 0 -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
         set "FF_RC=!errorlevel!"
     )
 )
@@ -1089,7 +1089,7 @@ if not "!FF_RC!"=="0" if /I not "!useEngine!"=="libx265" if /I not "!useEngine!"
 if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
     echo   Trying basic mode...
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel error -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
     set "FF_RC=!errorlevel!"
 )
 
@@ -1178,11 +1178,11 @@ set "metaArg="
 if "!cfg_preserve_meta!"=="1" set "metaArg=-map_metadata 0"
 
 set "tmpFile=!outdir!\.tmp_img_!RANDOM!_!RANDOM!!tmpExt!"
-"!FFMPEG_EXE!" -y -hide_banner -loglevel error -i "!file!" !scaleArg! !metaArg! !codecArgs! "!tmpFile!"
+"!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -i "!file!" !scaleArg! !metaArg! !codecArgs! "!tmpFile!"
 set "FF_RC=!errorlevel!"
 if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel error -i "!file!" !scaleArg! !codecArgs! "!tmpFile!"
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -i "!file!" !scaleArg! !codecArgs! "!tmpFile!"
     set "FF_RC=!errorlevel!"
 )
 
