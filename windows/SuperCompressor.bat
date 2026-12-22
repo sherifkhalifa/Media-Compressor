@@ -924,11 +924,13 @@ if "!cfg_check_files!"=="1" (
     if "!CHECK_VERDICT!"=="BROKEN" (
         echo   [WARNING] Broken/flagged file ^(!CHECK_DETAIL!^) - trying conversion with duration check...
         >> "%ERR_LIST_FILE%" echo  - !fileName!: flagged broken ^(!CHECK_DETAIL!^)
+        >> "%ERR_LIST_FILE%" echo      Path: !file!
         set /a BROKEN_COUNT+=1
     )
     if "!CHECK_VERDICT!"=="SUSPECT" (
         echo   [WARNING] Suspect file ^(!CHECK_DETAIL!^) - trying conversion with duration check...
         >> "%ERR_LIST_FILE%" echo  - !fileName!: flagged suspect ^(!CHECK_DETAIL!^)
+        >> "%ERR_LIST_FILE%" echo      Path: !file!
         set /a SUSPECT_COUNT+=1
     )
 )
@@ -1260,6 +1262,7 @@ if not "!FF_RC!"=="0" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
     echo   Could not compress this file. Continuing with next file...
     >> "%ERR_LIST_FILE%" echo  - !fileName!: failed to convert
+    >> "%ERR_LIST_FILE%" echo      Path: !file!
     set /a FAILED_COUNT+=1
     exit /b 1
 )
@@ -1285,6 +1288,7 @@ if defined SRC_DUR (
         if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
         echo   [WARNING] Deleted converted file ^(shorter than original: !OUT_DUR_TXT! vs !ORIG_DUR_TXT!^). Kept original.
         >> "%ERR_LIST_FILE%" echo  - !fileName!: kept original ^(output shorter: !OUT_DUR_TXT! vs !ORIG_DUR_TXT!^)
+        >> "%ERR_LIST_FILE%" echo      Path: !file!
         set "OUT_SIZE=!origSize!"
         set /a TRUNCATED_COUNT+=1
         set /a KEPT_COUNT+=1
@@ -1397,6 +1401,7 @@ if not "!FF_RC!"=="0" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
     echo   Could not compress this file. Continuing with next file...
     >> "%ERR_LIST_FILE%" echo  - !fileName!: failed to convert
+    >> "%ERR_LIST_FILE%" echo      Path: !file!
     set /a FAILED_COUNT+=1
     exit /b 1
 )

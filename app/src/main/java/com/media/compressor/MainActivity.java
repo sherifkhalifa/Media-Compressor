@@ -4714,6 +4714,7 @@ public class MainActivity extends Activity {
                 final String origName = item.displayName != null ? item.displayName : getFileName(item.uri);
                 final String ext = getExtensionLower(origName);
                 File tempInputToCleanup = null;
+                String displayPath = item.uri != null ? item.uri.toString() : "";
                 try {
 
                 currentWeightHolder[0] = thisWeight;
@@ -4732,6 +4733,10 @@ public class MainActivity extends Activity {
                 String resolvedOrigPath = item.sourceFile != null
                         ? item.sourceFile.getAbsolutePath()
                         : getRealPathFromURI(item.uri);
+                if (resolvedOrigPath != null && !resolvedOrigPath.isEmpty()) {
+                    displayPath = resolvedOrigPath;
+                }
+                final String logLabel = displayPath.isEmpty() ? origName : (origName + " [" + displayPath + "]");
                 long origLastModifiedMs = queryOriginalLastModifiedMs(item, resolvedOrigPath);
 
                 // Quick path/filename check BEFORE copying content:// files to cache!
@@ -4757,8 +4762,8 @@ public class MainActivity extends Activity {
                     if (inputPath == null) {
                         hasError = true;
                         brokenCount++;
-                        errorItems.add(origName + " — could not read shared file");
-                        appendErrorLog(saveBaseDir, origName, "Could not read shared file into cache.");
+                        errorItems.add(origName + " — could not read shared file" + (displayPath.isEmpty() ? "" : "\n   Path: " + displayPath));
+                        appendErrorLog(saveBaseDir, logLabel, "Could not read shared file into cache.");
                         completedWeightHolder[0] += thisWeight;
                         completedFilesHolder[0] = currentFileNum;
                         continue;
@@ -4829,14 +4834,14 @@ public class MainActivity extends Activity {
                     PreCheckResult check = checkMediaBeforeConversion(inputFile, originalSize, ext, item.mediaType, probe);
                     if ("BROKEN".equals(check.status)) {
                         brokenCount++;
-                        errorItems.add(origName + " — flagged broken (" + check.detail + ")");
-                        appendErrorLog(saveBaseDir, origName, "BROKEN (attempting conversion with duration check): " + check.detail);
+                        errorItems.add(origName + " — flagged broken (" + check.detail + ")" + (displayPath.isEmpty() ? "" : "\n   Path: " + displayPath));
+                        appendErrorLog(saveBaseDir, logLabel, "BROKEN (attempting conversion with duration check): " + check.detail);
                         currentFileStageHolder[0] = "Broken/flagged (" + check.detail + ") — trying conversion with duration check...";
                         uiHandler.post(pushUiSnapshot);
                     } else if ("SUSPECT".equals(check.status)) {
                         suspectCount++;
-                        errorItems.add(origName + " — flagged suspect (" + check.detail + ")");
-                        appendErrorLog(saveBaseDir, origName, "SUSPECT (attempting conversion with duration check): " + check.detail);
+                        errorItems.add(origName + " — flagged suspect (" + check.detail + ")" + (displayPath.isEmpty() ? "" : "\n   Path: " + displayPath));
+                        appendErrorLog(saveBaseDir, logLabel, "SUSPECT (attempting conversion with duration check): " + check.detail);
                         currentFileStageHolder[0] = "Suspect (" + check.detail + ") — trying conversion with duration check...";
                         uiHandler.post(pushUiSnapshot);
                     } else if ("OK".equals(check.status)) {
@@ -4928,7 +4933,7 @@ public class MainActivity extends Activity {
 
                 if (outTruncated[0]) {
                     truncatedCount++;
-                    errorItems.add(origName + " — kept original (converted video was shorter)");
+                    errorItems.add(origName + " — kept original (converted video was shorter)" + (displayPath.isEmpty() ? "" : "\n   Path: " + displayPath));
                     currentFileStageHolder[0] = "Kept original (converted video was shorter)";
                 } else if (outFile != null && outFile.exists() && outFile.length() > 0) {
                     if (preserveMeta && origLastModifiedMs > 0) {
@@ -4954,7 +4959,7 @@ public class MainActivity extends Activity {
                     totalOutputBytes += outputBytes;
                 } else {
                     hasError = true;
-                    errorItems.add(origName + " — failed to convert");
+                    errorItems.add(origName + " — failed to convert" + (displayPath.isEmpty() ? "" : "\n   Path: " + displayPath));
                 }
 
                 if (deleteTempInputAfter) {
@@ -4973,8 +4978,9 @@ public class MainActivity extends Activity {
                     String errMsg = t.getMessage() != null && !t.getMessage().trim().isEmpty()
                             ? t.getMessage().trim()
                             : t.getClass().getSimpleName();
-                    errorItems.add(origName + " — error: " + errMsg);
-                    appendErrorLog(saveBaseDir, origName, "Unexpected error (continuing): " + errMsg);
+                    String catchLabel = displayPath.isEmpty() ? origName : (origName + " [" + displayPath + "]");
+                    errorItems.add(origName + " — error: " + errMsg + (displayPath.isEmpty() ? "" : "\n   Path: " + displayPath));
+                    appendErrorLog(saveBaseDir, catchLabel, "Unexpected error (continuing): " + errMsg);
                     if (tempInputToCleanup != null && tempInputToCleanup.exists()) {
                         try { tempInputToCleanup.delete(); } catch (Throwable ignored) {}
                     }
@@ -5308,6 +5314,7 @@ public class MainActivity extends Activity {
             errBody.setTextColor(0xFF7F1D1D);
             errBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             errBody.setSingleLine(false);
+            errBody.setTextIsSelectable(true);
             errBody.setPadding(0, dp(6), 0, 0);
             errCard.addView(errBody);
 
