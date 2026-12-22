@@ -126,12 +126,14 @@ set "LAST_DIR_FILE=%TEMP%\sc_lastdir_%SC_RUNID%.txt"
 set "PROBE_FILE=%TEMP%\sc_probe_%SC_RUNID%.txt"
 set "PROBE_ERR_FILE=%TEMP%\sc_probe_err_%SC_RUNID%.txt"
 set "HOG_PS=%TEMP%\sc_hog_%SC_RUNID%.ps1"
+set "ERR_LIST_FILE=%TEMP%\sc_errs_%SC_RUNID%.txt"
 if exist "%QUEUE_FILE%" del /f /q "%QUEUE_FILE%" >nul 2>&1
 if exist "%FIRST_DIR_FILE%" del /f /q "%FIRST_DIR_FILE%" >nul 2>&1
 if exist "%LAST_DIR_FILE%" del /f /q "%LAST_DIR_FILE%" >nul 2>&1
 if exist "%PROBE_FILE%" del /f /q "%PROBE_FILE%" >nul 2>&1
 if exist "%PROBE_ERR_FILE%" del /f /q "%PROBE_ERR_FILE%" >nul 2>&1
 if exist "%HOG_PS%" del /f /q "%HOG_PS%" >nul 2>&1
+if exist "%ERR_LIST_FILE%" del /f /q "%ERR_LIST_FILE%" >nul 2>&1
 
 set "TOTAL_FILES=0"
 set "VIDEO_COUNT=0"
@@ -532,6 +534,7 @@ set "ENC_ELAPSED_SEC=0"
 set "HAS_LUMA_CHECK=0"
 if exist "%FIRST_DIR_FILE%" del /f /q "%FIRST_DIR_FILE%" >nul 2>&1
 if exist "%LAST_DIR_FILE%" del /f /q "%LAST_DIR_FILE%" >nul 2>&1
+if exist "%ERR_LIST_FILE%" del /f /q "%ERR_LIST_FILE%" >nul 2>&1
 
 :: Extract embedded PowerShell hog-check helper to temp file (no logs/history created)
 if "!cfg_check_files!"=="1" (
@@ -562,7 +565,7 @@ echo.
 echo ========================================================
 echo  Finished! Compressed: !PROCESSED_COUNT!  ^|  Kept Original: !KEPT_COUNT!  ^|  Failed: !FAILED_COUNT!
 echo  Excluded ^(already converted^): !ALREADY_COUNT!  ^|  Skipped ^(already OK^): !OK_SKIPPED_COUNT!
-if !BROKEN_COUNT! GTR 0 echo  Broken / error files skipped: !BROKEN_COUNT!
+if !BROKEN_COUNT! GTR 0 echo  Broken / flagged files attempted: !BROKEN_COUNT!
 if !SUSPECT_COUNT! GTR 0 echo  Suspect files attempted: !SUSPECT_COUNT!
 if !TRUNCATED_COUNT! GTR 0 echo  Kept original ^(converted video shorter^): !TRUNCATED_COUNT!
 set "PS_O=!BATCH_ORIG_BYTES!"
@@ -573,12 +576,19 @@ for /f "usebackq delims=" %%S in (`powershell -NoProfile -Command "$o=[double]$e
 echo ========================================================
 TITLE Windows Super Compressor - Done
 
+if exist "%ERR_LIST_FILE%" (
+    echo.
+    echo --- Files with errors / warnings ---
+    type "%ERR_LIST_FILE%"
+    echo ------------------------------------
+)
+
 if "!cfg_open_folder!"=="1" call :OpenResultFolder
 
 call :CleanupTempFiles
 if !FAILED_COUNT! GTR 0 (
     echo.
-    echo [NOTICE] !FAILED_COUNT! file^(s^) failed. Review the error messages above.
+    echo [NOTICE] !FAILED_COUNT! file^(s^) failed. Review the list above.
     echo This window will stay open so you can read the details.
     echo.
     pause
@@ -586,7 +596,7 @@ if !FAILED_COUNT! GTR 0 (
 )
 if !BROKEN_COUNT! GTR 0 (
     echo.
-    echo [NOTICE] !BROKEN_COUNT! broken or unreadable file^(s^) were flagged and skipped.
+    echo [NOTICE] !BROKEN_COUNT! broken or flagged file^(s^) were attempted with duration check.
 )
 if !TRUNCATED_COUNT! GTR 0 (
     echo.
@@ -607,6 +617,7 @@ if exist "%LAST_DIR_FILE%" del /f /q "%LAST_DIR_FILE%" >nul 2>&1
 if exist "%PROBE_FILE%" del /f /q "%PROBE_FILE%" >nul 2>&1
 if exist "%PROBE_ERR_FILE%" del /f /q "%PROBE_ERR_FILE%" >nul 2>&1
 if exist "%HOG_PS%" del /f /q "%HOG_PS%" >nul 2>&1
+if exist "%ERR_LIST_FILE%" del /f /q "%ERR_LIST_FILE%" >nul 2>&1
 exit /b 0
 
 :OpenResultFolder
@@ -911,12 +922,13 @@ if "!IS_ALREADY_CONV!"=="1" (
 if "!cfg_check_files!"=="1" (
     call :CheckMediaHog
     if "!CHECK_VERDICT!"=="BROKEN" (
-        echo   [ERROR] Skipped ^(broken or unreadable^): !CHECK_DETAIL!
+        echo   [WARNING] Broken/flagged file ^(!CHECK_DETAIL!^) - trying conversion with duration check...
+        >> "%ERR_LIST_FILE%" echo  - !fileName!: flagged broken ^(!CHECK_DETAIL!^)
         set /a BROKEN_COUNT+=1
-        goto :PQF_UpdateBytes
     )
     if "!CHECK_VERDICT!"=="SUSPECT" (
         echo   [WARNING] Suspect file ^(!CHECK_DETAIL!^) - trying conversion with duration check...
+        >> "%ERR_LIST_FILE%" echo  - !fileName!: flagged suspect ^(!CHECK_DETAIL!^)
         set /a SUSPECT_COUNT+=1
     )
 )
@@ -1246,7 +1258,8 @@ if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
 
 if not "!FF_RC!"=="0" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-    echo   Could not compress this file.
+    echo   Could not compress this file. Continuing with next file...
+    >> "%ERR_LIST_FILE%" echo  - !fileName!: failed to convert
     set /a FAILED_COUNT+=1
     exit /b 1
 )
@@ -1271,6 +1284,7 @@ if defined SRC_DUR (
     if "!OUT_TRUNCATED!"=="1" (
         if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
         echo   [WARNING] Deleted converted file ^(shorter than original: !OUT_DUR_TXT! vs !ORIG_DUR_TXT!^). Kept original.
+        >> "%ERR_LIST_FILE%" echo  - !fileName!: kept original ^(output shorter: !OUT_DUR_TXT! vs !ORIG_DUR_TXT!^)
         set "OUT_SIZE=!origSize!"
         set /a TRUNCATED_COUNT+=1
         set /a KEPT_COUNT+=1
@@ -1381,7 +1395,8 @@ if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
 
 if not "!FF_RC!"=="0" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-    echo   Could not compress this file.
+    echo   Could not compress this file. Continuing with next file...
+    >> "%ERR_LIST_FILE%" echo  - !fileName!: failed to convert
     set /a FAILED_COUNT+=1
     exit /b 1
 )

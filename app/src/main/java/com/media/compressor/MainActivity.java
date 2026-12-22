@@ -510,6 +510,8 @@ public class MainActivity extends Activity {
 
     private final Object queueLock = new Object();
     private final ArrayDeque<CompressionJob> jobQueue = new ArrayDeque<>();
+    private final Set<String> activeJobItemKeys = new HashSet<>();
+    private final ArrayList<String> sessionErrorItems = new ArrayList<>();
     private int sessionBatchesCompleted = 0;
     private double encTotalSec = 0.0;
     private double encElapsedSec = 0.0;
@@ -3954,6 +3956,24 @@ public class MainActivity extends Activity {
                     return;
                 }
 
+                // Skip files already converting right now or waiting in the queue
+                int skippedDuplicates = filterOutActiveOrQueuedDuplicates(items);
+                if (skippedDuplicates > 0) {
+                    Toast.makeText(
+                            this,
+                            "Skipped " + skippedDuplicates + " file(s) already converting or in queue.",
+                            Toast.LENGTH_LONG
+                    ).show();
+                }
+                if (items.isEmpty()) {
+                    if (isProcessing) {
+                        returnToActiveProgressScreen();
+                    } else {
+                        finish();
+                    }
+                    return;
+                }
+
                 if (isAutoStartOnShare()) {
                     final boolean runningNow = isProcessing;
                     Runnable runAuto = () -> {
@@ -4367,32 +4387,140 @@ public class MainActivity extends Activity {
         enqueueOrStartJob(job);
     }
 
+    private List<String> buildMediaItemKeys(MediaItem item) {
+        ArrayList<String> keys = new ArrayList<>();
+        if (item == null) return keys;
+        try {
+            String path = null;
+            if (item.sourceFile != null) {
+                path = item.sourceFile.getAbsolutePath();
+            } else if (item.uri != null) {
+                path = getRealPathFromURI(item.uri);
+            }
+            if (path != null && !path.isEmpty()) {
+                keys.add("path:" + path.toLowerCase(Locale.US));
+            }
+            if (item.uri != null) {
+                keys.add("uri:" + item.uri.toString().toLowerCase(Locale.US));
+            }
+            String name = item.displayName != null ? item.displayName : getFileName(item.uri);
+            long sz = queryMediaItemSize(item);
+            if (name != null && !name.isEmpty() && sz > 0) {
+                keys.add("ns:" + name.toLowerCase(Locale.US) + "|" + sz);
+            }
+        } catch (Throwable ignored) {
+        }
+        return keys;
+    }
+
+    private int filterOutActiveOrQueuedDuplicates(List<MediaItem> candidateItems) {
+        if (candidateItems == null || candidateItems.isEmpty()) return 0;
+        Set<String> occupied = new HashSet<>();
+        synchronized (queueLock) {
+            occupied.addAll(activeJobItemKeys);
+            for (CompressionJob qj : jobQueue) {
+                for (MediaItem qi : qj.items) {
+                    occupied.addAll(buildMediaItemKeys(qi));
+                }
+            }
+        }
+        if (occupied.isEmpty()) return 0;
+        int skipped = 0;
+        ArrayList<MediaItem> kept = new ArrayList<>();
+        for (MediaItem item : candidateItems) {
+            List<String> itemKeys = buildMediaItemKeys(item);
+            boolean dup = false;
+            for (String k : itemKeys) {
+                if (occupied.contains(k)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                skipped++;
+            } else {
+                kept.add(item);
+                occupied.addAll(itemKeys);
+            }
+        }
+        candidateItems.clear();
+        candidateItems.addAll(kept);
+        return skipped;
+    }
+
     /**
-     * Thread-safe queue entry point. Guarantees two compression tasks never run simultaneously.
+     * Thread-safe queue entry point. Guarantees two compression tasks never run simultaneously
+     * and skips any file already converting or already waiting in the queue.
      * Returns true if the job was appended to the queue (because a task is already running),
-     * or false if it started immediately.
+     * or false if it started immediately (or nothing remained after duplicate filtering).
      */
     private boolean enqueueOrStartJob(CompressionJob job) {
         if (job == null || job.items.isEmpty()) return false;
         int queuePos = -1;
+        int skippedDuplicates = 0;
+        int keptCount = 0;
         synchronized (queueLock) {
+            Set<String> occupied = new HashSet<>(activeJobItemKeys);
+            for (CompressionJob qj : jobQueue) {
+                for (MediaItem qi : qj.items) {
+                    occupied.addAll(buildMediaItemKeys(qi));
+                }
+            }
+            ArrayList<MediaItem> uniqueItems = new ArrayList<>();
+            for (MediaItem item : job.items) {
+                List<String> keys = buildMediaItemKeys(item);
+                boolean dup = false;
+                for (String k : keys) {
+                    if (occupied.contains(k)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) {
+                    skippedDuplicates++;
+                } else {
+                    uniqueItems.add(item);
+                    occupied.addAll(keys);
+                }
+            }
+            if (uniqueItems.isEmpty()) {
+                final int dupCount = skippedDuplicates;
+                final boolean running = isProcessing;
+                runOnUiThread(() -> Toast.makeText(
+                        this,
+                        "Skipped " + dupCount + " duplicate file(s) already converting or in queue.",
+                        Toast.LENGTH_LONG
+                ).show());
+                return running;
+            }
+            job.items.clear();
+            job.items.addAll(uniqueItems);
+            keptCount = uniqueItems.size();
+
             if (isProcessing) {
                 jobQueue.addLast(job);
                 queuePos = jobQueue.size();
             } else {
                 isProcessing = true;
                 sessionBatchesCompleted = 0;
+                sessionErrorItems.clear();
+                activeJobItemKeys.clear();
+                for (MediaItem item : job.items) {
+                    activeJobItemKeys.addAll(buildMediaItemKeys(item));
+                }
             }
         }
         if (queuePos > 0) {
             final int pos = queuePos;
+            final int added = keptCount;
+            final int dupCount = skippedDuplicates;
             runOnUiThread(() -> {
                 refreshQueueBanner();
-                Toast.makeText(
-                        this,
-                        "Added " + job.items.size() + " file(s) to queue (#" + pos + ") with your chosen settings.",
-                        Toast.LENGTH_LONG
-                ).show();
+                String msg = "Added " + added + " file(s) to queue (#" + pos + ") with your chosen settings.";
+                if (dupCount > 0) {
+                    msg += " Skipped " + dupCount + " duplicate(s).";
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
             });
             return true;
         }
@@ -4568,6 +4696,7 @@ public class MainActivity extends Activity {
 
             boolean hasError = false;
             final ArrayList<ProcessedRecord> createdRecords = new ArrayList<>();
+            final ArrayList<String> errorItems = new ArrayList<>();
             Set<String> destinationPaths = new LinkedHashSet<>();
             long totalOriginalBytes = 0;
             long totalOutputBytes = 0;
@@ -4584,6 +4713,8 @@ public class MainActivity extends Activity {
                 final double thisWeight = itemWeights[i];
                 final String origName = item.displayName != null ? item.displayName : getFileName(item.uri);
                 final String ext = getExtensionLower(origName);
+                File tempInputToCleanup = null;
+                try {
 
                 currentWeightHolder[0] = thisWeight;
                 currentFileTitleHolder[0] = "File " + currentFileNum + " of " + totalFiles + ": " + origName;
@@ -4626,12 +4757,14 @@ public class MainActivity extends Activity {
                     if (inputPath == null) {
                         hasError = true;
                         brokenCount++;
+                        errorItems.add(origName + " — could not read shared file");
                         appendErrorLog(saveBaseDir, origName, "Could not read shared file into cache.");
                         completedWeightHolder[0] += thisWeight;
                         completedFilesHolder[0] = currentFileNum;
                         continue;
                     }
                     inputFile = new File(inputPath);
+                    tempInputToCleanup = inputFile;
                     if (preserveMeta && origLastModifiedMs > 0) {
                         applyFileTimestamp(inputFile, origLastModifiedMs);
                     }
@@ -4696,17 +4829,13 @@ public class MainActivity extends Activity {
                     PreCheckResult check = checkMediaBeforeConversion(inputFile, originalSize, ext, item.mediaType, probe);
                     if ("BROKEN".equals(check.status)) {
                         brokenCount++;
-                        hasError = true;
-                        appendErrorLog(saveBaseDir, origName, "BROKEN: " + check.detail);
-                        currentFileStageHolder[0] = "Error/Broken — skipped: " + check.detail;
-                        if (deleteTempInputAfter) inputFile.delete();
-                        completedWeightHolder[0] += thisWeight;
-                        completedFilesHolder[0] = currentFileNum;
-                        currentFileFracHolder[0] = 1.0;
+                        errorItems.add(origName + " — flagged broken (" + check.detail + ")");
+                        appendErrorLog(saveBaseDir, origName, "BROKEN (attempting conversion with duration check): " + check.detail);
+                        currentFileStageHolder[0] = "Broken/flagged (" + check.detail + ") — trying conversion with duration check...";
                         uiHandler.post(pushUiSnapshot);
-                        continue;
                     } else if ("SUSPECT".equals(check.status)) {
                         suspectCount++;
+                        errorItems.add(origName + " — flagged suspect (" + check.detail + ")");
                         appendErrorLog(saveBaseDir, origName, "SUSPECT (attempting conversion with duration check): " + check.detail);
                         currentFileStageHolder[0] = "Suspect (" + check.detail + ") — trying conversion with duration check...";
                         uiHandler.post(pushUiSnapshot);
@@ -4799,6 +4928,7 @@ public class MainActivity extends Activity {
 
                 if (outTruncated[0]) {
                     truncatedCount++;
+                    errorItems.add(origName + " — kept original (converted video was shorter)");
                     currentFileStageHolder[0] = "Kept original (converted video was shorter)";
                 } else if (outFile != null && outFile.exists() && outFile.length() > 0) {
                     if (preserveMeta && origLastModifiedMs > 0) {
@@ -4824,10 +4954,12 @@ public class MainActivity extends Activity {
                     totalOutputBytes += outputBytes;
                 } else {
                     hasError = true;
+                    errorItems.add(origName + " — failed to convert");
                 }
 
                 if (deleteTempInputAfter) {
                     inputFile.delete();
+                    tempInputToCleanup = null;
                 }
 
                 completedWeightHolder[0] += thisWeight;
@@ -4836,6 +4968,23 @@ public class MainActivity extends Activity {
                 currentFileIndetHolder[0] = false;
                 currentFileStageHolder[0] = "Finished " + origName;
                 uiHandler.post(pushUiSnapshot);
+                } catch (Throwable t) {
+                    hasError = true;
+                    String errMsg = t.getMessage() != null && !t.getMessage().trim().isEmpty()
+                            ? t.getMessage().trim()
+                            : t.getClass().getSimpleName();
+                    errorItems.add(origName + " — error: " + errMsg);
+                    appendErrorLog(saveBaseDir, origName, "Unexpected error (continuing): " + errMsg);
+                    if (tempInputToCleanup != null && tempInputToCleanup.exists()) {
+                        try { tempInputToCleanup.delete(); } catch (Throwable ignored) {}
+                    }
+                    completedWeightHolder[0] += thisWeight;
+                    completedFilesHolder[0] = currentFileNum;
+                    currentFileFracHolder[0] = 1.0;
+                    currentFileIndetHolder[0] = false;
+                    currentFileStageHolder[0] = "Error on " + origName + " — continuing...";
+                    uiHandler.post(pushUiSnapshot);
+                }
             }
 
             final File targetOpenDir = destinationPaths.size() == 1
@@ -4898,13 +5047,23 @@ public class MainActivity extends Activity {
                 uiHandler.removeCallbacks(etaTicker);
                 CompressionJob nextJob;
                 int completedCount;
+                ArrayList<String> allSessionErrors;
                 synchronized (queueLock) {
+                    sessionErrorItems.addAll(errorItems);
                     sessionBatchesCompleted++;
                     completedCount = sessionBatchesCompleted;
+                    activeJobItemKeys.clear();
                     nextJob = jobQueue.pollFirst();
                     if (nextJob == null) {
                         isProcessing = false;
                         activeProgressScreenView = null;
+                        allSessionErrors = new ArrayList<>(sessionErrorItems);
+                        sessionErrorItems.clear();
+                    } else {
+                        for (MediaItem ni : nextJob.items) {
+                            activeJobItemKeys.addAll(buildMediaItemKeys(ni));
+                        }
+                        allSessionErrors = new ArrayList<>();
                     }
                 }
 
@@ -4922,7 +5081,7 @@ public class MainActivity extends Activity {
                     notificationManager.cancel(NOTIFY_ID);
                 }
 
-                if (createdRecords.isEmpty() && finalAlready == 0 && finalOkSkipped == 0 && finalBroken == 0 && finalSuspect == 0 && finalTruncated == 0) {
+                if (createdRecords.isEmpty() && finalAlready == 0 && finalOkSkipped == 0 && finalBroken == 0 && finalSuspect == 0 && finalTruncated == 0 && allSessionErrors.isEmpty()) {
                     Toast.makeText(this, "No files succeeded. Check error_log.txt", Toast.LENGTH_LONG).show();
                     if (finishAfter) {
                         finish();
@@ -4938,7 +5097,7 @@ public class MainActivity extends Activity {
                         finalOrigBytes,
                         finalOutBytes,
                         targetOpenDir,
-                        finalError,
+                        finalError || !allSessionErrors.isEmpty(),
                         finishAfter,
                         finalAutoTrashed,
                         finalAlready,
@@ -4946,7 +5105,8 @@ public class MainActivity extends Activity {
                         finalBroken,
                         finalSuspect,
                         finalTruncated,
-                        completedCount
+                        completedCount,
+                        allSessionErrors
                 );
             });
         }).start();
@@ -4963,7 +5123,7 @@ public class MainActivity extends Activity {
             boolean finishOnDone,
             int autoTrashedCount
     ) {
-        showCompletionScreen(records, totalAttempted, totalOrigBytes, totalOutBytes, targetOpenDir, hadError, finishOnDone, autoTrashedCount, 0, 0, 0, 0, 0, 1);
+        showCompletionScreen(records, totalAttempted, totalOrigBytes, totalOutBytes, targetOpenDir, hadError, finishOnDone, autoTrashedCount, 0, 0, 0, 0, 0, 1, new ArrayList<>());
     }
 
     private void showCompletionScreen(
@@ -4980,7 +5140,8 @@ public class MainActivity extends Activity {
             int brokenCount,
             int suspectCount,
             int truncatedCount,
-            int sessionBatchesCount
+            int sessionBatchesCount,
+            List<String> errorItems
     ) {
         Runnable onDone = finishOnDone ? this::finish : this::buildLauncherMenu;
         LinearLayout content = new LinearLayout(this);
@@ -5009,7 +5170,7 @@ public class MainActivity extends Activity {
             extraSb.append("\nSkipped (already OK by hog check): ").append(okSkippedCount);
         }
         if (brokenCount > 0) {
-            extraSb.append("\nBroken / error files flagged: ").append(brokenCount).append(" (see error_log.txt)");
+            extraSb.append("\nBroken / flagged files attempted: ").append(brokenCount).append(" (see error list below)");
         }
         if (suspectCount > 0) {
             extraSb.append("\nSuspect files attempted: ").append(suspectCount);
@@ -5119,6 +5280,39 @@ public class MainActivity extends Activity {
         Button doneBtn = createStyledButton("Done", BTN_PRIMARY_BLUE, BTN_PRIMARY_BLUE_PRESSED, Color.WHITE);
         doneBtn.setOnClickListener(v -> onDone.run());
         content.addView(doneBtn, createButtonLayoutParams());
+
+        if (errorItems != null && !errorItems.isEmpty()) {
+            LinearLayout errCard = new LinearLayout(this);
+            errCard.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable eBg = new GradientDrawable();
+            eBg.setCornerRadius(dp(12));
+            eBg.setColor(0xFFFEF2F2);
+            eBg.setStroke(dp(1), 0xFFFCA5A5);
+            errCard.setBackground(eBg);
+            errCard.setPadding(dp(14), dp(14), dp(14), dp(14));
+
+            TextView errHeader = new TextView(this);
+            errHeader.setText("Errors / Warnings (" + errorItems.size() + ")");
+            errHeader.setTextColor(0xFF991B1B);
+            errHeader.setTypeface(null, Typeface.BOLD);
+            errHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            errCard.addView(errHeader);
+
+            StringBuilder errSb = new StringBuilder();
+            for (int eIdx = 0; eIdx < errorItems.size(); eIdx++) {
+                if (eIdx > 0) errSb.append("\n");
+                errSb.append("• ").append(errorItems.get(eIdx));
+            }
+            TextView errBody = new TextView(this);
+            errBody.setText(errSb.toString());
+            errBody.setTextColor(0xFF7F1D1D);
+            errBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            errBody.setSingleLine(false);
+            errBody.setPadding(0, dp(6), 0, 0);
+            errCard.addView(errBody);
+
+            content.addView(errCard, createMatchWrapParams(dp(16)));
+        }
 
         setContentView(screen);
     }
