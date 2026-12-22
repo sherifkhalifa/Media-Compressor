@@ -4653,7 +4653,7 @@ public class MainActivity extends Activity {
         String codec = CODEC_H264.equals(preset.videoCodec) ? CODEC_H264 : CODEC_HEVC;
         String scaleArg = buildScaleFilter(preset.videoMaxRes);
         String audioArg = AUDIO_AAC.equals(preset.audioMode) ? "-c:a aac -b:a 128k" : "-c:a copy";
-        String metaArg = preserveMeta ? " -map_metadata 0 -map_metadata:s:v? 0:s:v? -map_metadata:s:a? 0:s:a? -map_chapters 0 -movflags +use_metadata_tags" : "";
+        String metaArg = preserveMeta ? " -map_metadata 0 -map_chapters 0 -movflags +use_metadata_tags" : "";
 
         File tempMp4 = new File(outDir, ".tmp_vid_" + System.currentTimeMillis() + ".mp4");
 

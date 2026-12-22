@@ -639,15 +639,35 @@ exit /b 0
 :ResolveVideoEngine
 if /I "!cfg_v_codec!"=="h264" (
     set "video_engine=libx264"
-    if "!has_intel!"=="1" set "video_engine=h264_qsv"
-    if "!has_amd!"=="1" set "video_engine=h264_amf"
-    if "!has_nv!"=="1" set "video_engine=h264_nvenc"
+    set "engine_speed_args=-preset superfast -threads 0"
+    if "!has_intel!"=="1" (
+        set "video_engine=h264_qsv"
+        set "engine_speed_args=-preset veryfast"
+    )
+    if "!has_amd!"=="1" (
+        set "video_engine=h264_amf"
+        set "engine_speed_args=-quality speed"
+    )
+    if "!has_nv!"=="1" (
+        set "video_engine=h264_nvenc"
+        set "engine_speed_args=-preset p1"
+    )
 ) else (
     set "cfg_v_codec=hevc"
     set "video_engine=libx265"
-    if "!has_intel!"=="1" set "video_engine=hevc_qsv"
-    if "!has_amd!"=="1" set "video_engine=hevc_amf"
-    if "!has_nv!"=="1" set "video_engine=hevc_nvenc"
+    set "engine_speed_args=-preset superfast -threads 0"
+    if "!has_intel!"=="1" (
+        set "video_engine=hevc_qsv"
+        set "engine_speed_args=-preset veryfast"
+    )
+    if "!has_amd!"=="1" (
+        set "video_engine=hevc_amf"
+        set "engine_speed_args=-quality speed"
+    )
+    if "!has_nv!"=="1" (
+        set "video_engine=hevc_nvenc"
+        set "engine_speed_args=-preset p1"
+    )
 )
 exit /b 0
 
@@ -859,6 +879,7 @@ exit /b 0
 :CompressVideo
 set "tmpFile=!outdir!\.tmp_vid_!RANDOM!_!RANDOM!.mp4"
 set "useEngine=!video_engine!"
+set "useSpeed=!engine_speed_args!"
 
 :: Compute target bitrate with source-bitrate cap (uses ffprobe if available)
 set "targetKbps=!cfg_v_bitrate!"
@@ -887,41 +908,61 @@ if /I "!cfg_a_mode!"=="aac_128" (
 )
 
 set "metaArg="
-if "!cfg_preserve_meta!"=="1" set "metaArg=-map_metadata 0 -map_metadata:s:v? 0:s:v? -map_metadata:s:a? 0:s:a? -map_chapters 0 -movflags +use_metadata_tags"
+if "!cfg_preserve_meta!"=="1" set "metaArg=-map_metadata 0 -map_chapters 0 -movflags +use_metadata_tags"
 
-"!FFMPEG_EXE!" -y -hide_banner -loglevel warning -stats -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! -b:v !targetKbps!k !audioArg! "!tmpFile!"
+:: Pass 1: fastest mode (GPU decode + fastest GPU/CPU encode preset + full tags)
+"!FFMPEG_EXE!" -y -hide_banner -loglevel error -stats -stats_period 1 -hwaccel auto -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k !audioArg! "!tmpFile!"
 set "FF_RC=!errorlevel!"
 
+:: Pass 2: retry without GPU decode if this file's format isn't supported by hwaccel
+if not "!FF_RC!"=="0" (
+    if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel error -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k !audioArg! "!tmpFile!"
+    set "FF_RC=!errorlevel!"
+)
+
+:: Pass 3: audio compatibility retry if copying audio failed
 if not "!FF_RC!"=="0" if /I "!cfg_a_mode!"=="copy" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-    echo   Retrying with AAC 128k audio...
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel warning -stats -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+    echo   Trying compatible audio...
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel error -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
     set "FF_RC=!errorlevel!"
 )
 
+:: Pass 4: simpler metadata retry (still keeps all main tags & dates)
 if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-    echo   Retrying without metadata flags...
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel warning -stats -fflags +genpts -i "!file!" !scaleArg! -c:v !useEngine! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+    echo   Trying simpler tag copy...
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel error -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! -map_metadata 0 -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
     set "FF_RC=!errorlevel!"
 )
 
+:: Pass 5: backup CPU encoder (fast preset) if GPU encoder rejected the video
 if not "!FF_RC!"=="0" if /I not "!useEngine!"=="libx265" if /I not "!useEngine!"=="libx264" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
     if /I "!cfg_v_codec!"=="h264" (set "useEngine=libx264") else (set "useEngine=libx265")
-    echo   Hardware encoder failed. Retrying with CPU encoder ^(!useEngine!^)...
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel warning -stats -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+    set "useSpeed=-preset superfast -threads 0"
+    echo   Trying backup speed mode...
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel error -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
     set "FF_RC=!errorlevel!"
     if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
         if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-        "!FFMPEG_EXE!" -y -hide_banner -loglevel warning -stats -fflags +genpts -i "!file!" !scaleArg! -c:v !useEngine! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+        "!FFMPEG_EXE!" -y -hide_banner -loglevel error -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! -map_metadata 0 -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
         set "FF_RC=!errorlevel!"
     )
 )
 
+:: Pass 6: last resort without optional metadata flags
+if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
+    if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+    echo   Trying basic mode...
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel error -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+    set "FF_RC=!errorlevel!"
+)
+
 if not "!FF_RC!"=="0" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-    echo   [ERROR] Failed to compress: "!fileName!"
+    echo   Could not compress this file.
     set /a FAILED_COUNT+=1
     exit /b 1
 )
@@ -937,7 +978,7 @@ exit /b 0
 :CompressImage
 set "tmpExt=.webp"
 set "F_OUT_EXT=_webp.jpg"
-set "codecArgs=-c:v libwebp -q:v !cfg_i_quality! -compression_level 6"
+set "codecArgs=-c:v libwebp -q:v !cfg_i_quality! -compression_level 4"
 if /I "!cfg_i_fmt!"=="webp" (
     set "tmpExt=.webp"
     set "F_OUT_EXT=.webp"
@@ -966,17 +1007,17 @@ set "metaArg="
 if "!cfg_preserve_meta!"=="1" set "metaArg=-map_metadata 0"
 
 set "tmpFile=!outdir!\.tmp_img_!RANDOM!_!RANDOM!!tmpExt!"
-"!FFMPEG_EXE!" -y -hide_banner -loglevel warning -i "!file!" !scaleArg! !metaArg! !codecArgs! "!tmpFile!"
+"!FFMPEG_EXE!" -y -hide_banner -loglevel error -i "!file!" !scaleArg! !metaArg! !codecArgs! "!tmpFile!"
 set "FF_RC=!errorlevel!"
 if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel warning -i "!file!" !scaleArg! !codecArgs! "!tmpFile!"
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel error -i "!file!" !scaleArg! !codecArgs! "!tmpFile!"
     set "FF_RC=!errorlevel!"
 )
 
 if not "!FF_RC!"=="0" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-    echo   [ERROR] Failed to compress: "!fileName!"
+    echo   Could not compress this file.
     set /a FAILED_COUNT+=1
     exit /b 1
 )
