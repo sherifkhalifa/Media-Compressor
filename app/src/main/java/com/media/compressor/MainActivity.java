@@ -514,6 +514,9 @@ public class MainActivity extends Activity {
     private TextView progressTotalLabelView;
     private TextView progressEtaView;
     private TextView progressQueueView;
+    private TextView progressHeaderTitleView;
+    private Button progressPauseBtn;
+    private Button progressStopBtn;
     private View activeProgressScreenView;
     private Boolean lumaFilterAvailable = null;
 
@@ -521,9 +524,18 @@ public class MainActivity extends Activity {
     private static final ArrayDeque<CompressionJob> jobQueue = new ArrayDeque<>();
     private static final Set<String> activeJobItemKeys = new HashSet<>();
     private static final ArrayList<String> sessionErrorItems = new ArrayList<>();
+    private static final ArrayList<String> sessionAlreadyConvertedNames = new ArrayList<>();
     private static int sessionBatchesCompleted = 0;
     private static double encTotalSec = 0.0;
     private static double encElapsedSec = 0.0;
+
+    private static final Object controlLock = new Object();
+    private static volatile boolean isPaused = false;
+    private static volatile boolean isStopRequested = false;
+    private static volatile boolean sessionWasStopped = false;
+    private static volatile long activeFfmpegSessionId = -1L;
+    private static volatile File activeTempOutputFile = null;
+    private static volatile File pendingOneRunSaveDir = null;
 
     private static volatile boolean isProcessing = false;
     private static WeakReference<MainActivity> currentActivityRef = new WeakReference<>(null);
@@ -716,10 +728,8 @@ public class MainActivity extends Activity {
     }
 
     private File ensureSaveBaseDir() {
-        String custom = prefs().getString(KEY_CUSTOM_SAVE_PATH, null);
-        File dir = (custom != null && !custom.trim().isEmpty())
-                ? new File(custom.trim())
-                : getDefaultCompressedDir();
+        File oneRun = pendingOneRunSaveDir;
+        File dir = oneRun != null ? oneRun : getDefaultCompressedDir();
         if (!dir.exists()) {
             if (!dir.mkdirs()) {
                 dir = getDefaultCompressedDir();
@@ -729,13 +739,31 @@ public class MainActivity extends Activity {
         return dir;
     }
 
-    private void setCustomSavePath(String path) {
-        if (path == null || path.trim().isEmpty()) {
-            prefs().edit().remove(KEY_CUSTOM_SAVE_PATH).commit();
+    private void setOneRunSaveDir(File dir) {
+        // Clear any legacy saved custom path so the app always reverts to DCIM/Compressed after one run
+        prefs().edit().remove(KEY_CUSTOM_SAVE_PATH).apply();
+        if (dir == null || dir.getAbsolutePath().equalsIgnoreCase(getDefaultCompressedDir().getAbsolutePath())) {
+            pendingOneRunSaveDir = null;
         } else {
-            prefs().edit().putString(KEY_CUSTOM_SAVE_PATH, path.trim()).commit();
+            pendingOneRunSaveDir = dir;
         }
         updateMainConfigSummary();
+    }
+
+    private File consumeSaveDirForJob() {
+        File chosen = ensureSaveBaseDir();
+        pendingOneRunSaveDir = null;
+        prefs().edit().remove(KEY_CUSTOM_SAVE_PATH).apply();
+        updateMainConfigSummary();
+        return chosen;
+    }
+
+    private void setCustomSavePath(String path) {
+        if (path == null || path.trim().isEmpty()) {
+            setOneRunSaveDir(null);
+        } else {
+            setOneRunSaveDir(new File(path.trim()));
+        }
     }
 
     private boolean isAutoStartOnShare() {
@@ -964,9 +992,10 @@ public class MainActivity extends Activity {
     private void updateMainConfigSummary() {
         File saveDir = ensureSaveBaseDir();
         String relSave = formatRelativePathForDisplay(saveDir);
+        String oneRunSuffix = pendingOneRunSaveDir != null ? " (this run only)" : "";
         boolean keepParent = isCreateParentFolderEnabled();
         if (mainSaveFolderLabel != null) {
-            mainSaveFolderLabel.setText("Save to: " + relSave + (keepParent ? "/<ParentFolder>/" : "/"));
+            mainSaveFolderLabel.setText("Save to: " + relSave + (keepParent ? "/<ParentFolder>/" : "/") + oneRunSuffix);
         }
         if (activeConfigText == null || activePreset == null) return;
         String shareMode = isAutoStartOnShare() ? "Auto-start ON" : "1-tap Confirm";
@@ -1037,8 +1066,9 @@ public class MainActivity extends Activity {
         folderCard.setPadding(dp(12), dp(10), dp(12), dp(10));
 
         String relPath = formatRelativePathForDisplay(ensureSaveBaseDir());
+        String oneRunSuffix = pendingOneRunSaveDir != null ? " (this run only)" : "";
         TextView label = new TextView(this);
-        label.setText("Save to: " + relPath + (createParentFolder ? "/<ParentFolder>/" : "/"));
+        label.setText("Save to: " + relPath + (createParentFolder ? "/<ParentFolder>/" : "/") + oneRunSuffix);
         label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         label.setTextColor(0xFF0F172A);
         label.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1480,10 +1510,10 @@ public class MainActivity extends Activity {
         pathHeader.setPadding(0, dp(4), 0, dp(10));
         content.addView(pathHeader);
 
-        Button useBtn = createStyledButton("Use Current Folder as Save Location", BTN_SUCCESS_GREEN, BTN_SUCCESS_GREEN_PRESSED, Color.WHITE);
+        Button useBtn = createStyledButton("Use Current Folder (This Run Only)", BTN_SUCCESS_GREEN, BTN_SUCCESS_GREEN_PRESSED, Color.WHITE);
         useBtn.setOnClickListener(v -> {
-            setCustomSavePath(currentDirHolder[0].getAbsolutePath());
-            Toast.makeText(this, "Save location set to " + formatRelativePathForDisplay(currentDirHolder[0]), Toast.LENGTH_SHORT).show();
+            setOneRunSaveDir(currentDirHolder[0]);
+            Toast.makeText(this, "Using " + formatRelativePathForDisplay(currentDirHolder[0]) + " for this run (reverts to default next run).", Toast.LENGTH_SHORT).show();
             onDone.run();
         });
         content.addView(useBtn, createButtonLayoutParams());
@@ -1673,8 +1703,8 @@ public class MainActivity extends Activity {
                     rowBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
                     rowBtn.setMinHeight(dp(40));
                     rowBtn.setOnClickListener(v -> {
-                        setCustomSavePath(sub.getAbsolutePath());
-                        Toast.makeText(this, "Using folder: " + formatRelativePathForDisplay(sub), Toast.LENGTH_SHORT).show();
+                        setOneRunSaveDir(sub);
+                        Toast.makeText(this, "Using " + formatRelativePathForDisplay(sub) + " for this run (reverts to default next run).", Toast.LENGTH_SHORT).show();
                         dialog.dismiss();
                         if (onSelected != null) onSelected.run();
                     });
@@ -1715,10 +1745,10 @@ public class MainActivity extends Activity {
                         return;
                     }
                     ensureNoMediaFile(target);
-                    setCustomSavePath(target.getAbsolutePath());
+                    setOneRunSaveDir(target);
                     String msg = exactMatchHolder[0] != null
-                            ? "Using existing folder: " + formatRelativePathForDisplay(target)
-                            : "Created & using: " + formatRelativePathForDisplay(target);
+                            ? "Using " + formatRelativePathForDisplay(target) + " for this run (reverts to default next run)."
+                            : "Created " + formatRelativePathForDisplay(target) + " for this run (reverts to default next run).";
                     Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
                     dialog.dismiss();
                     if (onSelected != null) onSelected.run();
@@ -3534,7 +3564,7 @@ public class MainActivity extends Activity {
                         deleteOrigHolder[0],
                         createParentHolder[0],
                         checkBeforeHolder[0],
-                        ensureSaveBaseDir(),
+                        consumeSaveDirForJob(),
                         isPreserveMetadataEnabled()
                 );
                 boolean queued = enqueueOrStartJob(job);
@@ -3606,6 +3636,9 @@ public class MainActivity extends Activity {
     }
 
     private void applyActiveProgressSnapshotToViews() {
+        if (progressHeaderTitleView != null) {
+            progressHeaderTitleView.setText(isPaused ? "Paused" : (isStopRequested ? "Stopping..." : "Compressing Media..."));
+        }
         if (progressFileTitleView != null) {
             progressFileTitleView.setText(activeFileTitle);
         }
@@ -3635,6 +3668,152 @@ public class MainActivity extends Activity {
         if (progressEtaView != null && !activeTotalEtaText.isEmpty()) {
             progressEtaView.setText(activeTotalEtaText);
         }
+        updateProgressControlButtons();
+    }
+
+    private void updateProgressControlButtons() {
+        if (progressHeaderTitleView != null) {
+            progressHeaderTitleView.setText(isStopRequested ? "Stopping..." : (isPaused ? "Paused" : "Compressing Media..."));
+        }
+        if (progressPauseBtn != null) {
+            progressPauseBtn.setEnabled(!isStopRequested);
+            if (isPaused) {
+                progressPauseBtn.setText("Resume");
+                progressPauseBtn.setTextColor(Color.WHITE);
+                GradientDrawable bg = new GradientDrawable();
+                bg.setColor(BTN_SUCCESS_GREEN);
+                bg.setCornerRadius(dp(12));
+                GradientDrawable pr = new GradientDrawable();
+                pr.setColor(BTN_SUCCESS_GREEN_PRESSED);
+                pr.setCornerRadius(dp(12));
+                StateListDrawable st = new StateListDrawable();
+                st.addState(new int[]{android.R.attr.state_pressed}, pr);
+                st.addState(new int[]{}, bg);
+                progressPauseBtn.setBackground(st);
+            } else {
+                progressPauseBtn.setText("Pause");
+                progressPauseBtn.setTextColor(Color.WHITE);
+                GradientDrawable bg = new GradientDrawable();
+                bg.setColor(BTN_WARNING_ORANGE);
+                bg.setCornerRadius(dp(12));
+                GradientDrawable pr = new GradientDrawable();
+                pr.setColor(BTN_WARNING_ORANGE_PRESSED);
+                pr.setCornerRadius(dp(12));
+                StateListDrawable st = new StateListDrawable();
+                st.addState(new int[]{android.R.attr.state_pressed}, pr);
+                st.addState(new int[]{}, bg);
+                progressPauseBtn.setBackground(st);
+            }
+        }
+        if (progressStopBtn != null) {
+            progressStopBtn.setEnabled(!isStopRequested);
+            progressStopBtn.setText(isStopRequested ? "Stopping..." : "Stop");
+        }
+    }
+
+    private void togglePauseCompression() {
+        if (!isProcessing || isStopRequested) return;
+        boolean nowPaused;
+        synchronized (controlLock) {
+            isPaused = !isPaused;
+            nowPaused = isPaused;
+            if (!nowPaused) {
+                controlLock.notifyAll();
+            }
+        }
+        if (nowPaused) {
+            activeFileStage = "Paused — tap Resume to continue";
+            activeFileIndet = false;
+            long sid = activeFfmpegSessionId;
+            if (sid > 0) {
+                try {
+                    FFmpegKit.cancel(sid);
+                } catch (Throwable ignored) {
+                }
+            }
+            CompressionService.startOrUpdate(
+                    getApplicationContext(),
+                    "Super Compressor (Paused — " + activeTotalPct + "%)",
+                    "Tap to resume compression",
+                    activeTotalPermille,
+                    false
+            );
+            Toast.makeText(this, "Paused. Current file will restart cleanly on Resume.", Toast.LENGTH_SHORT).show();
+        } else {
+            activeFileStage = "Resuming...";
+            Toast.makeText(this, "Resuming compression...", Toast.LENGTH_SHORT).show();
+        }
+        updateProgressControlButtons();
+        if (progressFileStageView != null) {
+            progressFileStageView.setText(activeFileStage);
+        }
+    }
+
+    private void confirmStopCompression() {
+        if (!isProcessing || isStopRequested) return;
+        new AlertDialog.Builder(this)
+                .setTitle("Stop Compression")
+                .setMessage("Stop converting now? Any files already finished will be kept, and waiting batches will be cleared.")
+                .setPositiveButton("Stop", (d, w) -> {
+                    synchronized (queueLock) {
+                        jobQueue.clear();
+                    }
+                    synchronized (controlLock) {
+                        isStopRequested = true;
+                        sessionWasStopped = true;
+                        isPaused = false;
+                        controlLock.notifyAll();
+                    }
+                    activeFileStage = "Stopping...";
+                    long sid = activeFfmpegSessionId;
+                    if (sid > 0) {
+                        try {
+                            FFmpegKit.cancel(sid);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    File tmp = activeTempOutputFile;
+                    if (tmp != null && tmp.exists()) {
+                        try { tmp.delete(); } catch (Throwable ignored) {}
+                    }
+                    updateProgressControlButtons();
+                    if (progressFileStageView != null) {
+                        progressFileStageView.setText(activeFileStage);
+                    }
+                    refreshQueueBanner();
+                })
+                .setNegativeButton("Continue", null)
+                .show();
+    }
+
+    private FFmpegSession executeTrackedFfmpeg(String cmd, File tempOutput) {
+        if (isPaused || isStopRequested) return null;
+        activeTempOutputFile = tempOutput;
+        final java.util.concurrent.atomic.AtomicReference<FFmpegSession> doneRef = new java.util.concurrent.atomic.AtomicReference<>(null);
+        final CountDownLatch latch = new CountDownLatch(1);
+        FFmpegSession started = FFmpegKit.executeAsync(cmd, completed -> {
+            doneRef.set(completed);
+            latch.countDown();
+        });
+        if (started == null) {
+            activeTempOutputFile = null;
+            return null;
+        }
+        activeFfmpegSessionId = started.getSessionId();
+        try {
+            if (isPaused || isStopRequested) {
+                try { FFmpegKit.cancel(started.getSessionId()); } catch (Throwable ignored) {}
+            }
+            latch.await();
+        } catch (InterruptedException e) {
+            try { FFmpegKit.cancel(started.getSessionId()); } catch (Throwable ignored) {}
+            Thread.currentThread().interrupt();
+        } finally {
+            activeFfmpegSessionId = -1L;
+            activeTempOutputFile = null;
+        }
+        FFmpegSession completed = doneRef.get();
+        return completed != null ? completed : started;
     }
 
     private boolean isIgnoringBatteryOptimizationsCompat() {
@@ -4187,7 +4366,7 @@ public class MainActivity extends Activity {
                                 isDeleteOriginalDefault(),
                                 isCreateParentFolderEnabled(),
                                 isCheckBeforeConvertEnabled(),
-                                ensureSaveBaseDir(),
+                                consumeSaveDirForJob(),
                                 isPreserveMetadataEnabled()
                         );
                         enqueueOrStartJob(job);
@@ -4363,7 +4542,7 @@ public class MainActivity extends Activity {
         isOnLauncherScreen = false;
         isOnSettingsScreen = false;
         setTitle("Compressing Media");
-        currentBackAction = () -> Toast.makeText(this, "Compression in progress. Please wait...", Toast.LENGTH_SHORT).show();
+        currentBackAction = () -> Toast.makeText(this, "Use Pause or Stop buttons to control compression.", Toast.LENGTH_SHORT).show();
 
         LinearLayout outer = new LinearLayout(this);
         outer.setOrientation(LinearLayout.VERTICAL);
@@ -4374,12 +4553,12 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(20), dp(24), dp(20), dp(24));
 
-        TextView title = new TextView(this);
-        title.setText("Compressing Media...");
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setPadding(0, 0, 0, dp(4));
-        root.addView(title);
+        progressHeaderTitleView = new TextView(this);
+        progressHeaderTitleView.setText(isPaused ? "Paused" : "Compressing Media...");
+        progressHeaderTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        progressHeaderTitleView.setTypeface(Typeface.DEFAULT_BOLD);
+        progressHeaderTitleView.setPadding(0, 0, 0, dp(4));
+        root.addView(progressHeaderTitleView);
 
         TextView sub = new TextView(this);
         sub.setText("Preset: " + presetName + "  •  " + totalFiles + " file(s)");
@@ -4485,7 +4664,26 @@ public class MainActivity extends Activity {
         progressEtaView.setSingleLine(false);
         totalCard.addView(progressEtaView);
 
-        root.addView(totalCard, createMatchWrapParams(dp(12)));
+        root.addView(totalCard, createMatchWrapParams(dp(16)));
+
+        // Pause / Resume & Stop controls
+        LinearLayout ctrlRow = new LinearLayout(this);
+        ctrlRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        progressPauseBtn = createStyledButton(isPaused ? "Resume" : "Pause", isPaused ? BTN_SUCCESS_GREEN : BTN_WARNING_ORANGE, isPaused ? BTN_SUCCESS_GREEN_PRESSED : BTN_WARNING_ORANGE_PRESSED, Color.WHITE);
+        progressPauseBtn.setOnClickListener(v -> togglePauseCompression());
+        LinearLayout.LayoutParams pLeftLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        pLeftLp.rightMargin = dp(6);
+        ctrlRow.addView(progressPauseBtn, pLeftLp);
+
+        progressStopBtn = createStyledButton("Stop", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
+        progressStopBtn.setOnClickListener(v -> confirmStopCompression());
+        LinearLayout.LayoutParams pRightLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        pRightLp.leftMargin = dp(6);
+        ctrlRow.addView(progressStopBtn, pRightLp);
+
+        root.addView(ctrlRow, createMatchWrapParams(dp(12)));
+        updateProgressControlButtons();
 
         scroll.addView(root);
         outer.addView(scroll);
@@ -4585,7 +4783,7 @@ public class MainActivity extends Activity {
                 deleteOriginalsToBin,
                 createParentFolder,
                 isCheckBeforeConvertEnabled(),
-                ensureSaveBaseDir(),
+                consumeSaveDirForJob(),
                 isPreserveMetadataEnabled()
         );
         enqueueOrStartJob(job);
@@ -4706,8 +4904,14 @@ public class MainActivity extends Activity {
                 queuePos = jobQueue.size();
             } else {
                 isProcessing = true;
+                isPaused = false;
+                isStopRequested = false;
+                sessionWasStopped = false;
+                activeFfmpegSessionId = -1L;
+                activeTempOutputFile = null;
                 sessionBatchesCompleted = 0;
                 sessionErrorItems.clear();
+                sessionAlreadyConvertedNames.clear();
                 activeJobItemKeys.clear();
                 for (MediaItem item : job.items) {
                     activeJobItemKeys.addAll(buildMediaItemKeys(item));
@@ -4880,10 +5084,18 @@ public class MainActivity extends Activity {
                     qCount = jobQueue.size();
                 }
                 String qSuffix = qCount > 0 ? " (+" + qCount + " queued)" : "";
+                String notifTitle = isStopRequested
+                        ? "Super Compressor (Stopping...)"
+                        : (isPaused
+                            ? "Super Compressor (Paused — " + totalPct + "%)" + qSuffix
+                            : "Super Compressor (" + totalPct + "%)" + qSuffix);
+                String notifText = isPaused
+                        ? "Tap to resume compression"
+                        : currentFileStageHolder[0] + " • " + allEtaPart;
                 CompressionService.startOrUpdate(
                         appCtx,
-                        "Super Compressor (" + totalPct + "%)" + qSuffix,
-                        currentFileStageHolder[0] + " • " + allEtaPart,
+                        notifTitle,
+                        notifText,
                         totalPermille,
                         false
                 );
@@ -4901,7 +5113,7 @@ public class MainActivity extends Activity {
         uiHandler.postDelayed(etaTicker, 1000L);
 
         new Thread(() -> {
-            Set<String> previouslyConvertedKeySet = loadPreviouslyConvertedKeySet();
+            final ConvertedHistoryIndex convertedIndex = loadConvertedHistoryIndex();
 
             // Compute per-file weights accurately on background thread
             long[] itemWeights = new long[totalFiles];
@@ -4926,6 +5138,7 @@ public class MainActivity extends Activity {
             boolean hasError = false;
             final ArrayList<ProcessedRecord> createdRecords = new ArrayList<>();
             final ArrayList<String> errorItems = new ArrayList<>();
+            final ArrayList<String> alreadyConvertedNames = new ArrayList<>();
             Set<String> destinationPaths = new LinkedHashSet<>();
             long totalOriginalBytes = 0;
             long totalOutputBytes = 0;
@@ -4937,6 +5150,22 @@ public class MainActivity extends Activity {
             final String batchId = "batch_" + batchStartMs;
 
             for (int i = 0; i < totalFiles; i++) {
+                if (isStopRequested) break;
+                if (isPaused) {
+                    currentFileStageHolder[0] = "Paused — tap Resume to continue";
+                    currentFileIndetHolder[0] = false;
+                    uiHandler.post(pushUiSnapshot);
+                    synchronized (controlLock) {
+                        while (isPaused && !isStopRequested) {
+                            try {
+                                controlLock.wait();
+                            } catch (InterruptedException ignored) {
+                            }
+                        }
+                    }
+                    if (isStopRequested) break;
+                }
+
                 final MediaItem item = items.get(i);
                 final int currentFileNum = i + 1;
                 final double thisWeight = itemWeights[i];
@@ -4957,7 +5186,8 @@ public class MainActivity extends Activity {
                 currentFileStageHolder[0] = "Checking file...";
                 uiHandler.post(pushUiSnapshot);
 
-                File inputFile;
+                File inputFile = null;
+                Uri directSafVideoUri = null;
                 boolean deleteTempInputAfter = false;
                 String resolvedOrigPath = item.sourceFile != null
                         ? item.sourceFile.getAbsolutePath()
@@ -4968,11 +5198,22 @@ public class MainActivity extends Activity {
                 final String logLabel = displayPath.isEmpty() ? origName : (origName + " [" + displayPath + "]");
                 long origLastModifiedMs = queryOriginalLastModifiedMs(item, resolvedOrigPath);
 
-                // Quick path/filename check BEFORE copying content:// files to cache!
+                // Resolve destination folder EARLY so same-location duplicate detection happens before reading/copying
+                File outDir = saveBaseDir;
+                if (createParentFolder
+                        && item.parentFolder != null
+                        && !item.parentFolder.isEmpty()
+                        && !item.parentFolder.equalsIgnoreCase(saveBaseDir.getName())) {
+                    outDir = new File(saveBaseDir, item.parentFolder);
+                }
+
+                // Quick path / filename / same-location history check BEFORE copying or probing!
                 long quickSize = queryMediaItemSize(item);
-                if (isPreviouslyConvertedFast(resolvedOrigPath, origName, quickSize, item.mediaType, saveBaseDir, previouslyConvertedKeySet)) {
+                String origUriStr = item.uri != null ? item.uri.toString() : "";
+                if (isPreviouslyConvertedForDestination(resolvedOrigPath, origUriStr, origName, quickSize, item.mediaType, outDir, saveBaseDir, convertedIndex)) {
                     alreadyConvertedCount++;
-                    currentFileStageHolder[0] = "Skipped (already converted earlier)";
+                    alreadyConvertedNames.add(origName);
+                    currentFileStageHolder[0] = "Already converted — skipped (" + origName + ")";
                     completedWeightHolder[0] += thisWeight;
                     completedFilesHolder[0] = currentFileNum;
                     currentFileFracHolder[0] = 1.0;
@@ -4980,10 +5221,25 @@ public class MainActivity extends Activity {
                     continue;
                 }
 
-                if (item.sourceFile != null && item.sourceFile.exists()) {
+                // Always convert directly from the original file location whenever readable (no cache copy!)
+                File directResolvedFile = (resolvedOrigPath != null && !resolvedOrigPath.isEmpty()) ? new File(resolvedOrigPath) : null;
+                if (item.sourceFile != null && item.sourceFile.exists() && item.sourceFile.canRead()) {
                     inputFile = item.sourceFile;
-                } else {
-                    currentFileStageHolder[0] = "Copying file to cache...";
+                } else if (directResolvedFile != null && directResolvedFile.exists() && directResolvedFile.isFile() && directResolvedFile.canRead()) {
+                    inputFile = directResolvedFile;
+                } else if (item.mediaType == MediaType.VIDEO && item.uri != null && "content".equalsIgnoreCase(item.uri.getScheme())) {
+                    // Stream directly from Android content descriptor via FFmpegKit SAF parameter (0 cache copy!)
+                    try {
+                        String testSaf = FFmpegKitConfig.getSafParameterForRead(appCtx, item.uri);
+                        if (testSaf != null && !testSaf.isEmpty()) {
+                            directSafVideoUri = item.uri;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+
+                if (inputFile == null && directSafVideoUri == null) {
+                    currentFileStageHolder[0] = "Reading shared file...";
                     currentFileIndetHolder[0] = true;
                     uiHandler.post(pushUiSnapshot);
 
@@ -5005,18 +5261,23 @@ public class MainActivity extends Activity {
                     deleteTempInputAfter = true;
                 }
 
-                long originalSize = inputFile.length();
+                long originalSize = inputFile != null ? inputFile.length() : quickSize;
                 VideoProbeInfo probe = null;
                 if (item.mediaType == MediaType.VIDEO) {
-                    probe = probeVideo(inputFile, originalSize);
+                    if (directSafVideoUri != null) {
+                        probe = probeVideoFromSaf(appCtx, directSafVideoUri, originalSize);
+                    } else {
+                        probe = probeVideo(inputFile, originalSize);
+                    }
                     if (origLastModifiedMs <= 0 && probe != null && probe.creationTimeMs > 0) {
                         origLastModifiedMs = probe.creationTimeMs;
                     }
                     // ALWAYS exclude previously converted videos (even if Check toggle is OFF)
-                    if (probe.hasConvertedTag || isPreviouslyConvertedFast(resolvedOrigPath, origName, originalSize, item.mediaType, saveBaseDir, previouslyConvertedKeySet)) {
+                    if (probe.hasConvertedTag || isPreviouslyConvertedForDestination(resolvedOrigPath, origUriStr, origName, originalSize, item.mediaType, outDir, saveBaseDir, convertedIndex)) {
                         alreadyConvertedCount++;
-                        currentFileStageHolder[0] = "Skipped (already converted earlier)";
-                        if (deleteTempInputAfter) inputFile.delete();
+                        alreadyConvertedNames.add(origName);
+                        currentFileStageHolder[0] = "Already converted — skipped (" + origName + ")";
+                        if (deleteTempInputAfter && inputFile != null) inputFile.delete();
                         completedWeightHolder[0] += thisWeight;
                         completedFilesHolder[0] = currentFileNum;
                         currentFileFracHolder[0] = 1.0;
@@ -5024,13 +5285,14 @@ public class MainActivity extends Activity {
                         continue;
                     }
                 } else {
-                    if (origLastModifiedMs <= 0) {
+                    if (origLastModifiedMs <= 0 && inputFile != null) {
                         origLastModifiedMs = extractExifTimestampMs(inputFile);
                     }
-                    if (isPreviouslyConvertedFast(resolvedOrigPath, origName, originalSize, item.mediaType, saveBaseDir, previouslyConvertedKeySet)) {
+                    if (isPreviouslyConvertedForDestination(resolvedOrigPath, origUriStr, origName, originalSize, item.mediaType, outDir, saveBaseDir, convertedIndex)) {
                         alreadyConvertedCount++;
-                        currentFileStageHolder[0] = "Skipped (already converted earlier)";
-                        if (deleteTempInputAfter) inputFile.delete();
+                        alreadyConvertedNames.add(origName);
+                        currentFileStageHolder[0] = "Already converted — skipped (" + origName + ")";
+                        if (deleteTempInputAfter && inputFile != null) inputFile.delete();
                         completedWeightHolder[0] += thisWeight;
                         completedFilesHolder[0] = currentFileNum;
                         currentFileFracHolder[0] = 1.0;
@@ -5061,7 +5323,7 @@ public class MainActivity extends Activity {
                 uiHandler.post(pushUiSnapshot);
 
                 // Pre-conversion VideoHogDetector check (default ON)
-                if (checkBeforeConvert) {
+                if (checkBeforeConvert && inputFile != null) {
                     currentFileStageHolder[0] = "Checking integrity & hog score...";
                     currentFileIndetHolder[0] = true;
                     uiHandler.post(pushUiSnapshot);
@@ -5096,13 +5358,6 @@ public class MainActivity extends Activity {
                     baseName = "compressed_" + System.currentTimeMillis();
                 }
 
-                File outDir = saveBaseDir;
-                if (createParentFolder
-                        && item.parentFolder != null
-                        && !item.parentFolder.isEmpty()
-                        && !item.parentFolder.equalsIgnoreCase(saveBaseDir.getName())) {
-                    outDir = new File(saveBaseDir, item.parentFolder);
-                }
                 if (!outDir.exists()) {
                     outDir.mkdirs();
                 }
@@ -5128,6 +5383,8 @@ public class MainActivity extends Activity {
                 if (item.mediaType == MediaType.VIDEO) {
                     outFile = compressVideoWithGuard(
                             inputFile,
+                            appCtx,
+                            directSafVideoUri,
                             originalSize,
                             outDir,
                             baseName,
@@ -5144,7 +5401,7 @@ public class MainActivity extends Activity {
                             fileReporter
                     );
                     long encodeElapsedSec = (System.currentTimeMillis() - encodeStartMs) / 1000L;
-                    if (outFile != null && probe != null && probe.durationMs >= 15000 && encodeElapsedSec >= 2) {
+                    if (!isPaused && !isStopRequested && outFile != null && probe != null && probe.durationMs >= 15000 && encodeElapsedSec >= 2) {
                         encTotalSec += (probe.durationMs / 1000.0);
                         encElapsedSec += encodeElapsedSec;
                     }
@@ -5164,6 +5421,20 @@ public class MainActivity extends Activity {
                             origLastModifiedMs,
                             fileReporter
                     );
+                }
+
+                if (isStopRequested) {
+                    if (tempInputToCleanup != null && tempInputToCleanup.exists()) {
+                        try { tempInputToCleanup.delete(); } catch (Throwable ignored) {}
+                    }
+                    break;
+                }
+                if (isPaused) {
+                    if (tempInputToCleanup != null && tempInputToCleanup.exists()) {
+                        try { tempInputToCleanup.delete(); } catch (Throwable ignored) {}
+                    }
+                    i--; // Restart this exact file cleanly when Resume is tapped
+                    continue;
                 }
 
                 if (outTruncated[0]) {
@@ -5309,25 +5580,34 @@ public class MainActivity extends Activity {
                 CompressionJob nextJob;
                 int completedCount;
                 ArrayList<String> allSessionErrors;
+                ArrayList<String> allAlreadyConverted;
+                final boolean wasStopped = sessionWasStopped || isStopRequested;
                 synchronized (queueLock) {
                     sessionErrorItems.addAll(errorItems);
+                    sessionAlreadyConvertedNames.addAll(alreadyConvertedNames);
                     sessionBatchesCompleted++;
                     completedCount = sessionBatchesCompleted;
                     activeJobItemKeys.clear();
-                    nextJob = jobQueue.pollFirst();
+                    nextJob = wasStopped ? null : jobQueue.pollFirst();
                     if (nextJob == null) {
                         isProcessing = false;
+                        isPaused = false;
+                        isStopRequested = false;
+                        sessionWasStopped = false;
                         MainActivity live = currentActivityRef.get();
                         if (live != null) {
                             live.activeProgressScreenView = null;
                         }
                         allSessionErrors = new ArrayList<>(sessionErrorItems);
                         sessionErrorItems.clear();
+                        allAlreadyConverted = new ArrayList<>(sessionAlreadyConvertedNames);
+                        sessionAlreadyConvertedNames.clear();
                     } else {
                         for (MediaItem ni : nextJob.items) {
                             activeJobItemKeys.addAll(buildMediaItemKeys(ni));
                         }
                         allSessionErrors = new ArrayList<>();
+                        allAlreadyConverted = new ArrayList<>();
                     }
                 }
 
@@ -5352,7 +5632,7 @@ public class MainActivity extends Activity {
                     return;
                 }
 
-                if (createdRecords.isEmpty() && finalAlready == 0 && finalOkSkipped == 0 && finalBroken == 0 && finalSuspect == 0 && finalTruncated == 0 && allSessionErrors.isEmpty()) {
+                if (!wasStopped && createdRecords.isEmpty() && allAlreadyConverted.isEmpty() && finalAlready == 0 && finalOkSkipped == 0 && finalBroken == 0 && finalSuspect == 0 && finalTruncated == 0 && allSessionErrors.isEmpty()) {
                     Toast.makeText(ui, "No files succeeded. Check error_log.txt", Toast.LENGTH_LONG).show();
                     if (finishAfter) {
                         ui.finish();
@@ -5360,6 +5640,11 @@ public class MainActivity extends Activity {
                         ui.buildLauncherMenu();
                     }
                     return;
+                }
+
+                final int totalAlreadyShown = Math.max(finalAlready, allAlreadyConverted.size());
+                if (!wasStopped && createdRecords.isEmpty() && totalAlreadyShown > 0 && allSessionErrors.isEmpty()) {
+                    Toast.makeText(ui, "Already converted — skipped " + totalAlreadyShown + " file(s).", Toast.LENGTH_LONG).show();
                 }
 
                 Runnable renderDone = () -> ui.showCompletionScreen(
@@ -5371,17 +5656,19 @@ public class MainActivity extends Activity {
                         finalError || !allSessionErrors.isEmpty(),
                         finishAfter,
                         finalAutoTrashed,
-                        finalAlready,
+                        totalAlreadyShown,
                         finalOkSkipped,
                         finalBroken,
                         finalSuspect,
                         finalTruncated,
                         completedCount,
-                        allSessionErrors
+                        allSessionErrors,
+                        allAlreadyConverted,
+                        wasStopped
                 );
 
                 // If Android 11+ MediaStore URIs needed system Trash confirmation, launch it automatically now
-                if (!pendingAutoMediaUris.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (!wasStopped && !pendingAutoMediaUris.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     try {
                         ui.pendingTrashRecords = pendingAutoMediaRecords;
                         ui.pendingTrashCompleteCallback = renderDone;
@@ -5430,9 +5717,39 @@ public class MainActivity extends Activity {
             int sessionBatchesCount,
             List<String> errorItems
     ) {
+        showCompletionScreen(
+                records, totalAttempted, totalOrigBytes, totalOutBytes, targetOpenDir,
+                hadError, finishOnDone, autoTrashedCount, alreadyConvertedCount, okSkippedCount,
+                brokenCount, suspectCount, truncatedCount, sessionBatchesCount, errorItems,
+                new ArrayList<>(), false
+        );
+    }
+
+    private void showCompletionScreen(
+            List<ProcessedRecord> records,
+            int totalAttempted,
+            long totalOrigBytes,
+            long totalOutBytes,
+            File targetOpenDir,
+            boolean hadError,
+            boolean finishOnDone,
+            int autoTrashedCount,
+            int alreadyConvertedCount,
+            int okSkippedCount,
+            int brokenCount,
+            int suspectCount,
+            int truncatedCount,
+            int sessionBatchesCount,
+            List<String> errorItems,
+            List<String> alreadyConvertedNames,
+            boolean wasStopped
+    ) {
         Runnable onDone = finishOnDone ? this::finish : this::buildLauncherMenu;
+        String screenHeading = wasStopped
+                ? "Compression Stopped"
+                : (records.isEmpty() && alreadyConvertedCount > 0 ? "Already Converted" : "Compression Complete");
         LinearLayout content = new LinearLayout(this);
-        LinearLayout screen = createSubScreenBase("Compression Complete", onDone, content);
+        LinearLayout screen = createSubScreenBase(screenHeading, onDone, content);
 
         int existingOrigCount = 0;
         int deletedOrigCount = 0;
@@ -5482,12 +5799,22 @@ public class MainActivity extends Activity {
             extraSb.append("\nNote: Original folder path was unavailable (shared URI). Tap the red button below to move originals to Trash.");
         }
 
+        boolean showWarningStyle = wasStopped || hadError || brokenCount > 0 || truncatedCount > 0;
+        boolean showAllSkippedStyle = !showWarningStyle && records.isEmpty() && alreadyConvertedCount > 0;
+        String statusHeadline = wasStopped
+                ? "Stopped — completed files kept"
+                : (records.isEmpty() && alreadyConvertedCount > 0
+                    ? "Already converted — no new files to compress"
+                    : (hadError || brokenCount > 0 || truncatedCount > 0
+                        ? "Completed with warnings/errors (check error_log.txt)"
+                        : "Done!"));
+
         LinearLayout summaryCard = new LinearLayout(this);
         summaryCard.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable sBg = new GradientDrawable();
         sBg.setCornerRadius(dp(12));
-        sBg.setColor((hadError || brokenCount > 0 || truncatedCount > 0) ? 0xFFFFFBEB : 0xFFF0FDF4);
-        sBg.setStroke(dp(1), (hadError || brokenCount > 0 || truncatedCount > 0) ? 0xFFF59E0B : BTN_SUCCESS_GREEN);
+        sBg.setColor(showWarningStyle ? 0xFFFFFBEB : (showAllSkippedStyle ? 0xFFEFF6FF : 0xFFF0FDF4));
+        sBg.setStroke(dp(1), showWarningStyle ? 0xFFF59E0B : (showAllSkippedStyle ? 0xFF3B82F6 : BTN_SUCCESS_GREEN));
         summaryCard.setBackground(sBg);
         summaryCard.setPadding(dp(14), dp(14), dp(14), dp(14));
 
@@ -5495,7 +5822,7 @@ public class MainActivity extends Activity {
         summaryTv.setText(String.format(
                 Locale.getDefault(),
                 "%s\nCompressed: %d of %d file(s)\nSize: %s → %s\n%s%s%s\nSaved to: %s",
-                (hadError || brokenCount > 0 || truncatedCount > 0) ? "Completed with warnings/errors (check error_log.txt)" : "Done!",
+                statusHeadline,
                 records.size(),
                 totalAttempted,
                 formatSizeMb(totalOrigBytes),
@@ -5515,7 +5842,7 @@ public class MainActivity extends Activity {
                 records, totalAttempted, totalOrigBytes, totalOutBytes, targetOpenDir,
                 hadError, finishOnDone, autoTrashedCount,
                 alreadyConvertedCount, okSkippedCount, brokenCount, suspectCount, truncatedCount,
-                sessionBatchesCount, errorItems
+                sessionBatchesCount, errorItems, alreadyConvertedNames, wasStopped
         );
 
         String deleteBtnLabel;
@@ -5626,6 +5953,40 @@ public class MainActivity extends Activity {
             content.addView(errCard, createMatchWrapParams(dp(16)));
         }
 
+        if (alreadyConvertedNames != null && !alreadyConvertedNames.isEmpty()) {
+            LinearLayout skipCard = new LinearLayout(this);
+            skipCard.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable skBg = new GradientDrawable();
+            skBg.setCornerRadius(dp(12));
+            skBg.setColor(0xFFEFF6FF);
+            skBg.setStroke(dp(1), 0xFF93C5FD);
+            skipCard.setBackground(skBg);
+            skipCard.setPadding(dp(14), dp(14), dp(14), dp(14));
+
+            TextView skHeader = new TextView(this);
+            skHeader.setText("Already Converted — Skipped (" + alreadyConvertedNames.size() + ")");
+            skHeader.setTextColor(0xFF1E3A8A);
+            skHeader.setTypeface(null, Typeface.BOLD);
+            skHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            skipCard.addView(skHeader);
+
+            StringBuilder skSb = new StringBuilder();
+            for (int sIdx = 0; sIdx < alreadyConvertedNames.size(); sIdx++) {
+                if (sIdx > 0) skSb.append("\n");
+                skSb.append("• ").append(alreadyConvertedNames.get(sIdx));
+            }
+            TextView skBody = new TextView(this);
+            skBody.setText(skSb.toString());
+            skBody.setTextColor(0xFF1E40AF);
+            skBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            skBody.setSingleLine(false);
+            skBody.setTextIsSelectable(true);
+            skBody.setPadding(0, dp(6), 0, 0);
+            skipCard.addView(skBody);
+
+            content.addView(skipCard, createMatchWrapParams(dp(16)));
+        }
+
         setContentView(screen);
     }
 
@@ -5686,18 +6047,28 @@ public class MainActivity extends Activity {
             }
         });
 
-        FFmpegSession session = FFmpegKit.execute(cmd);
-        if ((!ReturnCode.isSuccess(session.getReturnCode()) || !tempImg.exists() || tempImg.length() == 0) && preserveMeta) {
+        FFmpegSession session = executeTrackedFfmpeg(cmd, tempImg);
+        if (isPaused || isStopRequested) {
+            tempImg.delete();
+            FFmpegKitConfig.enableStatisticsCallback(null);
+            return null;
+        }
+        if ((session == null || !ReturnCode.isSuccess(session.getReturnCode()) || !tempImg.exists() || tempImg.length() == 0) && preserveMeta) {
             tempImg.delete();
             useNoAutoRotate = false;
             String fallbackCmd = "-y -hide_banner -loglevel error -i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
                     + scaleArg + " " + codecArgs + " \""
                     + escapeQuotes(tempImg.getAbsolutePath()) + "\"";
-            session = FFmpegKit.execute(fallbackCmd);
+            session = executeTrackedFfmpeg(fallbackCmd, tempImg);
+            if (isPaused || isStopRequested) {
+                tempImg.delete();
+                FFmpegKitConfig.enableStatisticsCallback(null);
+                return null;
+            }
         }
 
         boolean splicedOk = false;
-        if (ReturnCode.isSuccess(session.getReturnCode()) && tempImg.exists() && tempImg.length() > 0 && preserveMeta) {
+        if (session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempImg.exists() && tempImg.length() > 0 && preserveMeta) {
             splicedOk = MetadataSplicer.spliceInto(tempImg, srcMeta);
             if (useNoAutoRotate && !splicedOk) {
                 // Splice failed verification: re-encode with autorotate so image is never left sideways
@@ -5706,12 +6077,21 @@ public class MainActivity extends Activity {
                 String rotateFallbackCmd = "-y -hide_banner -loglevel error -i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
                         + scaleArg + metaArg + " " + codecArgs + " \""
                         + escapeQuotes(tempImg.getAbsolutePath()) + "\"";
-                session = FFmpegKit.execute(rotateFallbackCmd);
+                session = executeTrackedFfmpeg(rotateFallbackCmd, tempImg);
+                if (isPaused || isStopRequested) {
+                    tempImg.delete();
+                    FFmpegKitConfig.enableStatisticsCallback(null);
+                    return null;
+                }
             }
         }
         FFmpegKitConfig.enableStatisticsCallback(null);
 
-        if (!ReturnCode.isSuccess(session.getReturnCode()) || !tempImg.exists() || tempImg.length() == 0) {
+        if (isPaused || isStopRequested) {
+            tempImg.delete();
+            return null;
+        }
+        if (session == null || !ReturnCode.isSuccess(session.getReturnCode()) || !tempImg.exists() || tempImg.length() == 0) {
             tempImg.delete();
             appendErrorLog(logDir, origName, session != null ? session.getLogsAsString() : "Image compression failed");
             return null;
@@ -5764,8 +6144,22 @@ public class MainActivity extends Activity {
         return finalOut;
     }
 
-    private Set<String> loadPreviouslyConvertedKeySet() {
-        Set<String> set = new HashSet<>();
+    private static class ConvertedHistoryIndex {
+        final Set<String> outputKeys = new HashSet<>();
+        final Set<String> sourceToDestKeys = new HashSet<>();
+    }
+
+    private static String normalizeDirKey(String path) {
+        if (path == null) return "";
+        String norm = path.trim().replace('\\', '/').toLowerCase(Locale.US);
+        while (norm.length() > 1 && norm.endsWith("/")) {
+            norm = norm.substring(0, norm.length() - 1);
+        }
+        return norm;
+    }
+
+    private ConvertedHistoryIndex loadConvertedHistoryIndex() {
+        ConvertedHistoryIndex index = new ConvertedHistoryIndex();
         JSONArray arr = loadHistoryArray();
         for (int b = 0; b < arr.length(); b++) {
             JSONObject batch = arr.optJSONObject(b);
@@ -5778,31 +6172,58 @@ public class MainActivity extends Activity {
                 String np = obj.optString("newPath", "");
                 long ns = obj.optLong("newSize", 0L);
                 if (!np.isEmpty() && ns > 0) {
-                    set.add(np.toLowerCase(Locale.US) + "|" + ns);
+                    index.outputKeys.add(np.toLowerCase(Locale.US).replace('\\', '/') + "|" + ns);
+                }
+                if (np.isEmpty()) continue;
+                File newFile = new File(np);
+                if (!newFile.exists() || newFile.length() <= 0) {
+                    continue;
+                }
+                File newParent = newFile.getParentFile();
+                if (newParent == null) continue;
+                String destDirKey = normalizeDirKey(newParent.getAbsolutePath());
+                if (destDirKey.isEmpty()) continue;
+
+                long origSize = obj.optLong("origSize", 0L);
+                if (origSize <= 0) continue;
+
+                String op = obj.optString("origPath", "");
+                if (!op.isEmpty()) {
+                    index.sourceToDestKeys.add("p:" + op.trim().replace('\\', '/').toLowerCase(Locale.US) + "|" + origSize + "|" + destDirKey);
+                }
+                String ou = obj.optString("origUri", "");
+                if (!ou.isEmpty()) {
+                    index.sourceToDestKeys.add("u:" + ou.trim().toLowerCase(Locale.US) + "|" + origSize + "|" + destDirKey);
+                }
+                String on = obj.optString("origName", "");
+                if (!on.isEmpty()) {
+                    index.sourceToDestKeys.add("n:" + on.trim().toLowerCase(Locale.US) + "|" + origSize + "|" + destDirKey);
                 }
             }
         }
-        return set;
+        return index;
     }
 
-    private boolean isPreviouslyConvertedFast(
+    private boolean isPreviouslyConvertedForDestination(
             String path,
+            String uriStr,
             String fileName,
             long fileSize,
             MediaType mediaType,
+            File outDir,
             File saveBaseDir,
-            Set<String> historyNewKeys
+            ConvertedHistoryIndex index
     ) {
         if (path != null && !path.isEmpty()) {
             String pLow = path.toLowerCase(Locale.US).replace('\\', '/');
             if (pLow.contains("/compressed-bat/")) return true;
-            String defLow = getDefaultCompressedDir().getAbsolutePath().toLowerCase(Locale.US).replace('\\', '/');
-            if (pLow.startsWith(defLow + "/")) return true;
+            String defLow = normalizeDirKey(getDefaultCompressedDir().getAbsolutePath());
+            if (!defLow.isEmpty() && pLow.startsWith(defLow + "/")) return true;
             if (saveBaseDir != null) {
-                String saveLow = saveBaseDir.getAbsolutePath().toLowerCase(Locale.US).replace('\\', '/');
-                if (pLow.startsWith(saveLow + "/")) return true;
+                String saveLow = normalizeDirKey(saveBaseDir.getAbsolutePath());
+                if (!saveLow.isEmpty() && pLow.startsWith(saveLow + "/")) return true;
             }
-            if (fileSize > 0 && historyNewKeys != null && historyNewKeys.contains(path.toLowerCase(Locale.US) + "|" + fileSize)) {
+            if (fileSize > 0 && index != null && index.outputKeys.contains(pLow + "|" + fileSize)) {
                 return true;
             }
         }
@@ -5812,13 +6233,62 @@ public class MainActivity extends Activity {
                 return true;
             }
         }
+        if (fileSize > 0 && outDir != null && index != null && !index.sourceToDestKeys.isEmpty()) {
+            String destDirKey = normalizeDirKey(outDir.getAbsolutePath());
+            if (!destDirKey.isEmpty()) {
+                if (path != null && !path.isEmpty()) {
+                    String pk = "p:" + path.trim().replace('\\', '/').toLowerCase(Locale.US) + "|" + fileSize + "|" + destDirKey;
+                    if (index.sourceToDestKeys.contains(pk)) return true;
+                }
+                if (uriStr != null && !uriStr.isEmpty()) {
+                    String uk = "u:" + uriStr.trim().toLowerCase(Locale.US) + "|" + fileSize + "|" + destDirKey;
+                    if (index.sourceToDestKeys.contains(uk)) return true;
+                }
+                if (fileName != null && !fileName.isEmpty()) {
+                    String nk = "n:" + fileName.trim().toLowerCase(Locale.US) + "|" + fileSize + "|" + destDirKey;
+                    if (index.sourceToDestKeys.contains(nk)) return true;
+                }
+            }
+        }
         return false;
     }
 
+    private VideoProbeInfo probeVideoFromSaf(Context ctx, Uri safUri, long fileSize) {
+        VideoProbeInfo info = new VideoProbeInfo();
+        if (ctx == null || safUri == null) {
+            info.probeFailed = true;
+            info.probeError = "missing SAF uri";
+            return info;
+        }
+        try {
+            String safParam = FFmpegKitConfig.getSafParameterForRead(ctx, safUri);
+            if (safParam == null || safParam.isEmpty()) {
+                info.probeFailed = true;
+                info.probeError = "empty SAF parameter";
+                return info;
+            }
+            return probeVideoPath(safParam, fileSize);
+        } catch (Throwable t) {
+            info.probeFailed = true;
+            info.probeError = t.getMessage() != null ? t.getMessage() : "SAF probe failed";
+            return info;
+        }
+    }
+
     private VideoProbeInfo probeVideo(File file, long fileSize) {
+        if (file == null) {
+            VideoProbeInfo info = new VideoProbeInfo();
+            info.probeFailed = true;
+            info.probeError = "null video file";
+            return info;
+        }
+        return probeVideoPath(file.getAbsolutePath(), fileSize);
+    }
+
+    private VideoProbeInfo probeVideoPath(String pathOrSaf, long fileSize) {
         VideoProbeInfo info = new VideoProbeInfo();
         try {
-            MediaInformationSession session = FFprobeKit.getMediaInformation(file.getAbsolutePath());
+            MediaInformationSession session = FFprobeKit.getMediaInformation(pathOrSaf);
             if (session == null || session.getMediaInformation() == null) {
                 info.probeFailed = true;
                 info.probeError = session != null && session.getFailStackTrace() != null
@@ -6151,8 +6621,23 @@ public class MainActivity extends Activity {
         return null;
     }
 
+    private String buildVideoInputQuoted(File inputFile, Context appCtx, Uri safSourceUri) {
+        if (safSourceUri != null && appCtx != null) {
+            String freshSaf = FFmpegKitConfig.getSafParameterForRead(appCtx, safSourceUri);
+            if (freshSaf != null && !freshSaf.isEmpty()) {
+                return "\"" + escapeQuotes(freshSaf) + "\"";
+            }
+        }
+        if (inputFile != null) {
+            return "\"" + escapeQuotes(inputFile.getAbsolutePath()) + "\"";
+        }
+        return null;
+    }
+
     private File compressVideoWithGuard(
             File inputFile,
+            Context appCtx,
+            Uri safSourceUri,
             long originalSize,
             File outDir,
             String baseName,
@@ -6168,9 +6653,15 @@ public class MainActivity extends Activity {
             boolean[] outTruncated,
             ProgressCallback reporter
     ) {
-        VideoProbeInfo probe = preProbe != null ? preProbe : probeVideo(inputFile, originalSize);
-        long totalDurationMs = probe.durationMs;
-        long sourceVideoBitrate = probe.realBitrateBps;
+        if (inputFile == null && (safSourceUri == null || appCtx == null)) {
+            appendErrorLog(logDir, origName, "No readable source path or SAF URI for video compression.");
+            return null;
+        }
+        VideoProbeInfo probe = preProbe != null
+                ? preProbe
+                : (safSourceUri != null ? probeVideoFromSaf(appCtx, safSourceUri, originalSize) : probeVideo(inputFile, originalSize));
+        long totalDurationMs = probe != null ? probe.durationMs : 0L;
+        long sourceVideoBitrate = probe != null ? probe.realBitrateBps : 0L;
 
         long targetBitrate = Math.max(MIN_VIDEO_BITRATE_BPS, preset.videoBitrateKbps * 1000L);
         if (sourceVideoBitrate > 0 && sourceVideoBitrate <= targetBitrate) {
@@ -6205,57 +6696,116 @@ public class MainActivity extends Activity {
             }
         });
 
-        String inQuoted = "\"" + escapeQuotes(inputFile.getAbsolutePath()) + "\"";
         String outQuoted = "\"" + escapeQuotes(tempMp4.getAbsolutePath()) + "\"";
-        String basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + inQuoted + scaleArg;
+        String pass1In = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
+        if (pass1In == null) {
+            FFmpegKitConfig.enableStatisticsCallback(null);
+            appendErrorLog(logDir, origName, "Could not open video input descriptor.");
+            return null;
+        }
 
         // Pass 1: primary hardware codec + full tags + requested audio
-        FFmpegSession session = FFmpegKit.execute(basePrefix + fullMetaArg + " -c:v " + primaryCodec + " -b:v " + bitrateArg + " " + audioArg + " " + outQuoted);
+        String basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pass1In + scaleArg;
+        FFmpegSession session = executeTrackedFfmpeg(basePrefix + fullMetaArg + " -c:v " + primaryCodec + " -b:v " + bitrateArg + " " + audioArg + " " + outQuoted, tempMp4);
+        if (isPaused || isStopRequested) {
+            tempMp4.delete();
+            FFmpegKitConfig.enableStatisticsCallback(null);
+            return null;
+        }
 
         // Pass 2: audio compatibility retry if copy failed
-        if ((!ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) && AUDIO_COPY.equals(preset.audioMode)) {
+        if ((session == null || !ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) && AUDIO_COPY.equals(preset.audioMode)) {
             tempMp4.delete();
             maxVidFrac[0] = 0.02;
-            session = FFmpegKit.execute(basePrefix + fullMetaArg + " -c:v " + primaryCodec + " -b:v " + bitrateArg + " -c:a aac -b:a 128k " + outQuoted);
+            String pIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
+            if (pIn != null) {
+                basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pIn + scaleArg;
+                session = executeTrackedFfmpeg(basePrefix + fullMetaArg + " -c:v " + primaryCodec + " -b:v " + bitrateArg + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
+                if (isPaused || isStopRequested) {
+                    tempMp4.delete();
+                    FFmpegKitConfig.enableStatisticsCallback(null);
+                    return null;
+                }
+            }
         }
 
         // Pass 3: simpler tag copy retry (-map_metadata 0)
-        if ((!ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) && preserveMeta) {
+        if ((session == null || !ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) && preserveMeta) {
             tempMp4.delete();
             maxVidFrac[0] = 0.02;
-            session = FFmpegKit.execute(basePrefix + simpleMetaArg + " -c:v " + primaryCodec + " -b:v " + bitrateArg + " -c:a aac -b:a 128k " + outQuoted);
+            String pIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
+            if (pIn != null) {
+                basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pIn + scaleArg;
+                session = executeTrackedFfmpeg(basePrefix + simpleMetaArg + " -c:v " + primaryCodec + " -b:v " + bitrateArg + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
+                if (isPaused || isStopRequested) {
+                    tempMp4.delete();
+                    FFmpegKitConfig.enableStatisticsCallback(null);
+                    return null;
+                }
+            }
         }
 
         // Pass 4: backup hardware encoder (HEVC -> H.264) if primary hardware encoder failed
-        if ((!ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) && CODEC_HEVC.equals(primaryCodec)) {
+        if ((session == null || !ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) && CODEC_HEVC.equals(primaryCodec)) {
             tempMp4.delete();
             maxVidFrac[0] = 0.02;
             if (reporter != null) {
                 reporter.onUpdate(0.02, "Trying backup H.264 hardware encoder...", false);
             }
-            session = FFmpegKit.execute(basePrefix + (preserveMeta ? simpleMetaArg : minTagArg) + " -c:v " + CODEC_H264 + " -b:v " + bitrateArg + " -c:a aac -b:a 128k " + outQuoted);
+            String pIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
+            if (pIn != null) {
+                basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pIn + scaleArg;
+                session = executeTrackedFfmpeg(basePrefix + (preserveMeta ? simpleMetaArg : minTagArg) + " -c:v " + CODEC_H264 + " -b:v " + bitrateArg + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
+                if (isPaused || isStopRequested) {
+                    tempMp4.delete();
+                    FFmpegKitConfig.enableStatisticsCallback(null);
+                    return null;
+                }
+            }
         }
 
         // Pass 5: backup software encoder (mpeg4) if hardware encoders failed
-        if (!ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) {
+        if (session == null || !ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) {
             tempMp4.delete();
             maxVidFrac[0] = 0.02;
             if (reporter != null) {
                 reporter.onUpdate(0.02, "Trying backup software encoder...", false);
             }
-            session = FFmpegKit.execute(basePrefix + (preserveMeta ? simpleMetaArg : minTagArg) + " -c:v " + CODEC_MPEG4_FALLBACK + " -b:v " + bitrateArg + " -c:a aac -b:a 128k " + outQuoted);
+            String pIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
+            if (pIn != null) {
+                basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pIn + scaleArg;
+                session = executeTrackedFfmpeg(basePrefix + (preserveMeta ? simpleMetaArg : minTagArg) + " -c:v " + CODEC_MPEG4_FALLBACK + " -b:v " + bitrateArg + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
+                if (isPaused || isStopRequested) {
+                    tempMp4.delete();
+                    FFmpegKitConfig.enableStatisticsCallback(null);
+                    return null;
+                }
+            }
         }
 
         // Pass 6: last resort without optional source metadata copy flags
-        if ((!ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) && preserveMeta) {
+        if ((session == null || !ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) && preserveMeta) {
             tempMp4.delete();
             maxVidFrac[0] = 0.02;
-            session = FFmpegKit.execute(basePrefix + minTagArg + " -c:v " + primaryCodec + " -b:v " + bitrateArg + " -c:a aac -b:a 128k " + outQuoted);
+            String pIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
+            if (pIn != null) {
+                basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pIn + scaleArg;
+                session = executeTrackedFfmpeg(basePrefix + minTagArg + " -c:v " + primaryCodec + " -b:v " + bitrateArg + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
+                if (isPaused || isStopRequested) {
+                    tempMp4.delete();
+                    FFmpegKitConfig.enableStatisticsCallback(null);
+                    return null;
+                }
+            }
         }
 
         FFmpegKitConfig.enableStatisticsCallback(null);
 
-        if (!ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) {
+        if (isPaused || isStopRequested) {
+            tempMp4.delete();
+            return null;
+        }
+        if (session == null || !ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) {
             tempMp4.delete();
             appendErrorLog(logDir, origName, session != null ? session.getLogsAsString() : "Video compression failed");
             return null;
@@ -6282,7 +6832,29 @@ public class MainActivity extends Activity {
             tempMp4.delete();
             String keepExt = (origExt != null && !origExt.isEmpty()) ? origExt : ".mp4";
             File keepDest = getUniqueOutputFile(outDir, baseName, keepExt);
-            if (copyFile(inputFile, keepDest)) {
+            boolean copiedOk = false;
+            if (inputFile != null) {
+                copiedOk = copyFile(inputFile, keepDest);
+            } else if (safSourceUri != null && appCtx != null) {
+                try (InputStream in = appCtx.getContentResolver().openInputStream(safSourceUri);
+                     OutputStream out = new FileOutputStream(keepDest)) {
+                    if (in != null) {
+                        byte[] buf = new byte[64 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                        }
+                        out.flush();
+                        copiedOk = keepDest.exists() && keepDest.length() > 0;
+                    }
+                } catch (Exception ignored) {
+                    copiedOk = false;
+                }
+                if (!copiedOk && keepDest.exists()) {
+                    keepDest.delete();
+                }
+            }
+            if (copiedOk) {
                 if (preserveMeta && origLastModifiedMs > 0) {
                     applyFileTimestamp(keepDest, origLastModifiedMs);
                 }
