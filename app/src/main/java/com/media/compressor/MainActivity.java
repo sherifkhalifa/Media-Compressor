@@ -4575,6 +4575,7 @@ public class MainActivity extends Activity {
             int okSkippedCount = 0;
             int brokenCount = 0;
             int suspectCount = 0;
+            int truncatedCount = 0;
             final String batchId = "batch_" + batchStartMs;
 
             for (int i = 0; i < totalFiles; i++) {
@@ -4706,14 +4707,9 @@ public class MainActivity extends Activity {
                         continue;
                     } else if ("SUSPECT".equals(check.status)) {
                         suspectCount++;
-                        appendErrorLog(saveBaseDir, origName, "SUSPECT: " + check.detail);
-                        currentFileStageHolder[0] = "Suspect — skipped: " + check.detail;
-                        if (deleteTempInputAfter) inputFile.delete();
-                        completedWeightHolder[0] += thisWeight;
-                        completedFilesHolder[0] = currentFileNum;
-                        currentFileFracHolder[0] = 1.0;
+                        appendErrorLog(saveBaseDir, origName, "SUSPECT (attempting conversion with duration check): " + check.detail);
+                        currentFileStageHolder[0] = "Suspect (" + check.detail + ") — trying conversion with duration check...";
                         uiHandler.post(pushUiSnapshot);
-                        continue;
                     } else if ("OK".equals(check.status)) {
                         okSkippedCount++;
                         currentFileStageHolder[0] = "Skipped (already OK — " + check.detail + ")";
@@ -4758,6 +4754,7 @@ public class MainActivity extends Activity {
                 };
 
                 File outFile;
+                boolean[] outTruncated = new boolean[]{false};
                 long encodeStartMs = System.currentTimeMillis();
                 if (item.mediaType == MediaType.VIDEO) {
                     outFile = compressVideoWithGuard(
@@ -4774,6 +4771,7 @@ public class MainActivity extends Activity {
                             preserveMeta,
                             origLastModifiedMs,
                             probe,
+                            outTruncated,
                             fileReporter
                     );
                     long encodeElapsedSec = (System.currentTimeMillis() - encodeStartMs) / 1000L;
@@ -4799,7 +4797,10 @@ public class MainActivity extends Activity {
                     );
                 }
 
-                if (outFile != null && outFile.exists() && outFile.length() > 0) {
+                if (outTruncated[0]) {
+                    truncatedCount++;
+                    currentFileStageHolder[0] = "Kept original (converted video was shorter)";
+                } else if (outFile != null && outFile.exists() && outFile.length() > 0) {
                     if (preserveMeta && origLastModifiedMs > 0) {
                         applyFileTimestamp(outFile, origLastModifiedMs);
                     }
@@ -4891,6 +4892,7 @@ public class MainActivity extends Activity {
             final int finalOkSkipped = okSkippedCount;
             final int finalBroken = brokenCount;
             final int finalSuspect = suspectCount;
+            final int finalTruncated = truncatedCount;
 
             runOnUiThread(() -> {
                 uiHandler.removeCallbacks(etaTicker);
@@ -4920,7 +4922,7 @@ public class MainActivity extends Activity {
                     notificationManager.cancel(NOTIFY_ID);
                 }
 
-                if (createdRecords.isEmpty() && finalAlready == 0 && finalOkSkipped == 0 && finalBroken == 0 && finalSuspect == 0) {
+                if (createdRecords.isEmpty() && finalAlready == 0 && finalOkSkipped == 0 && finalBroken == 0 && finalSuspect == 0 && finalTruncated == 0) {
                     Toast.makeText(this, "No files succeeded. Check error_log.txt", Toast.LENGTH_LONG).show();
                     if (finishAfter) {
                         finish();
@@ -4943,6 +4945,7 @@ public class MainActivity extends Activity {
                         finalOkSkipped,
                         finalBroken,
                         finalSuspect,
+                        finalTruncated,
                         completedCount
                 );
             });
@@ -4960,7 +4963,7 @@ public class MainActivity extends Activity {
             boolean finishOnDone,
             int autoTrashedCount
     ) {
-        showCompletionScreen(records, totalAttempted, totalOrigBytes, totalOutBytes, targetOpenDir, hadError, finishOnDone, autoTrashedCount, 0, 0, 0, 0, 1);
+        showCompletionScreen(records, totalAttempted, totalOrigBytes, totalOutBytes, targetOpenDir, hadError, finishOnDone, autoTrashedCount, 0, 0, 0, 0, 0, 1);
     }
 
     private void showCompletionScreen(
@@ -4976,6 +4979,7 @@ public class MainActivity extends Activity {
             int okSkippedCount,
             int brokenCount,
             int suspectCount,
+            int truncatedCount,
             int sessionBatchesCount
     ) {
         Runnable onDone = finishOnDone ? this::finish : this::buildLauncherMenu;
@@ -5008,15 +5012,18 @@ public class MainActivity extends Activity {
             extraSb.append("\nBroken / error files flagged: ").append(brokenCount).append(" (see error_log.txt)");
         }
         if (suspectCount > 0) {
-            extraSb.append("\nSuspect files (could not verify): ").append(suspectCount);
+            extraSb.append("\nSuspect files attempted: ").append(suspectCount);
+        }
+        if (truncatedCount > 0) {
+            extraSb.append("\nKept original (converted video shorter): ").append(truncatedCount);
         }
 
         LinearLayout summaryCard = new LinearLayout(this);
         summaryCard.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable sBg = new GradientDrawable();
         sBg.setCornerRadius(dp(12));
-        sBg.setColor((hadError || brokenCount > 0) ? 0xFFFFFBEB : 0xFFF0FDF4);
-        sBg.setStroke(dp(1), (hadError || brokenCount > 0) ? 0xFFF59E0B : BTN_SUCCESS_GREEN);
+        sBg.setColor((hadError || brokenCount > 0 || truncatedCount > 0) ? 0xFFFFFBEB : 0xFFF0FDF4);
+        sBg.setStroke(dp(1), (hadError || brokenCount > 0 || truncatedCount > 0) ? 0xFFF59E0B : BTN_SUCCESS_GREEN);
         summaryCard.setBackground(sBg);
         summaryCard.setPadding(dp(14), dp(14), dp(14), dp(14));
 
@@ -5024,7 +5031,7 @@ public class MainActivity extends Activity {
         summaryTv.setText(String.format(
                 Locale.getDefault(),
                 "%s\nCompressed: %d of %d file(s)\nSize: %s → %s\n%s%s%s\nSaved to: %s",
-                (hadError || brokenCount > 0) ? "Completed with warnings/errors (check error_log.txt)" : "Done!",
+                (hadError || brokenCount > 0 || truncatedCount > 0) ? "Completed with warnings/errors (check error_log.txt)" : "Done!",
                 records.size(),
                 totalAttempted,
                 formatSizeMb(totalOrigBytes),
@@ -5640,6 +5647,7 @@ public class MainActivity extends Activity {
             boolean preserveMeta,
             long origLastModifiedMs,
             VideoProbeInfo preProbe,
+            boolean[] outTruncated,
             ProgressCallback reporter
     ) {
         VideoProbeInfo probe = preProbe != null ? preProbe : probeVideo(inputFile, originalSize);
@@ -5733,6 +5741,23 @@ public class MainActivity extends Activity {
             tempMp4.delete();
             appendErrorLog(logDir, origName, session != null ? session.getLogsAsString() : "Video compression failed");
             return null;
+        }
+
+        // Safety check: verify converted video duration before replacing/keeping output (tolerance: max 2s or 2%)
+        if (totalDurationMs > 0) {
+            VideoProbeInfo outProbe = probeVideo(tempMp4, tempMp4.length());
+            long outDurMs = outProbe != null ? outProbe.durationMs : 0L;
+            long maxLossMs = Math.max(2000L, Math.round(totalDurationMs * 0.02));
+            if (outDurMs <= 0 || (totalDurationMs - outDurMs) > maxLossMs) {
+                tempMp4.delete();
+                String outTxt = outDurMs > 0 ? formatDurationShort(outDurMs) : "unknown";
+                String origTxt = formatDurationShort(totalDurationMs);
+                appendErrorLog(logDir, origName, "TRUNCATED (deleted converted file, kept original): " + outTxt + " vs " + origTxt);
+                if (outTruncated != null && outTruncated.length > 0) {
+                    outTruncated[0] = true;
+                }
+                return null;
+            }
         }
 
         if (originalSize > 0 && tempMp4.length() >= originalSize) {

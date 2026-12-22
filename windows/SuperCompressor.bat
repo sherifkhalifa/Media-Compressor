@@ -520,6 +520,7 @@ set "ALREADY_COUNT=!PRE_EXCLUDED_COUNT!"
 set "OK_SKIPPED_COUNT=0"
 set "BROKEN_COUNT=0"
 set "SUSPECT_COUNT=0"
+set "TRUNCATED_COUNT=0"
 set "FAILED_COUNT=0"
 set "CUR_INDEX=0"
 set "UNIQUE_OUT_COUNT=0"
@@ -555,14 +556,15 @@ for /f "usebackq tokens=1,2 delims=|" %%L in ("%QUEUE_FILE%") do (
     set "QF_BASE=%%M"
     call :ProcessQueuedFile
 )
-endlocal & set "CUR_INDEX=%CUR_INDEX%" & set "PROCESSED_COUNT=%PROCESSED_COUNT%" & set "KEPT_COUNT=%KEPT_COUNT%" & set "ALREADY_COUNT=%ALREADY_COUNT%" & set "OK_SKIPPED_COUNT=%OK_SKIPPED_COUNT%" & set "BROKEN_COUNT=%BROKEN_COUNT%" & set "SUSPECT_COUNT=%SUSPECT_COUNT%" & set "FAILED_COUNT=%FAILED_COUNT%" & set "UNIQUE_OUT_COUNT=%UNIQUE_OUT_COUNT%" & set "DONE_BYTES=%DONE_BYTES%" & set "BATCH_ORIG_BYTES=%BATCH_ORIG_BYTES%" & set "BATCH_NEW_BYTES=%BATCH_NEW_BYTES%" & set "ENC_TOTAL_SEC=%ENC_TOTAL_SEC%" & set "ENC_ELAPSED_SEC=%ENC_ELAPSED_SEC%"
+endlocal & set "CUR_INDEX=%CUR_INDEX%" & set "PROCESSED_COUNT=%PROCESSED_COUNT%" & set "KEPT_COUNT=%KEPT_COUNT%" & set "ALREADY_COUNT=%ALREADY_COUNT%" & set "OK_SKIPPED_COUNT=%OK_SKIPPED_COUNT%" & set "BROKEN_COUNT=%BROKEN_COUNT%" & set "SUSPECT_COUNT=%SUSPECT_COUNT%" & set "TRUNCATED_COUNT=%TRUNCATED_COUNT%" & set "FAILED_COUNT=%FAILED_COUNT%" & set "UNIQUE_OUT_COUNT=%UNIQUE_OUT_COUNT%" & set "DONE_BYTES=%DONE_BYTES%" & set "BATCH_ORIG_BYTES=%BATCH_ORIG_BYTES%" & set "BATCH_NEW_BYTES=%BATCH_NEW_BYTES%" & set "ENC_TOTAL_SEC=%ENC_TOTAL_SEC%" & set "ENC_ELAPSED_SEC=%ENC_ELAPSED_SEC%"
 
 echo.
 echo ========================================================
 echo  Finished! Compressed: !PROCESSED_COUNT!  ^|  Kept Original: !KEPT_COUNT!  ^|  Failed: !FAILED_COUNT!
 echo  Excluded ^(already converted^): !ALREADY_COUNT!  ^|  Skipped ^(already OK^): !OK_SKIPPED_COUNT!
-if !BROKEN_COUNT! GTR 0 echo  Broken / error files: !BROKEN_COUNT!
-if !SUSPECT_COUNT! GTR 0 echo  Unverified / suspect files: !SUSPECT_COUNT!
+if !BROKEN_COUNT! GTR 0 echo  Broken / error files skipped: !BROKEN_COUNT!
+if !SUSPECT_COUNT! GTR 0 echo  Suspect files attempted: !SUSPECT_COUNT!
+if !TRUNCATED_COUNT! GTR 0 echo  Kept original ^(converted video shorter^): !TRUNCATED_COUNT!
 set "PS_O=!BATCH_ORIG_BYTES!"
 set "PS_N=!BATCH_NEW_BYTES!"
 if not defined PS_O set "PS_O=0"
@@ -585,6 +587,10 @@ if !FAILED_COUNT! GTR 0 (
 if !BROKEN_COUNT! GTR 0 (
     echo.
     echo [NOTICE] !BROKEN_COUNT! broken or unreadable file^(s^) were flagged and skipped.
+)
+if !TRUNCATED_COUNT! GTR 0 (
+    echo.
+    echo [NOTICE] !TRUNCATED_COUNT! converted video^(s^) came out shorter and were deleted; original^(s^) kept safe.
 )
 echo.
 pause
@@ -910,9 +916,8 @@ if "!cfg_check_files!"=="1" (
         goto :PQF_UpdateBytes
     )
     if "!CHECK_VERDICT!"=="SUSPECT" (
-        echo   [WARNING] Skipped ^(could not verify file^): !CHECK_DETAIL!
+        echo   [WARNING] Suspect file ^(!CHECK_DETAIL!^) - trying conversion with duration check...
         set /a SUSPECT_COUNT+=1
-        goto :PQF_UpdateBytes
     )
 )
 
@@ -1012,7 +1017,7 @@ for /f "usebackq tokens=1,2,3 delims=|" %%M in (`powershell -NoProfile -Command 
     set "BATCH_ORIG_BYTES=%%N"
     set "BATCH_NEW_BYTES=%%O"
 )
-endlocal & set "CUR_INDEX=%CUR_INDEX%" & set "PROCESSED_COUNT=%PROCESSED_COUNT%" & set "KEPT_COUNT=%KEPT_COUNT%" & set "ALREADY_COUNT=%ALREADY_COUNT%" & set "OK_SKIPPED_COUNT=%OK_SKIPPED_COUNT%" & set "BROKEN_COUNT=%BROKEN_COUNT%" & set "SUSPECT_COUNT=%SUSPECT_COUNT%" & set "FAILED_COUNT=%FAILED_COUNT%" & set "UNIQUE_OUT_COUNT=%UNIQUE_OUT_COUNT%" & set "DONE_BYTES=%DONE_BYTES%" & set "BATCH_ORIG_BYTES=%BATCH_ORIG_BYTES%" & set "BATCH_NEW_BYTES=%BATCH_NEW_BYTES%" & set "ENC_TOTAL_SEC=%ENC_TOTAL_SEC%" & set "ENC_ELAPSED_SEC=%ENC_ELAPSED_SEC%"
+endlocal & set "CUR_INDEX=%CUR_INDEX%" & set "PROCESSED_COUNT=%PROCESSED_COUNT%" & set "KEPT_COUNT=%KEPT_COUNT%" & set "ALREADY_COUNT=%ALREADY_COUNT%" & set "OK_SKIPPED_COUNT=%OK_SKIPPED_COUNT%" & set "BROKEN_COUNT=%BROKEN_COUNT%" & set "SUSPECT_COUNT=%SUSPECT_COUNT%" & set "TRUNCATED_COUNT=%TRUNCATED_COUNT%" & set "FAILED_COUNT=%FAILED_COUNT%" & set "UNIQUE_OUT_COUNT=%UNIQUE_OUT_COUNT%" & set "DONE_BYTES=%DONE_BYTES%" & set "BATCH_ORIG_BYTES=%BATCH_ORIG_BYTES%" & set "BATCH_NEW_BYTES=%BATCH_NEW_BYTES%" & set "ENC_TOTAL_SEC=%ENC_TOTAL_SEC%" & set "ENC_ELAPSED_SEC=%ENC_ELAPSED_SEC%"
 exit /b 0
 
 :: Runs inside enabledelayedexpansion; reads fileName, CUR_INDEX, TOTAL_FILES, DONE_BYTES, TOTAL_BYTES, START_EPOCH, isVideo, origSize
@@ -1260,11 +1265,53 @@ for /f "usebackq tokens=1,2,3 delims=|" %%T in (`powershell -NoProfile -Command 
     echo   Time taken for this file: %%V
 )
 
+:: Safety check: verify converted video duration before replacing/keeping output (tolerance: max 2s or 2%)
+if defined SRC_DUR (
+    call :CheckOutputDuration
+    if "!OUT_TRUNCATED!"=="1" (
+        if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+        echo   [WARNING] Deleted converted file ^(shorter than original: !OUT_DUR_TXT! vs !ORIG_DUR_TXT!^). Kept original.
+        set "OUT_SIZE=!origSize!"
+        set /a TRUNCATED_COUNT+=1
+        set /a KEPT_COUNT+=1
+        exit /b 0
+    )
+)
+
 set "ORIG_BASE=!nameOnly!"
 set "F_BASE=!nameOnly!"
 set "F_OUT_EXT=.mp4"
 set "SKIP_SIZE_GUARD=0"
 call :FinalizeOutput
+exit /b 0
+
+:: Probes temp output video duration and rejects truncated outputs (never deletes original on short output)
+:CheckOutputDuration
+set "OUT_TRUNCATED=0"
+set "OUT_DUR="
+set "OUT_DUR_TXT=unknown"
+set "ORIG_DUR_TXT=unknown"
+if not exist "!tmpFile!" exit /b 0
+if exist "%PROBE_FILE%" del /f /q "%PROBE_FILE%" >nul 2>&1
+if defined FFPROBE_EXE (
+    "!FFPROBE_EXE!" -v error -show_entries format=duration -of default=nw=1:nk=1 "!tmpFile!" > "%PROBE_FILE%" 2>nul
+    if exist "%PROBE_FILE%" (
+        for /f "usebackq delims=" %%D in ("%PROBE_FILE%") do (
+            if not defined OUT_DUR if /I not "%%D"=="N/A" set "OUT_DUR=%%D"
+        )
+    )
+) else (
+    "!FFMPEG_EXE!" -hide_banner -i "!tmpFile!" > "%PROBE_FILE%" 2>&1
+    set "PS_PROBE=%PROBE_FILE%"
+    for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "$txt=''; try{ $txt=Get-Content -LiteralPath $env:PS_PROBE -Raw -Encoding UTF8 }catch{}; if($txt -match 'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)'){ '' + ([int]$matches[1]*3600 + [int]$matches[2]*60 + [double]$matches[3]) }" 2^>nul`) do set "OUT_DUR=%%D"
+)
+set "PS_OD=!SRC_DUR!"
+set "PS_ND=!OUT_DUR!"
+for /f "usebackq tokens=1,2,3 delims=|" %%T in (`powershell -NoProfile -Command "$inv=[System.Globalization.CultureInfo]::InvariantCulture; $ns=[System.Globalization.NumberStyles]::Float; $od=0; $nd=0; [void][double]::TryParse($env:PS_OD,$ns,$inv,[ref]$od); [void][double]::TryParse($env:PS_ND,$ns,$inv,[ref]$nd); function Fmt([double]$s){ if($s -le 0){ return '0s' }; $t=[int64][math]::Round($s); if($t -ge 3600){ '{0}h {1:00}m {2:00}s' -f [int][math]::Floor($t/3600), [int][math]::Floor(($t%%3600)/60), ($t%%60) } elseif($t -ge 60){ '{0}m {1:00}s' -f [int][math]::Floor($t/60), ($t%%60) } else { '{0}s' -f $t } }; if($od -le 0){ '0|0s|0s'; exit }; $tol=[math]::Max(2.0, $od * 0.02); $bad = if($nd -le 0 -or ($od - $nd) -gt $tol){ '1' } else { '0' }; $bad + [char]124 + (Fmt $od) + [char]124 + (Fmt $nd)" 2^>nul`) do (
+    set "OUT_TRUNCATED=%%T"
+    set "ORIG_DUR_TXT=%%U"
+    set "OUT_DUR_TXT=%%V"
+)
 exit /b 0
 
 :: Pre-conversion check matching VideoHogDetector rules (no size cap, no short-duration skip)
