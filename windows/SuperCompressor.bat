@@ -13,10 +13,7 @@ TITLE Windows Super Compressor
 set "SCRIPT_DIR=%~dp0"
 set "INI_FILE=%~dp0SuperCompressor.ini"
 set "EXIFTOOL_EXE="
-if exist "%~dp0exiftool.exe" set "EXIFTOOL_EXE=%~dp0exiftool.exe"
-if not defined EXIFTOOL_EXE (
-    for /f "delims=" %%E in ('where exiftool.exe 2^>nul') do if not defined EXIFTOOL_EXE set "EXIFTOOL_EXE=%%E"
-)
+call :DetectExifTool
 set "FFMPEG_EXE="
 set "FFPROBE_EXE="
 
@@ -33,6 +30,7 @@ set "cfg_replace_orig=1"
 set "cfg_preserve_meta=1"
 set "cfg_open_folder=1"
 set "cfg_skip_small=1"
+set "cfg_create_parent=0"
 
 call :LoadIni
 call :SanitizeConfig
@@ -184,6 +182,7 @@ echo  Preset: !cfg_preset_name!
 echo    Video: !SUM_VIDEO!
 echo    Image: !SUM_IMAGE!
 echo  Mode: !SUM_MODE!
+if "!cfg_replace_orig!"=="0" echo  Parent Folder: !SUM_PARENT!
 echo  Dates ^& Tags: !SUM_META!
 echo  Skip Already Small: !SUM_SKIP_SMALL!
 echo  Open Folder: !SUM_OPEN!
@@ -209,6 +208,7 @@ echo  Active: !cfg_preset_name!
 echo    Video: !SUM_VIDEO!
 echo    Image: !SUM_IMAGE!
 echo  Mode: !SUM_MODE!
+echo  Parent Folder: !SUM_PARENT!
 echo  Dates ^& Tags: !SUM_META!
 echo  Skip Already Small: !SUM_SKIP_SMALL!
 echo  Open Folder: !SUM_OPEN!
@@ -219,9 +219,10 @@ echo  [3] High Quality         - HEVC 5M, Orig res, Copy, _webp.jpg Q92
 echo  [4] Old Device Compat    - H.264 3M, 1080p, AAC, .jpg Q84
 echo  [5] Image Format         - Current: !SUM_IMG_FMT!
 echo  [V] Switch Video Codec   - !SUM_CODEC! ^(H.264 is 2-3x faster^)
-echo  [K] Toggle Skip Already-Small Videos ^(saves waiting^)
+echo  [K] Toggle Skip Already-Small ^(max 500 MB, real bitrate^)
 echo  [A] Advanced Settings    - Codec, bitrate, res, audio, quality
 echo  [R] Toggle Replace / Subfolder
+echo  [P] Toggle Parent Folder in output ^(default OFF^)
 echo  [T] Toggle Keep Original Dates ^& Tags
 echo  [F] Toggle Open Folder When Done
 echo  [S] Save as Default ^(SuperCompressor.ini^)
@@ -301,6 +302,10 @@ if /I "!OPT_KEY!"=="R" (
     if "!cfg_replace_orig!"=="1" (set "cfg_replace_orig=0") else (set "cfg_replace_orig=1")
     goto :OptionsMenu
 )
+if /I "!OPT_KEY!"=="P" (
+    if "!cfg_create_parent!"=="1" (set "cfg_create_parent=0") else (set "cfg_create_parent=1")
+    goto :OptionsMenu
+)
 if /I "!OPT_KEY!"=="T" (
     if "!cfg_preserve_meta!"=="1" (set "cfg_preserve_meta=0") else (set "cfg_preserve_meta=1")
     goto :OptionsMenu
@@ -329,6 +334,7 @@ if /I "!OPT_KEY!"=="D" (
     set "cfg_preserve_meta=1"
     set "cfg_open_folder=1"
     set "cfg_skip_small=1"
+    set "cfg_create_parent=0"
     call :SaveIni
     echo.
     echo Defaults reset and saved to "%INI_FILE%".
@@ -355,6 +361,7 @@ echo  [5] Image Output Format  : !SUM_IMG_FMT!
 echo  [6] Image Quality ^(1-99^): !cfg_i_quality!
 echo  [7] Image Max Resolution : !SUM_IRES!
 echo  [8] Output Mode          : !SUM_MODE!
+echo  [P] Parent Folder ^(copy^) : !SUM_PARENT!
 echo  [9] Keep Dates ^& Tags    : !SUM_META!
 echo  [K] Skip Already Small   : !SUM_SKIP_SMALL!
 echo  [F] Open Folder When Done: !SUM_OPEN!
@@ -445,6 +452,10 @@ if "!ADV_KEY!"=="9" (
     if "!cfg_preserve_meta!"=="1" (set "cfg_preserve_meta=0") else (set "cfg_preserve_meta=1")
     goto :AdvancedMenu
 )
+if /I "!ADV_KEY!"=="P" (
+    if "!cfg_create_parent!"=="1" (set "cfg_create_parent=0") else (set "cfg_create_parent=1")
+    goto :AdvancedMenu
+)
 if /I "!ADV_KEY!"=="K" (
     if "!cfg_skip_small!"=="1" (set "cfg_skip_small=0") else (set "cfg_skip_small=1")
     goto :AdvancedMenu
@@ -471,9 +482,24 @@ echo ========================================================
 echo  Compressing !TOTAL_FILES! file^(s^) - !cfg_preset_name!
 echo  Engine: !video_engine!  ^|  !SUM_VIDEO!
 echo  Mode: !SUM_MODE!
+if "!cfg_replace_orig!"=="0" echo  Parent Folder: !SUM_PARENT!
 echo  Dates ^& Tags: !SUM_META!
 echo ========================================================
 echo.
+
+if "!cfg_preserve_meta!"=="0" goto :AfterExifToolCheck
+if !IMAGE_COUNT! LEQ 0 goto :AfterExifToolCheck
+if defined EXIFTOOL_EXE goto :AfterExifToolCheck
+echo  [WARNING] ExifTool was not found on this PC.
+echo  Dates and basic tags will still be kept, but some photo tags
+echo  ^(EXIF, XMP, ICC profile^) may not copy to compressed images.
+echo  Tip: Put exiftool.exe beside this script or in C:\exiftool\
+echo.
+set "ET_KEY="
+set /p "ET_KEY=[ENTER] Continue anyway   [Q] Cancel: "
+if /I "!ET_KEY!"=="Q" goto :CancelAndExit
+echo.
+:AfterExifToolCheck
 
 set "PROCESSED_COUNT=0"
 set "KEPT_COUNT=0"
@@ -600,6 +626,7 @@ if not "!cfg_replace_orig!"=="0" set "cfg_replace_orig=1"
 if not "!cfg_preserve_meta!"=="0" set "cfg_preserve_meta=1"
 if not "!cfg_open_folder!"=="0" set "cfg_open_folder=1"
 if not "!cfg_skip_small!"=="0" set "cfg_skip_small=1"
+if not "!cfg_create_parent!"=="1" set "cfg_create_parent=0"
 exit /b 0
 
 :PickImageFormat
@@ -643,6 +670,7 @@ for /f "usebackq tokens=1,* delims==" %%K in ("%INI_FILE%") do (
     if /I "!k!"=="preserve_metadata" set "cfg_preserve_meta=!v!"
     if /I "!k!"=="open_folder" set "cfg_open_folder=!v!"
     if /I "!k!"=="skip_already_small" set "cfg_skip_small=!v!"
+    if /I "!k!"=="create_parent_folder" set "cfg_create_parent=!v!"
 )
 exit /b 0
 
@@ -662,6 +690,7 @@ exit /b 0
     echo preserve_metadata=!cfg_preserve_meta!
     echo open_folder=!cfg_open_folder!
     echo skip_already_small=!cfg_skip_small!
+    echo create_parent_folder=!cfg_create_parent!
 ) > "%INI_FILE%"
 exit /b 0
 
@@ -726,7 +755,8 @@ if "!cfg_preserve_meta!"=="1" (
     set "SUM_META=OFF (new dates, strip metadata)"
 )
 if "!cfg_open_folder!"=="1" (set "SUM_OPEN=YES") else (set "SUM_OPEN=NO")
-if "!cfg_skip_small!"=="1" (set "SUM_SKIP_SMALL=ON (skip small videos fast)") else (set "SUM_SKIP_SMALL=OFF")
+if "!cfg_skip_small!"=="1" (set "SUM_SKIP_SMALL=ON (max 500 MB, real bitrate up to 1000 kbps)") else (set "SUM_SKIP_SMALL=OFF")
+if "!cfg_create_parent!"=="1" (set "SUM_PARENT=ON (compressed-bat\Folder\)") else (set "SUM_PARENT=OFF (directly in compressed-bat\)")
 exit /b 0
 
 :: Called with disabledelayedexpansion active
@@ -819,10 +849,9 @@ if "!cfg_replace_orig!"=="1" (
     ) else (
         set "baseCompressed=!dirWithSlash!compressed-bat"
     )
-    if defined parentName (
+    set "outdir=!baseCompressed!"
+    if "!cfg_create_parent!"=="1" if defined parentName (
         set "outdir=!baseCompressed!\!parentName!"
-    ) else (
-        set "outdir=!baseCompressed!"
     )
     if not exist "!outdir!\" mkdir "!outdir!" 2>nul
 )
@@ -921,7 +950,7 @@ set "PROG_TITLE=working..."
 set "PROG_LEN=-"
 set "REM_FILES=0"
 set /a "REM_FILES=TOTAL_FILES - CUR_INDEX + 1"
-for /f "usebackq tokens=1,2,3,4,5,6 delims=|" %%P in (`powershell -NoProfile -Command "$d=[double]$env:PS_DONE; $t=[double]$env:PS_TOT; $now=[int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $el=[math]::Max(0, $now - [int64]$env:PS_START); $pct=0; if($t -gt 0){ $pct=[math]::Min(99,[math]::Round(($d*100.0)/$t)) }; function Fmt([int64]$s){ if($s -ge 3600){ '{0}h {1:00}m' -f [int][math]::Floor($s/3600), [int][math]::Floor(($s%%3600)/60) } elseif($s -ge 60){ '{0}m {1:00}s' -f [int][math]::Floor($s/60), ($s%%60) } else { '{0}s' -f $s } }; $mb='{0:N1} MB' -f ([double]$env:PS_FSIZE/1MB); $info='Size: ' + $mb; $dur=0; $len='-'; $fileEst='-'; $bps=0; [void][double]::TryParse($env:PS_BPS,[ref]$bps); if([double]::TryParse($env:PS_DUR,[ref]$dur) -and $dur -gt 0){ $len=(Fmt ([int64][math]::Round($dur))); $info += '   Length: ' + $len; if($bps -le 0 -and [double]$env:PS_FSIZE -gt 0){ $bps=([double]$env:PS_FSIZE * 8.0) / $dur }; $spd=[double]$env:PS_DEFSPD; $et=[double]$env:PS_ET; $ee=[double]$env:PS_EE; if($et -ge 20 -and $ee -ge 3){ $spd=$et/$ee }; if($spd -lt 0.5){ $spd=0.5 }; $fileSec=[int64][math]::Round($dur/$spd); $fileEst='about ' + (Fmt $fileSec) }; if($bps -gt 0){ $info += '   Quality: ' + ([int][math]::Round($bps/1000)) + ' kbps' }; $allEst='calculating after first file...'; $ttl='calculating...'; if($d -gt 0 -and $el -ge 3){ $rem=[int64]($el * (($t-$d)/$d)); $allEst='about ' + (Fmt $rem); $ttl='All left: ~' + (Fmt $rem) }; $pStr=('{0}%%' -f $pct); $bpsOut='0'; if($bps -gt 0){ $bpsOut='' + [int64][math]::Round($bps) }; '' + $pStr + [char]124 + $info + [char]124 + $fileEst + [char]124 + $allEst + [char]124 + $ttl + [char]124 + $len + ';;' + $bpsOut" 2^>nul`) do (
+for /f "usebackq tokens=1,2,3,4,5,6 delims=|" %%P in (`powershell -NoProfile -Command "$d=[double]$env:PS_DONE; $t=[double]$env:PS_TOT; $now=[int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $el=[math]::Max(0, $now - [int64]$env:PS_START); $pct=0; if($t -gt 0){ $pct=[math]::Min(99,[math]::Round(($d*100.0)/$t)) }; function Fmt([int64]$s){ if($s -ge 3600){ '{0}h {1:00}m' -f [int][math]::Floor($s/3600), [int][math]::Floor(($s%%3600)/60) } elseif($s -ge 60){ '{0}m {1:00}s' -f [int][math]::Floor($s/60), ($s%%60) } else { '{0}s' -f $s } }; $mb='{0:N1} MB' -f ([double]$env:PS_FSIZE/1MB); $info='Size: ' + $mb; $dur=0; $len='-'; $fileEst='-'; $bps=0; [void][double]::TryParse($env:PS_BPS,[ref]$bps); if([double]::TryParse($env:PS_DUR,[ref]$dur) -and $dur -gt 0){ $len=(Fmt ([int64][math]::Round($dur))); $info += '   Length: ' + $len; if([double]$env:PS_FSIZE -gt 0){ $calcBps=([double]$env:PS_FSIZE * 8.0) / $dur; if($calcBps -gt $bps){ $bps=$calcBps } }; $spd=[double]$env:PS_DEFSPD; $et=[double]$env:PS_ET; $ee=[double]$env:PS_EE; if($et -ge 20 -and $ee -ge 3){ $spd=$et/$ee }; if($spd -lt 0.5){ $spd=0.5 }; $fileSec=[int64][math]::Round($dur/$spd); $fileEst='about ' + (Fmt $fileSec) }; if($bps -gt 0){ $info += '   Quality: ' + ([int][math]::Round($bps/1000)) + ' kbps' }; $allEst='calculating after first file...'; $ttl='calculating...'; if($d -gt 0 -and $el -ge 3){ $rem=[int64]($el * (($t-$d)/$d)); $allEst='about ' + (Fmt $rem); $ttl='All left: ~' + (Fmt $rem) }; $pStr=('{0}%%' -f $pct); $bpsOut='0'; if($bps -gt 0){ $bpsOut='' + [int64][math]::Round($bps) }; '' + $pStr + [char]124 + $info + [char]124 + $fileEst + [char]124 + $allEst + [char]124 + $ttl + [char]124 + $len + ';;' + $bpsOut" 2^>nul`) do (
     set "PROG_PCT=%%P"
     set "PROG_INFO=%%Q"
     set "PROG_FILE_EST=%%R"
@@ -935,7 +964,7 @@ set "PROG_LEN="
 if defined PROG_TAIL (
     for /f "tokens=1,2 delims=;" %%X in ("!PROG_TAIL!") do (
         if not "%%X"=="-" set "PROG_LEN=%%X"
-        if not defined SRC_BPS if not "%%Y"=="0" set "SRC_BPS=%%Y"
+        if not "%%Y"=="0" set "SRC_BPS=%%Y"
     )
 )
 if defined SRC_CODEC if not "!PROG_INFO!"=="-" set "PROG_INFO=!PROG_INFO!   (!SRC_CODEC!)"
@@ -1121,7 +1150,7 @@ set "SKIP_SIZE_GUARD=0"
 call :FinalizeOutput
 exit /b 0
 
-:: Fast skip check for already-compressed / very low-bitrate modern video containers
+:: Fast skip check using real bitrate (max of stream tag and size/length); never skips files > 500 MB or by short duration
 :CheckSkipSmallVideo
 set "SKIP_THIS_VIDEO=0"
 set "extOk=0"
@@ -1130,17 +1159,20 @@ if /I "!ext!"==".mkv" set "extOk=1"
 if /I "!ext!"==".mov" set "extOk=1"
 if /I "!ext!"==".m4v" set "extOk=1"
 if "!extOk!"=="0" exit /b 0
-if not defined SRC_BPS exit /b 0
+if not defined SRC_BPS if not defined SRC_DUR exit /b 0
 
 set "PS_CODEC=!SRC_CODEC!"
 set "PS_TARGET=!cfg_v_codec!"
 set "PS_BPS=!SRC_BPS!"
+set "PS_DUR=!SRC_DUR!"
+set "PS_FSIZE=!origSize!"
 set "PS_CFGBR=!cfg_v_bitrate!"
 set "PS_HT=!SRC_HEIGHT!"
 set "PS_MAXH=!cfg_v_maxres!"
 if not defined PS_HT set "PS_HT=0"
 if not defined PS_MAXH set "PS_MAXH=0"
-for /f "usebackq delims=" %%S in (`powershell -NoProfile -Command "$b=0; if(-not [double]::TryParse($env:PS_BPS,[ref]$b) -or $b -le 0){ '0'; exit }; $k=$b/1000.0; $cb=[double]$env:PS_CFGBR; $h=0; [void][int]::TryParse($env:PS_HT,[ref]$h); $mh=0; [void][int]::TryParse($env:PS_MAXH,[ref]$mh); if($mh -gt 0 -and $h -gt $mh){ '0'; exit }; $c=(''+$env:PS_CODEC).ToLower(); $t=(''+$env:PS_TARGET).ToLower(); if(($t -eq 'hevc' -and ($c -eq 'hevc' -or $c -eq 'h265') -and $k -le $cb) -or ($t -eq 'h264' -and $c -eq 'h264' -and $k -le $cb) -or ($k -le 1000)){ '1' } else { '0' }" 2^>nul`) do (
+if not defined PS_FSIZE set "PS_FSIZE=0"
+for /f "usebackq delims=" %%S in (`powershell -NoProfile -Command "$sz=0; [void][double]::TryParse($env:PS_FSIZE,[ref]$sz); if($sz -le 0 -or $sz -gt 524288000){ '0'; exit }; $b=0; [void][double]::TryParse($env:PS_BPS,[ref]$b); $dur=0; if([double]::TryParse($env:PS_DUR,[ref]$dur) -and $dur -gt 0){ $calc=($sz * 8.0)/$dur; if($calc -gt $b){ $b=$calc } }; if($b -le 0){ '0'; exit }; $k=$b/1000.0; $cb=[double]$env:PS_CFGBR; $h=0; [void][int]::TryParse($env:PS_HT,[ref]$h); $mh=0; [void][int]::TryParse($env:PS_MAXH,[ref]$mh); if($mh -gt 0 -and $h -gt $mh){ '0'; exit }; $c=(''+$env:PS_CODEC).ToLower(); $t=(''+$env:PS_TARGET).ToLower(); if(($t -eq 'hevc' -and ($c -eq 'hevc' -or $c -eq 'h265') -and $k -le $cb) -or ($t -eq 'h264' -and $c -eq 'h264' -and $k -le $cb) -or ($k -le 1000)){ '1' } else { '0' }" 2^>nul`) do (
     set "SKIP_THIS_VIDEO=%%S"
 )
 exit /b 0
@@ -1210,7 +1242,7 @@ if "!isFakeWebp!"=="1" if /I "!cfg_i_fmt!"=="jpg" (
 )
 
 if "!cfg_preserve_meta!"=="1" if defined EXIFTOOL_EXE (
-    "!EXIFTOOL_EXE!" -q -q -overwrite_original -m -TagsFromFile "!file!" -all:all -icc_profile "-Orientation=" "!tmpFile!" >nul 2>&1
+    "!EXIFTOOL_EXE!" -q -q -overwrite_original -m -TagsFromFile "!file!" -all:all -icc_profile "-Orientation=" "!tmpFile!" <nul >nul 2>&1
 )
 
 call :FinalizeOutput
@@ -1330,4 +1362,35 @@ if exist "!outdir!\!UNIQUE_NAME!" (
     set /a uIdx+=1
     goto :UniqueLoop
 )
+exit /b 0
+
+:: Auto-detect ExifTool in script folder, PATH, and common Windows install paths
+:DetectExifTool
+set "EXIFTOOL_EXE="
+set "ET_DIR=!SCRIPT_DIR!"
+call :CheckExifToolDir
+if defined EXIFTOOL_EXE exit /b 0
+for /f "delims=" %%E in ('where exiftool.exe 2^>nul') do if not defined EXIFTOOL_EXE set "EXIFTOOL_EXE=%%E"
+if defined EXIFTOOL_EXE exit /b 0
+set "ET_DIR=!LOCALAPPDATA!\Programs\ExifTool\"
+if defined LOCALAPPDATA call :CheckExifToolDir
+if defined EXIFTOOL_EXE exit /b 0
+set "ET_DIR=!ProgramFiles!\ExifTool\"
+if defined ProgramFiles call :CheckExifToolDir
+if defined EXIFTOOL_EXE exit /b 0
+set "ET_PF86=!ProgramFiles(x86)!"
+if defined ET_PF86 set "ET_DIR=!ET_PF86!\ExifTool\"
+if defined ET_PF86 call :CheckExifToolDir
+if defined EXIFTOOL_EXE exit /b 0
+set "ET_DIR=C:\exiftool\"
+call :CheckExifToolDir
+if defined EXIFTOOL_EXE exit /b 0
+for /f "usebackq delims=" %%E in (`powershell -NoProfile -Command "$c=Get-Command 'exiftool(-k).exe' -ErrorAction SilentlyContinue | Select-Object -First 1; if($c){$c.Source}" 2^>nul`) do if not defined EXIFTOOL_EXE set "EXIFTOOL_EXE=%%E"
+exit /b 0
+
+:CheckExifToolDir
+if not defined ET_DIR exit /b 0
+if exist "!ET_DIR!exiftool.exe" set "EXIFTOOL_EXE=!ET_DIR!exiftool.exe"
+if defined EXIFTOOL_EXE exit /b 0
+if exist "!ET_DIR!exiftool(-k).exe" set "EXIFTOOL_EXE=!ET_DIR!exiftool(-k).exe"
 exit /b 0
