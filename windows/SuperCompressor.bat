@@ -32,6 +32,7 @@ set "cfg_i_maxres=0"
 set "cfg_replace_orig=1"
 set "cfg_preserve_meta=1"
 set "cfg_open_folder=1"
+set "cfg_skip_small=1"
 
 call :LoadIni
 call :SanitizeConfig
@@ -182,7 +183,9 @@ echo    Video: !SUM_VIDEO!
 echo    Image: !SUM_IMAGE!
 echo  Mode: !SUM_MODE!
 echo  Dates ^& Tags: !SUM_META!
+echo  Skip Already Small: !SUM_SKIP_SMALL!
 echo  Open Folder: !SUM_OPEN!
+if /I "!cfg_v_codec!"=="hevc" echo  Tip: Press [O] then [V] for H.264 ^(usually 2-3x faster than HEVC^)
 echo ========================================================
 echo.
 set "CONFIRM_KEY="
@@ -205,6 +208,7 @@ echo    Video: !SUM_VIDEO!
 echo    Image: !SUM_IMAGE!
 echo  Mode: !SUM_MODE!
 echo  Dates ^& Tags: !SUM_META!
+echo  Skip Already Small: !SUM_SKIP_SMALL!
 echo  Open Folder: !SUM_OPEN!
 echo ========================================================
 echo  [1] Balanced ^(Default^)   - HEVC 3M, Orig res, Copy, _webp.jpg Q84
@@ -212,6 +216,8 @@ echo  [2] Smallest Size        - HEVC 1.5M, 720p, AAC, _webp.jpg Q75 1280px
 echo  [3] High Quality         - HEVC 5M, Orig res, Copy, _webp.jpg Q92
 echo  [4] Old Device Compat    - H.264 3M, 1080p, AAC, .jpg Q84
 echo  [5] Image Format         - Current: !SUM_IMG_FMT!
+echo  [V] Switch Video Codec   - !SUM_CODEC! ^(H.264 is 2-3x faster^)
+echo  [K] Toggle Skip Already-Small Videos ^(saves waiting^)
 echo  [A] Advanced Settings    - Codec, bitrate, res, audio, quality
 echo  [R] Toggle Replace / Subfolder
 echo  [T] Toggle Keep Original Dates ^& Tags
@@ -279,6 +285,15 @@ if "!OPT_KEY!"=="5" (
     call :PickImageFormat
     goto :OptionsMenu
 )
+if /I "!OPT_KEY!"=="V" (
+    if /I "!cfg_v_codec!"=="hevc" (set "cfg_v_codec=h264") else (set "cfg_v_codec=hevc")
+    set "cfg_preset_name=Custom"
+    goto :OptionsMenu
+)
+if /I "!OPT_KEY!"=="K" (
+    if "!cfg_skip_small!"=="1" (set "cfg_skip_small=0") else (set "cfg_skip_small=1")
+    goto :OptionsMenu
+)
 if /I "!OPT_KEY!"=="A" goto :AdvancedMenu
 if /I "!OPT_KEY!"=="R" (
     if "!cfg_replace_orig!"=="1" (set "cfg_replace_orig=0") else (set "cfg_replace_orig=1")
@@ -311,6 +326,7 @@ if /I "!OPT_KEY!"=="D" (
     set "cfg_replace_orig=1"
     set "cfg_preserve_meta=1"
     set "cfg_open_folder=1"
+    set "cfg_skip_small=1"
     call :SaveIni
     echo.
     echo Defaults reset and saved to "%INI_FILE%".
@@ -338,6 +354,7 @@ echo  [6] Image Quality ^(1-99^): !cfg_i_quality!
 echo  [7] Image Max Resolution : !SUM_IRES!
 echo  [8] Output Mode          : !SUM_MODE!
 echo  [9] Keep Dates ^& Tags    : !SUM_META!
+echo  [K] Skip Already Small   : !SUM_SKIP_SMALL!
 echo  [F] Open Folder When Done: !SUM_OPEN!
 echo  [S] Save as Default ^(SuperCompressor.ini^)
 echo  [B] Back to Options
@@ -426,6 +443,10 @@ if "!ADV_KEY!"=="9" (
     if "!cfg_preserve_meta!"=="1" (set "cfg_preserve_meta=0") else (set "cfg_preserve_meta=1")
     goto :AdvancedMenu
 )
+if /I "!ADV_KEY!"=="K" (
+    if "!cfg_skip_small!"=="1" (set "cfg_skip_small=0") else (set "cfg_skip_small=1")
+    goto :AdvancedMenu
+)
 if /I "!ADV_KEY!"=="F" (
     if "!cfg_open_folder!"=="1" (set "cfg_open_folder=0") else (set "cfg_open_folder=1")
     goto :AdvancedMenu
@@ -460,6 +481,8 @@ set "UNIQUE_OUT_COUNT=0"
 set "BATCH_ORIG_BYTES=0"
 set "BATCH_NEW_BYTES=0"
 set "DONE_BYTES=0"
+set "ENC_TOTAL_SEC=0"
+set "ENC_ELAPSED_SEC=0"
 if exist "%FIRST_DIR_FILE%" del /f /q "%FIRST_DIR_FILE%" >nul 2>&1
 if exist "%LAST_DIR_FILE%" del /f /q "%LAST_DIR_FILE%" >nul 2>&1
 
@@ -478,7 +501,7 @@ for /f "usebackq tokens=1,2 delims=|" %%L in ("%QUEUE_FILE%") do (
     set "QF_BASE=%%M"
     call :ProcessQueuedFile
 )
-endlocal & set "CUR_INDEX=%CUR_INDEX%" & set "PROCESSED_COUNT=%PROCESSED_COUNT%" & set "KEPT_COUNT=%KEPT_COUNT%" & set "FAILED_COUNT=%FAILED_COUNT%" & set "UNIQUE_OUT_COUNT=%UNIQUE_OUT_COUNT%" & set "DONE_BYTES=%DONE_BYTES%" & set "BATCH_ORIG_BYTES=%BATCH_ORIG_BYTES%" & set "BATCH_NEW_BYTES=%BATCH_NEW_BYTES%"
+endlocal & set "CUR_INDEX=%CUR_INDEX%" & set "PROCESSED_COUNT=%PROCESSED_COUNT%" & set "KEPT_COUNT=%KEPT_COUNT%" & set "FAILED_COUNT=%FAILED_COUNT%" & set "UNIQUE_OUT_COUNT=%UNIQUE_OUT_COUNT%" & set "DONE_BYTES=%DONE_BYTES%" & set "BATCH_ORIG_BYTES=%BATCH_ORIG_BYTES%" & set "BATCH_NEW_BYTES=%BATCH_NEW_BYTES%" & set "ENC_TOTAL_SEC=%ENC_TOTAL_SEC%" & set "ENC_ELAPSED_SEC=%ENC_ELAPSED_SEC%"
 
 echo.
 echo ========================================================
@@ -573,6 +596,7 @@ if "!iResOk!"=="0" set "cfg_i_maxres=0"
 if not "!cfg_replace_orig!"=="0" set "cfg_replace_orig=1"
 if not "!cfg_preserve_meta!"=="0" set "cfg_preserve_meta=1"
 if not "!cfg_open_folder!"=="0" set "cfg_open_folder=1"
+if not "!cfg_skip_small!"=="0" set "cfg_skip_small=1"
 exit /b 0
 
 :PickImageFormat
@@ -615,6 +639,7 @@ for /f "usebackq tokens=1,* delims==" %%K in ("%INI_FILE%") do (
     if /I "!k!"=="replace_original" set "cfg_replace_orig=!v!"
     if /I "!k!"=="preserve_metadata" set "cfg_preserve_meta=!v!"
     if /I "!k!"=="open_folder" set "cfg_open_folder=!v!"
+    if /I "!k!"=="skip_already_small" set "cfg_skip_small=!v!"
 )
 exit /b 0
 
@@ -633,6 +658,7 @@ exit /b 0
     echo replace_original=!cfg_replace_orig!
     echo preserve_metadata=!cfg_preserve_meta!
     echo open_folder=!cfg_open_folder!
+    echo skip_already_small=!cfg_skip_small!
 ) > "%INI_FILE%"
 exit /b 0
 
@@ -697,6 +723,7 @@ if "!cfg_preserve_meta!"=="1" (
     set "SUM_META=OFF ^(new dates, strip metadata^)"
 )
 if "!cfg_open_folder!"=="1" (set "SUM_OPEN=YES") else (set "SUM_OPEN=NO")
+if "!cfg_skip_small!"=="1" (set "SUM_SKIP_SMALL=ON ^(skip small videos fast^)") else (set "SUM_SKIP_SMALL=OFF")
 exit /b 0
 
 :: Called with disabledelayedexpansion active
@@ -854,46 +881,109 @@ for /f "usebackq tokens=1,2,3 delims=|" %%M in (`powershell -NoProfile -Command 
     set "BATCH_ORIG_BYTES=%%N"
     set "BATCH_NEW_BYTES=%%O"
 )
-endlocal & set "CUR_INDEX=%CUR_INDEX%" & set "PROCESSED_COUNT=%PROCESSED_COUNT%" & set "KEPT_COUNT=%KEPT_COUNT%" & set "FAILED_COUNT=%FAILED_COUNT%" & set "UNIQUE_OUT_COUNT=%UNIQUE_OUT_COUNT%" & set "DONE_BYTES=%DONE_BYTES%" & set "BATCH_ORIG_BYTES=%BATCH_ORIG_BYTES%" & set "BATCH_NEW_BYTES=%BATCH_NEW_BYTES%"
+endlocal & set "CUR_INDEX=%CUR_INDEX%" & set "PROCESSED_COUNT=%PROCESSED_COUNT%" & set "KEPT_COUNT=%KEPT_COUNT%" & set "FAILED_COUNT=%FAILED_COUNT%" & set "UNIQUE_OUT_COUNT=%UNIQUE_OUT_COUNT%" & set "DONE_BYTES=%DONE_BYTES%" & set "BATCH_ORIG_BYTES=%BATCH_ORIG_BYTES%" & set "BATCH_NEW_BYTES=%BATCH_NEW_BYTES%" & set "ENC_TOTAL_SEC=%ENC_TOTAL_SEC%" & set "ENC_ELAPSED_SEC=%ENC_ELAPSED_SEC%"
 exit /b 0
 
-:: Runs inside enabledelayedexpansion; reads fileName, CUR_INDEX, TOTAL_FILES, DONE_BYTES, TOTAL_BYTES, START_EPOCH
+:: Runs inside enabledelayedexpansion; reads fileName, CUR_INDEX, TOTAL_FILES, DONE_BYTES, TOTAL_BYTES, START_EPOCH, isVideo, origSize
 :PrintProgress
-set "PROG_STR=working..."
+set "SRC_CODEC="
+set "SRC_BPS="
+set "SRC_FMT_BPS="
+set "SRC_HEIGHT="
+set "SRC_DUR="
+if "!isVideo!"=="1" if defined FFPROBE_EXE (
+    set "curSection="
+    for /f "usebackq tokens=1,* delims==" %%A in (`"!FFPROBE_EXE!" -v error -select_streams v:0 -show_entries "stream=codec_name,bit_rate,height:format=duration,bit_rate" -of "default=nw=1" "!file!" 2^>nul`) do (
+        set "pk=%%A"
+        set "pv=%%B"
+        if /I "!pk!"=="codec_name" if not defined SRC_CODEC set "SRC_CODEC=!pv!"
+        if /I "!pk!"=="height" if not defined SRC_HEIGHT set "SRC_HEIGHT=!pv!"
+        if /I "!pk!"=="duration" if not defined SRC_DUR set "SRC_DUR=!pv!"
+        if /I "!pk!"=="bit_rate" (
+            if not defined SRC_BPS (set "SRC_BPS=!pv!") else (if not defined SRC_FMT_BPS set "SRC_FMT_BPS=!pv!")
+        )
+    )
+    if not defined SRC_BPS if defined SRC_FMT_BPS set "SRC_BPS=!SRC_FMT_BPS!"
+)
+
 set "PS_DONE=!DONE_BYTES!"
 set "PS_TOT=!TOTAL_BYTES!"
 set "PS_START=!START_EPOCH!"
+set "PS_FSIZE=!origSize!"
+set "PS_DUR=!SRC_DUR!"
+set "PS_BPS=!SRC_BPS!"
+set "PS_ET=!ENC_TOTAL_SEC!"
+set "PS_EE=!ENC_ELAPSED_SEC!"
+set "PS_DEFSPD=8"
+if "!video_engine!"=="libx265" set "PS_DEFSPD=3"
+if "!video_engine!"=="libx264" set "PS_DEFSPD=6"
 if not defined PS_DONE set "PS_DONE=0"
 if not defined PS_TOT set "PS_TOT=0"
 if not defined PS_START set "PS_START=0"
-for /f "usebackq delims=" %%P in (`powershell -NoProfile -Command "$d=[double]$env:PS_DONE; $t=[double]$env:PS_TOT; $now=[int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $el=[math]::Max(0, $now - [int64]$env:PS_START); $pct=0; if($t -gt 0){ $pct=[math]::Min(99,[math]::Round(($d*100.0)/$t)) }; $eta='estimating...'; if($d -gt 0 -and $el -ge 2){ $rem=[int64]($el * (($t-$d)/$d)); $eta=('~{0}m {1:00}s' -f [int][math]::Floor($rem/60), ($rem%%60)) }; ('{0}%% - Elapsed {1}m {2:00}s - ETA {3}' -f $pct, [int][math]::Floor($el/60), ($el%%60), $eta)" 2^>nul`) do (
-    set "PROG_STR=%%P"
+if not defined PS_FSIZE set "PS_FSIZE=0"
+if not defined PS_ET set "PS_ET=0"
+if not defined PS_EE set "PS_EE=0"
+set "PROG_HDR=Working..."
+set "PROG_INFO="
+set "PROG_EST="
+set "PROG_TITLE=working..."
+set "REM_FILES=0"
+set /a "REM_FILES=TOTAL_FILES - CUR_INDEX + 1"
+for /f "usebackq tokens=1,2,3,4 delims=|" %%P in (`powershell -NoProfile -Command "$d=[double]$env:PS_DONE; $t=[double]$env:PS_TOT; $now=[int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $el=[math]::Max(0, $now - [int64]$env:PS_START); $pct=0; if($t -gt 0){ $pct=[math]::Min(99,[math]::Round(($d*100.0)/$t)) }; function Fmt([int64]$s){ if($s -ge 3600){ '{0}h {1:00}m' -f [int][math]::Floor($s/3600), [int][math]::Floor(($s%%3600)/60) } elseif($s -ge 60){ '{0}m {1:00}s' -f [int][math]::Floor($s/60), ($s%%60) } else { '{0}s' -f $s } }; $allEta='estimating...'; if($d -gt 0 -and $el -ge 3){ $rem=[int64]($el * (($t-$d)/$d)); $allEta='~' + (Fmt $rem) }; $mb='{0:N1} MB' -f ([double]$env:PS_FSIZE/1MB); $info=$mb; $dur=0; $est=''; if([double]::TryParse($env:PS_DUR,[ref]$dur) -and $dur -gt 0){ $info += ' - Length: ' + (Fmt ([int64][math]::Round($dur))); $spd=[double]$env:PS_DEFSPD; $et=[double]$env:PS_ET; $ee=[double]$env:PS_EE; if($et -ge 30 -and $ee -ge 5){ $spd=$et/$ee }; if($spd -lt 0.5){ $spd=0.5 }; $fileSec=[int64][math]::Round($dur/$spd); $est='~' + (Fmt $fileSec) + (' (at ~{0:N1}x speed)' -f $spd) }; $bps=0; if([double]::TryParse($env:PS_BPS,[ref]$bps) -and $bps -gt 0){ $info += ' - ' + ([int][math]::Round($bps/1000)) + ' kbps' }; $hdr=('Done: {0}%% - All {1} left: {2} - Elapsed: {3}' -f $pct, $env:REM_FILES, $allEta, (Fmt $el)); $ttl='All left: ' + $allEta; '' + $hdr + [char]124 + $info + [char]124 + $est + [char]124 + $ttl" 2^>nul`) do (
+    set "PROG_HDR=%%P"
+    set "PROG_INFO=%%Q"
+    set "PROG_EST=%%R"
+    set "PROG_TITLE=%%S"
 )
-TITLE [!CUR_INDEX!/!TOTAL_FILES!] !PROG_STR! - !fileName!
+if defined SRC_CODEC if defined PROG_INFO set "PROG_INFO=!PROG_INFO! - !SRC_CODEC!"
+TITLE [!CUR_INDEX!/!TOTAL_FILES!] !PROG_TITLE! - !fileName!
 echo.
-echo [!CUR_INDEX!/!TOTAL_FILES!] !PROG_STR!
-echo   Processing: "!fileName!"
+echo --------------------------------------------------------
+echo [File !CUR_INDEX! of !TOTAL_FILES!]  !PROG_HDR!
+echo   File: "!fileName!"
+if defined PROG_INFO echo   Info: !PROG_INFO!
+if defined PROG_EST echo   Est. for THIS file: !PROG_EST!
+echo --------------------------------------------------------
 exit /b 0
 
-:: Runs inside enabledelayedexpansion; reads file, outdir, nameOnly, ext, origSize
+:: Runs inside enabledelayedexpansion; reads file, outdir, nameOnly, ext, origSize, SRC_CODEC, SRC_BPS, SRC_HEIGHT, SRC_DUR
 :CompressVideo
 set "tmpFile=!outdir!\.tmp_vid_!RANDOM!_!RANDOM!.mp4"
 set "useEngine=!video_engine!"
 set "useSpeed=!engine_speed_args!"
 
-:: Compute target bitrate with source-bitrate cap (uses ffprobe if available)
-set "targetKbps=!cfg_v_bitrate!"
-if defined FFPROBE_EXE (
-    set "srcBps="
-    for /f "usebackq delims=" %%B in (`"!FFPROBE_EXE!" -v error -select_streams v:0 -show_entries stream^=bit_rate -of default^=nw^=1:nk^=1 "!file!" 2^>nul`) do (
-        if not defined srcBps set "srcBps=%%B"
+:: Fast skip check (saves waiting 10+ min on videos that are already small & efficient)
+if "!cfg_skip_small!"=="1" call :CheckSkipSmallVideo
+if "!SKIP_THIS_VIDEO!"=="1" (
+    set "ORIG_BASE=!nameOnly!"
+    if "!cfg_replace_orig!"=="1" (
+        echo   Skipped ^(already small^) - saved you waiting!
+    ) else (
+        set "U_BASE=!nameOnly!"
+        set "U_EXT=!ext!"
+        call :GetUniqueName
+        copy /Y "!file!" "!outdir!\!UNIQUE_NAME!" >nul
+        if "!cfg_preserve_meta!"=="1" (
+            set "TS_DEST=!outdir!\!UNIQUE_NAME!"
+            call :ApplyTimestamps
+        )
+        echo   Skipped ^(already small^) - copied original.
     )
-    if defined srcBps (
-        set "PS_SB=!srcBps!"
-        set "PS_TB=!targetKbps!"
-        for /f "usebackq delims=" %%R in (`powershell -NoProfile -Command "$s=0; if([double]::TryParse($env:PS_SB,[ref]$s) -and $s -gt 0){ $t=[double]$env:PS_TB*1000; if($s -le $t){ $t=[math]::Max(350000,$s*0.75) }; [int][math]::Round($t/1000) } else { $env:PS_TB }" 2^>nul`) do set "targetKbps=%%R"
-    )
+    set "OUT_SIZE=!origSize!"
+    set /a KEPT_COUNT+=1
+    exit /b 0
 )
+
+:: Compute target bitrate with source-bitrate cap (reuses single ffprobe pass)
+set "targetKbps=!cfg_v_bitrate!"
+if defined SRC_BPS (
+    set "PS_SB=!SRC_BPS!"
+    set "PS_TB=!targetKbps!"
+    for /f "usebackq delims=" %%R in (`powershell -NoProfile -Command "$s=0; if([double]::TryParse($env:PS_SB,[ref]$s) -and $s -gt 0){ $t=[double]$env:PS_TB*1000; if($s -le $t){ $t=[math]::Max(350000,$s*0.75) }; [int][math]::Round($t/1000) } else { $env:PS_TB }" 2^>nul`) do set "targetKbps=%%R"
+)
+
+set "FILE_START_EPOCH=0"
+for /f "usebackq delims=" %%T in (`powershell -NoProfile -Command "[int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()" 2^>nul`) do set "FILE_START_EPOCH=%%T"
 
 :: IMPORTANT: Never wrap scaleArg in if (...) because parentheses inside if(gte(...)) break cmd.exe parsing!
 set "scaleArg="
@@ -967,11 +1057,49 @@ if not "!FF_RC!"=="0" (
     exit /b 1
 )
 
+:: Update measured encoding speed so future per-file ETAs reflect this PC
+set "PS_FS=!FILE_START_EPOCH!"
+set "PS_DUR=!SRC_DUR!"
+set "PS_ET=!ENC_TOTAL_SEC!"
+set "PS_EE=!ENC_ELAPSED_SEC!"
+if not defined PS_FS set "PS_FS=0"
+if not defined PS_ET set "PS_ET=0"
+if not defined PS_EE set "PS_EE=0"
+for /f "usebackq tokens=1,2,3 delims=|" %%T in (`powershell -NoProfile -Command "$now=[int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $fs=[int64]$env:PS_FS; $el=0; if($fs -gt 0){ $el=[math]::Max(1, $now - $fs) }; $d=0; [void][double]::TryParse($env:PS_DUR,[ref]$d); $dInt=[int64][math]::Round($d); $et=[int64]$env:PS_ET; $ee=[int64]$env:PS_EE; if($dInt -ge 15 -and $el -ge 2){ $et += $dInt; $ee += $el }; $fmt=''; if($el -ge 3600){ $fmt=('{0}h {1:00}m' -f [int][math]::Floor($el/3600), [int][math]::Floor(($el%%3600)/60)) } elseif($el -ge 60){ $fmt=('{0}m {1:00}s' -f [int][math]::Floor($el/60), ($el%%60)) } else { $fmt=('{0}s' -f $el) }; '' + $et + [char]124 + $ee + [char]124 + $fmt" 2^>nul`) do (
+    set "ENC_TOTAL_SEC=%%T"
+    set "ENC_ELAPSED_SEC=%%U"
+    echo   Time taken for this file: %%V
+)
+
 set "ORIG_BASE=!nameOnly!"
 set "F_BASE=!nameOnly!"
 set "F_OUT_EXT=.mp4"
 set "SKIP_SIZE_GUARD=0"
 call :FinalizeOutput
+exit /b 0
+
+:: Fast skip check for already-compressed / very low-bitrate modern video containers
+:CheckSkipSmallVideo
+set "SKIP_THIS_VIDEO=0"
+set "extOk=0"
+if /I "!ext!"==".mp4" set "extOk=1"
+if /I "!ext!"==".mkv" set "extOk=1"
+if /I "!ext!"==".mov" set "extOk=1"
+if /I "!ext!"==".m4v" set "extOk=1"
+if "!extOk!"=="0" exit /b 0
+if not defined SRC_BPS exit /b 0
+
+set "PS_CODEC=!SRC_CODEC!"
+set "PS_TARGET=!cfg_v_codec!"
+set "PS_BPS=!SRC_BPS!"
+set "PS_CFGBR=!cfg_v_bitrate!"
+set "PS_HT=!SRC_HEIGHT!"
+set "PS_MAXH=!cfg_v_maxres!"
+if not defined PS_HT set "PS_HT=0"
+if not defined PS_MAXH set "PS_MAXH=0"
+for /f "usebackq delims=" %%S in (`powershell -NoProfile -Command "$b=0; if(-not [double]::TryParse($env:PS_BPS,[ref]$b) -or $b -le 0){ '0'; exit }; $k=$b/1000.0; $cb=[double]$env:PS_CFGBR; $h=0; [void][int]::TryParse($env:PS_HT,[ref]$h); $mh=0; [void][int]::TryParse($env:PS_MAXH,[ref]$mh); if($mh -gt 0 -and $h -gt $mh){ '0'; exit }; $c=(''+$env:PS_CODEC).ToLower(); $t=(''+$env:PS_TARGET).ToLower(); if(($t -eq 'hevc' -and ($c -eq 'hevc' -or $c -eq 'h265') -and $k -le $cb) -or ($t -eq 'h264' -and $c -eq 'h264' -and $k -le $cb) -or ($k -le 900)){ '1' } else { '0' }" 2^>nul`) do (
+    set "SKIP_THIS_VIDEO=%%S"
+)
 exit /b 0
 
 :: Runs inside enabledelayedexpansion; reads file, outdir, nameOnly, ext, origSize
