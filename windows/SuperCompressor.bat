@@ -124,9 +124,11 @@ set "SC_RUNID=%RANDOM%_%RANDOM%"
 set "QUEUE_FILE=%TEMP%\sc_queue_%SC_RUNID%.txt"
 set "FIRST_DIR_FILE=%TEMP%\sc_firstdir_%SC_RUNID%.txt"
 set "LAST_DIR_FILE=%TEMP%\sc_lastdir_%SC_RUNID%.txt"
+set "PROBE_FILE=%TEMP%\sc_probe_%SC_RUNID%.txt"
 if exist "%QUEUE_FILE%" del /f /q "%QUEUE_FILE%" >nul 2>&1
 if exist "%FIRST_DIR_FILE%" del /f /q "%FIRST_DIR_FILE%" >nul 2>&1
 if exist "%LAST_DIR_FILE%" del /f /q "%LAST_DIR_FILE%" >nul 2>&1
+if exist "%PROBE_FILE%" del /f /q "%PROBE_FILE%" >nul 2>&1
 
 set "TOTAL_FILES=0"
 set "VIDEO_COUNT=0"
@@ -537,6 +539,7 @@ exit 0
 if exist "%QUEUE_FILE%" del /f /q "%QUEUE_FILE%" >nul 2>&1
 if exist "%FIRST_DIR_FILE%" del /f /q "%FIRST_DIR_FILE%" >nul 2>&1
 if exist "%LAST_DIR_FILE%" del /f /q "%LAST_DIR_FILE%" >nul 2>&1
+if exist "%PROBE_FILE%" del /f /q "%PROBE_FILE%" >nul 2>&1
 exit /b 0
 
 :OpenResultFolder
@@ -891,20 +894,7 @@ set "SRC_BPS="
 set "SRC_FMT_BPS="
 set "SRC_HEIGHT="
 set "SRC_DUR="
-if "!isVideo!"=="1" if defined FFPROBE_EXE (
-    set "curSection="
-    for /f "usebackq tokens=1,* delims==" %%A in (`"!FFPROBE_EXE!" -v error -select_streams v:0 -show_entries "stream=codec_name,bit_rate,height:format=duration,bit_rate" -of "default=nw=1" "!file!" 2^>nul`) do (
-        set "pk=%%A"
-        set "pv=%%B"
-        if /I "!pk!"=="codec_name" if not defined SRC_CODEC set "SRC_CODEC=!pv!"
-        if /I "!pk!"=="height" if not defined SRC_HEIGHT set "SRC_HEIGHT=!pv!"
-        if /I "!pk!"=="duration" if not defined SRC_DUR set "SRC_DUR=!pv!"
-        if /I "!pk!"=="bit_rate" (
-            if not defined SRC_BPS (set "SRC_BPS=!pv!") else (if not defined SRC_FMT_BPS set "SRC_FMT_BPS=!pv!")
-        )
-    )
-    if not defined SRC_BPS if defined SRC_FMT_BPS set "SRC_BPS=!SRC_FMT_BPS!"
-)
+if "!isVideo!"=="1" call :ProbeVideoInfo
 
 set "PS_DONE=!DONE_BYTES!"
 set "PS_TOT=!TOTAL_BYTES!"
@@ -914,7 +904,7 @@ set "PS_DUR=!SRC_DUR!"
 set "PS_BPS=!SRC_BPS!"
 set "PS_ET=!ENC_TOTAL_SEC!"
 set "PS_EE=!ENC_ELAPSED_SEC!"
-set "PS_DEFSPD=8"
+set "PS_DEFSPD=10"
 if "!video_engine!"=="libx265" set "PS_DEFSPD=3"
 if "!video_engine!"=="libx264" set "PS_DEFSPD=6"
 if not defined PS_DONE set "PS_DONE=0"
@@ -923,27 +913,79 @@ if not defined PS_START set "PS_START=0"
 if not defined PS_FSIZE set "PS_FSIZE=0"
 if not defined PS_ET set "PS_ET=0"
 if not defined PS_EE set "PS_EE=0"
-set "PROG_HDR=Working..."
-set "PROG_INFO="
-set "PROG_EST="
+set "PROG_PCT=0%"
+set "PROG_INFO=-"
+set "PROG_FILE_EST=-"
+set "PROG_ALL_EST=-"
 set "PROG_TITLE=working..."
+set "PROG_LEN=-"
 set "REM_FILES=0"
 set /a "REM_FILES=TOTAL_FILES - CUR_INDEX + 1"
-for /f "usebackq tokens=1,2,3,4 delims=|" %%P in (`powershell -NoProfile -Command "$d=[double]$env:PS_DONE; $t=[double]$env:PS_TOT; $now=[int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $el=[math]::Max(0, $now - [int64]$env:PS_START); $pct=0; if($t -gt 0){ $pct=[math]::Min(99,[math]::Round(($d*100.0)/$t)) }; function Fmt([int64]$s){ if($s -ge 3600){ '{0}h {1:00}m' -f [int][math]::Floor($s/3600), [int][math]::Floor(($s%%3600)/60) } elseif($s -ge 60){ '{0}m {1:00}s' -f [int][math]::Floor($s/60), ($s%%60) } else { '{0}s' -f $s } }; $allEta='estimating...'; if($d -gt 0 -and $el -ge 3){ $rem=[int64]($el * (($t-$d)/$d)); $allEta='~' + (Fmt $rem) }; $mb='{0:N1} MB' -f ([double]$env:PS_FSIZE/1MB); $info=$mb; $dur=0; $est=''; if([double]::TryParse($env:PS_DUR,[ref]$dur) -and $dur -gt 0){ $info += ' - Length: ' + (Fmt ([int64][math]::Round($dur))); $spd=[double]$env:PS_DEFSPD; $et=[double]$env:PS_ET; $ee=[double]$env:PS_EE; if($et -ge 30 -and $ee -ge 5){ $spd=$et/$ee }; if($spd -lt 0.5){ $spd=0.5 }; $fileSec=[int64][math]::Round($dur/$spd); $est='~' + (Fmt $fileSec) + (' (at ~{0:N1}x speed)' -f $spd) }; $bps=0; if([double]::TryParse($env:PS_BPS,[ref]$bps) -and $bps -gt 0){ $info += ' - ' + ([int][math]::Round($bps/1000)) + ' kbps' }; $hdr=('Done: {0}%% - All {1} left: {2} - Elapsed: {3}' -f $pct, $env:REM_FILES, $allEta, (Fmt $el)); $ttl='All left: ' + $allEta; '' + $hdr + [char]124 + $info + [char]124 + $est + [char]124 + $ttl" 2^>nul`) do (
-    set "PROG_HDR=%%P"
+for /f "usebackq tokens=1,2,3,4,5,6 delims=|" %%P in (`powershell -NoProfile -Command "$d=[double]$env:PS_DONE; $t=[double]$env:PS_TOT; $now=[int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $el=[math]::Max(0, $now - [int64]$env:PS_START); $pct=0; if($t -gt 0){ $pct=[math]::Min(99,[math]::Round(($d*100.0)/$t)) }; function Fmt([int64]$s){ if($s -ge 3600){ '{0}h {1:00}m' -f [int][math]::Floor($s/3600), [int][math]::Floor(($s%%3600)/60) } elseif($s -ge 60){ '{0}m {1:00}s' -f [int][math]::Floor($s/60), ($s%%60) } else { '{0}s' -f $s } }; $mb='{0:N1} MB' -f ([double]$env:PS_FSIZE/1MB); $info='Size: ' + $mb; $dur=0; $len='-'; $fileEst='-'; $bps=0; [void][double]::TryParse($env:PS_BPS,[ref]$bps); if([double]::TryParse($env:PS_DUR,[ref]$dur) -and $dur -gt 0){ $len=(Fmt ([int64][math]::Round($dur))); $info += '   Length: ' + $len; if($bps -le 0 -and [double]$env:PS_FSIZE -gt 0){ $bps=([double]$env:PS_FSIZE * 8.0) / $dur }; $spd=[double]$env:PS_DEFSPD; $et=[double]$env:PS_ET; $ee=[double]$env:PS_EE; if($et -ge 20 -and $ee -ge 3){ $spd=$et/$ee }; if($spd -lt 0.5){ $spd=0.5 }; $fileSec=[int64][math]::Round($dur/$spd); $fileEst='about ' + (Fmt $fileSec) }; if($bps -gt 0){ $info += '   Quality: ' + ([int][math]::Round($bps/1000)) + ' kbps' }; $allEst='calculating after first file...'; $ttl='calculating...'; if($d -gt 0 -and $el -ge 3){ $rem=[int64]($el * (($t-$d)/$d)); $allEst='about ' + (Fmt $rem); $ttl='All left: ~' + (Fmt $rem) }; $pStr=('{0}%%' -f $pct); $bpsOut='0'; if($bps -gt 0){ $bpsOut='' + [int64][math]::Round($bps) }; '' + $pStr + [char]124 + $info + [char]124 + $fileEst + [char]124 + $allEst + [char]124 + $ttl + [char]124 + $len + ';;' + $bpsOut" 2^>nul`) do (
+    set "PROG_PCT=%%P"
     set "PROG_INFO=%%Q"
-    set "PROG_EST=%%R"
-    set "PROG_TITLE=%%S"
+    set "PROG_FILE_EST=%%R"
+    set "PROG_ALL_EST=%%S"
+    set "PROG_TITLE=%%T"
+    set "PROG_TAIL=%%U"
 )
-if defined SRC_CODEC if defined PROG_INFO set "PROG_INFO=!PROG_INFO! - !SRC_CODEC!"
-TITLE [!CUR_INDEX!/!TOTAL_FILES!] !PROG_TITLE! - !fileName!
+if "!PROG_FILE_EST!"=="-" set "PROG_FILE_EST="
+if "!PROG_ALL_EST!"=="-" set "PROG_ALL_EST="
+set "PROG_LEN="
+if defined PROG_TAIL (
+    for /f "tokens=1,2 delims=;" %%X in ("!PROG_TAIL!") do (
+        if not "%%X"=="-" set "PROG_LEN=%%X"
+        if not defined SRC_BPS if not "%%Y"=="0" set "SRC_BPS=%%Y"
+    )
+)
+if defined SRC_CODEC if not "!PROG_INFO!"=="-" set "PROG_INFO=!PROG_INFO!   (!SRC_CODEC!)"
+if "!PROG_INFO!"=="-" set "PROG_INFO="
+TITLE [File !CUR_INDEX!/!TOTAL_FILES!] !PROG_TITLE! - !fileName!
 echo.
 echo --------------------------------------------------------
-echo [File !CUR_INDEX! of !TOTAL_FILES!]  !PROG_HDR!
-echo   File: "!fileName!"
-if defined PROG_INFO echo   Info: !PROG_INFO!
-if defined PROG_EST echo   Est. for THIS file: !PROG_EST!
+echo File !CUR_INDEX! of !TOTAL_FILES!   ^(!PROG_PCT! done^)
+echo   Name: "!fileName!"
+if defined PROG_INFO echo   !PROG_INFO!
+if defined PROG_FILE_EST echo   Time for this file: !PROG_FILE_EST!
+if defined PROG_ALL_EST echo   Time for all !REM_FILES! left: !PROG_ALL_EST!
 echo --------------------------------------------------------
+exit /b 0
+
+:: Reads video duration, bitrate, height, and codec without cmd.exe for /f quote-stripping bugs
+:ProbeVideoInfo
+if exist "%PROBE_FILE%" del /f /q "%PROBE_FILE%" >nul 2>&1
+if defined FFPROBE_EXE (
+    "!FFPROBE_EXE!" -v error -select_streams v:0 -show_entries stream=codec_name,bit_rate,height:format=duration,bit_rate -of default=nw=1 "!file!" > "%PROBE_FILE%" 2>nul
+)
+if exist "%PROBE_FILE%" (
+    for /f "usebackq tokens=1,* delims==" %%A in ("%PROBE_FILE%") do (
+        set "pk=%%A"
+        set "pv=%%B"
+        if /I "!pk!"=="codec_name" if not defined SRC_CODEC set "SRC_CODEC=!pv!"
+        if /I "!pk!"=="height" if not defined SRC_HEIGHT set "SRC_HEIGHT=!pv!"
+        if /I "!pk!"=="duration" if not defined SRC_DUR set "SRC_DUR=!pv!"
+        if /I "!pk!"=="bit_rate" (
+            if not defined SRC_BPS (set "SRC_BPS=!pv!") else (if not defined SRC_FMT_BPS set "SRC_FMT_BPS=!pv!")
+        )
+    )
+)
+if not defined SRC_BPS if defined SRC_FMT_BPS set "SRC_BPS=!SRC_FMT_BPS!"
+if /I "!SRC_BPS!"=="N/A" set "SRC_BPS="
+if /I "!SRC_DUR!"=="N/A" set "SRC_DUR="
+if /I "!SRC_CODEC!"=="N/A" set "SRC_CODEC="
+if /I "!SRC_HEIGHT!"=="N/A" set "SRC_HEIGHT="
+if defined SRC_DUR goto :ProbeDone
+
+:: Fallback: parse ffmpeg -i output if ffprobe.exe is missing or returned nothing
+"!FFMPEG_EXE!" -hide_banner -i "!file!" > "%PROBE_FILE%" 2>&1
+set "PS_PROBE=%PROBE_FILE%"
+for /f "usebackq tokens=1,2,3,4 delims=|" %%A in (`powershell -NoProfile -Command "$txt=''; try{ $txt=Get-Content -LiteralPath $env:PS_PROBE -Raw -Encoding UTF8 }catch{}; $dur='-'; $bps='-'; $cod='-'; $ht='-'; if($txt -match 'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)'){ $s=[int]$matches[1]*3600 + [int]$matches[2]*60 + [double]$matches[3]; $dur='' + $s }; if($txt -match 'bitrate:\s*(\d+)\s*kb/s'){ $bps='' + ([int64]$matches[1]*1000) }; if($txt -match 'Video:\s*([a-zA-Z0-9_]+)'){ $cod=$matches[1].ToLower() }; if($txt -match 'Video:.*?(\d{2,5})x(\d{2,5})'){ $ht=$matches[2] }; '' + $dur + [char]124 + $bps + [char]124 + $cod + [char]124 + $ht" 2^>nul`) do (
+    if not "%%A"=="-" set "SRC_DUR=%%A"
+    if not defined SRC_BPS if not "%%B"=="-" set "SRC_BPS=%%B"
+    if not defined SRC_CODEC if not "%%C"=="-" set "SRC_CODEC=%%C"
+    if not defined SRC_HEIGHT if not "%%D"=="-" set "SRC_HEIGHT=%%D"
+)
+:ProbeDone
 exit /b 0
 
 :: Runs inside enabledelayedexpansion; reads file, outdir, nameOnly, ext, origSize, SRC_CODEC, SRC_BPS, SRC_HEIGHT, SRC_DUR
@@ -952,12 +994,12 @@ set "tmpFile=!outdir!\.tmp_vid_!RANDOM!_!RANDOM!.mp4"
 set "useEngine=!video_engine!"
 set "useSpeed=!engine_speed_args!"
 
-:: Fast skip check (saves waiting 10+ min on videos that are already small & efficient)
+:: Fast skip check (stops wasting minutes on videos that are already small & efficient)
 if "!cfg_skip_small!"=="1" call :CheckSkipSmallVideo
 if "!SKIP_THIS_VIDEO!"=="1" (
     set "ORIG_BASE=!nameOnly!"
     if "!cfg_replace_orig!"=="1" (
-        echo   Skipped ^(already small^) - saved you waiting!
+        echo   Skipped instantly ^(already small - no need to compress^).
     ) else (
         set "U_BASE=!nameOnly!"
         set "U_EXT=!ext!"
@@ -967,12 +1009,13 @@ if "!SKIP_THIS_VIDEO!"=="1" (
             set "TS_DEST=!outdir!\!UNIQUE_NAME!"
             call :ApplyTimestamps
         )
-        echo   Skipped ^(already small^) - copied original.
+        echo   Skipped instantly ^(already small - copied original^).
     )
     set "OUT_SIZE=!origSize!"
     set /a KEPT_COUNT+=1
     exit /b 0
 )
+if defined PROG_LEN echo   ^(Compare "time=" below with video length: !PROG_LEN!^)
 
 :: Compute target bitrate with source-bitrate cap (reuses single ffprobe pass)
 set "targetKbps=!cfg_v_bitrate!"
@@ -1097,7 +1140,7 @@ set "PS_HT=!SRC_HEIGHT!"
 set "PS_MAXH=!cfg_v_maxres!"
 if not defined PS_HT set "PS_HT=0"
 if not defined PS_MAXH set "PS_MAXH=0"
-for /f "usebackq delims=" %%S in (`powershell -NoProfile -Command "$b=0; if(-not [double]::TryParse($env:PS_BPS,[ref]$b) -or $b -le 0){ '0'; exit }; $k=$b/1000.0; $cb=[double]$env:PS_CFGBR; $h=0; [void][int]::TryParse($env:PS_HT,[ref]$h); $mh=0; [void][int]::TryParse($env:PS_MAXH,[ref]$mh); if($mh -gt 0 -and $h -gt $mh){ '0'; exit }; $c=(''+$env:PS_CODEC).ToLower(); $t=(''+$env:PS_TARGET).ToLower(); if(($t -eq 'hevc' -and ($c -eq 'hevc' -or $c -eq 'h265') -and $k -le $cb) -or ($t -eq 'h264' -and $c -eq 'h264' -and $k -le $cb) -or ($k -le 900)){ '1' } else { '0' }" 2^>nul`) do (
+for /f "usebackq delims=" %%S in (`powershell -NoProfile -Command "$b=0; if(-not [double]::TryParse($env:PS_BPS,[ref]$b) -or $b -le 0){ '0'; exit }; $k=$b/1000.0; $cb=[double]$env:PS_CFGBR; $h=0; [void][int]::TryParse($env:PS_HT,[ref]$h); $mh=0; [void][int]::TryParse($env:PS_MAXH,[ref]$mh); if($mh -gt 0 -and $h -gt $mh){ '0'; exit }; $c=(''+$env:PS_CODEC).ToLower(); $t=(''+$env:PS_TARGET).ToLower(); if(($t -eq 'hevc' -and ($c -eq 'hevc' -or $c -eq 'h265') -and $k -le $cb) -or ($t -eq 'h264' -and $c -eq 'h264' -and $k -le $cb) -or ($k -le 1000)){ '1' } else { '0' }" 2^>nul`) do (
     set "SKIP_THIS_VIDEO=%%S"
 )
 exit /b 0
