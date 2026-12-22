@@ -525,6 +525,7 @@ public class MainActivity extends Activity {
     private static final Set<String> activeJobItemKeys = new HashSet<>();
     private static final ArrayList<String> sessionErrorItems = new ArrayList<>();
     private static final ArrayList<String> sessionAlreadyConvertedNames = new ArrayList<>();
+    private static final ArrayList<ProcessedRecord> sessionSkippedOriginalRecords = new ArrayList<>();
     private static int sessionBatchesCompleted = 0;
     private static double encTotalSec = 0.0;
     private static double encElapsedSec = 0.0;
@@ -4912,6 +4913,7 @@ public class MainActivity extends Activity {
                 sessionBatchesCompleted = 0;
                 sessionErrorItems.clear();
                 sessionAlreadyConvertedNames.clear();
+                sessionSkippedOriginalRecords.clear();
                 activeJobItemKeys.clear();
                 for (MediaItem item : job.items) {
                     activeJobItemKeys.addAll(buildMediaItemKeys(item));
@@ -5139,6 +5141,7 @@ public class MainActivity extends Activity {
             final ArrayList<ProcessedRecord> createdRecords = new ArrayList<>();
             final ArrayList<String> errorItems = new ArrayList<>();
             final ArrayList<String> alreadyConvertedNames = new ArrayList<>();
+            final ArrayList<ProcessedRecord> skippedOriginalRecords = new ArrayList<>();
             Set<String> destinationPaths = new LinkedHashSet<>();
             long totalOriginalBytes = 0;
             long totalOutputBytes = 0;
@@ -5210,9 +5213,16 @@ public class MainActivity extends Activity {
                 // Quick path / filename / same-location history check BEFORE copying or probing!
                 long quickSize = queryMediaItemSize(item);
                 String origUriStr = item.uri != null ? item.uri.toString() : "";
-                if (isPreviouslyConvertedForDestination(resolvedOrigPath, origUriStr, origName, quickSize, item.mediaType, outDir, saveBaseDir, convertedIndex)) {
+                boolean isOutputItself = isAlreadyOutputFile(resolvedOrigPath, origName, quickSize, item.mediaType, saveBaseDir, convertedIndex);
+                ConvertedMatch quickMatch = isOutputItself ? null : findConvertedOutputMatch(resolvedOrigPath, origUriStr, origName, quickSize, outDir, convertedIndex);
+                if (isOutputItself || quickMatch != null) {
                     alreadyConvertedCount++;
-                    alreadyConvertedNames.add(origName);
+                    if (quickMatch != null) {
+                        alreadyConvertedNames.add(origName + " → " + quickMatch.newName);
+                        addSkippedOriginalRecordIfAbsent(skippedOriginalRecords, item, origName, resolvedOrigPath, quickSize, quickMatch);
+                    } else {
+                        alreadyConvertedNames.add(origName);
+                    }
                     currentFileStageHolder[0] = "Already converted — skipped (" + origName + ")";
                     completedWeightHolder[0] += thisWeight;
                     completedFilesHolder[0] = currentFileNum;
@@ -5273,9 +5283,16 @@ public class MainActivity extends Activity {
                         origLastModifiedMs = probe.creationTimeMs;
                     }
                     // ALWAYS exclude previously converted videos (even if Check toggle is OFF)
-                    if (probe.hasConvertedTag || isPreviouslyConvertedForDestination(resolvedOrigPath, origUriStr, origName, originalSize, item.mediaType, outDir, saveBaseDir, convertedIndex)) {
+                    boolean vidIsOutput = probe.hasConvertedTag || isAlreadyOutputFile(resolvedOrigPath, origName, originalSize, item.mediaType, saveBaseDir, convertedIndex);
+                    ConvertedMatch vidMatch = vidIsOutput ? null : findConvertedOutputMatch(resolvedOrigPath, origUriStr, origName, originalSize, outDir, convertedIndex);
+                    if (vidIsOutput || vidMatch != null) {
                         alreadyConvertedCount++;
-                        alreadyConvertedNames.add(origName);
+                        if (vidMatch != null) {
+                            alreadyConvertedNames.add(origName + " → " + vidMatch.newName);
+                            addSkippedOriginalRecordIfAbsent(skippedOriginalRecords, item, origName, resolvedOrigPath, originalSize, vidMatch);
+                        } else {
+                            alreadyConvertedNames.add(origName);
+                        }
                         currentFileStageHolder[0] = "Already converted — skipped (" + origName + ")";
                         if (deleteTempInputAfter && inputFile != null) inputFile.delete();
                         completedWeightHolder[0] += thisWeight;
@@ -5288,9 +5305,16 @@ public class MainActivity extends Activity {
                     if (origLastModifiedMs <= 0 && inputFile != null) {
                         origLastModifiedMs = extractExifTimestampMs(inputFile);
                     }
-                    if (isPreviouslyConvertedForDestination(resolvedOrigPath, origUriStr, origName, originalSize, item.mediaType, outDir, saveBaseDir, convertedIndex)) {
+                    boolean imgIsOutput = isAlreadyOutputFile(resolvedOrigPath, origName, originalSize, item.mediaType, saveBaseDir, convertedIndex);
+                    ConvertedMatch imgMatch = imgIsOutput ? null : findConvertedOutputMatch(resolvedOrigPath, origUriStr, origName, originalSize, outDir, convertedIndex);
+                    if (imgIsOutput || imgMatch != null) {
                         alreadyConvertedCount++;
-                        alreadyConvertedNames.add(origName);
+                        if (imgMatch != null) {
+                            alreadyConvertedNames.add(origName + " → " + imgMatch.newName);
+                            addSkippedOriginalRecordIfAbsent(skippedOriginalRecords, item, origName, resolvedOrigPath, originalSize, imgMatch);
+                        } else {
+                            alreadyConvertedNames.add(origName);
+                        }
                         currentFileStageHolder[0] = "Already converted — skipped (" + origName + ")";
                         if (deleteTempInputAfter && inputFile != null) inputFile.delete();
                         completedWeightHolder[0] += thisWeight;
@@ -5581,10 +5605,25 @@ public class MainActivity extends Activity {
                 int completedCount;
                 ArrayList<String> allSessionErrors;
                 ArrayList<String> allAlreadyConverted;
+                ArrayList<ProcessedRecord> allSkippedOriginals;
                 final boolean wasStopped = sessionWasStopped || isStopRequested;
                 synchronized (queueLock) {
                     sessionErrorItems.addAll(errorItems);
                     sessionAlreadyConvertedNames.addAll(alreadyConvertedNames);
+                    for (ProcessedRecord sr : skippedOriginalRecords) {
+                        boolean dup = false;
+                        for (ProcessedRecord existing : sessionSkippedOriginalRecords) {
+                            if (sr.origPath != null && !sr.origPath.isEmpty() && sr.origPath.equalsIgnoreCase(existing.origPath)) {
+                                dup = true;
+                                break;
+                            }
+                            if (sr.origUri != null && !sr.origUri.isEmpty() && sr.origUri.equalsIgnoreCase(existing.origUri)) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) sessionSkippedOriginalRecords.add(sr);
+                    }
                     sessionBatchesCompleted++;
                     completedCount = sessionBatchesCompleted;
                     activeJobItemKeys.clear();
@@ -5602,12 +5641,15 @@ public class MainActivity extends Activity {
                         sessionErrorItems.clear();
                         allAlreadyConverted = new ArrayList<>(sessionAlreadyConvertedNames);
                         sessionAlreadyConvertedNames.clear();
+                        allSkippedOriginals = new ArrayList<>(sessionSkippedOriginalRecords);
+                        sessionSkippedOriginalRecords.clear();
                     } else {
                         for (MediaItem ni : nextJob.items) {
                             activeJobItemKeys.addAll(buildMediaItemKeys(ni));
                         }
                         allSessionErrors = new ArrayList<>();
                         allAlreadyConverted = new ArrayList<>();
+                        allSkippedOriginals = new ArrayList<>();
                     }
                 }
 
@@ -5644,7 +5686,13 @@ public class MainActivity extends Activity {
 
                 final int totalAlreadyShown = Math.max(finalAlready, allAlreadyConverted.size());
                 if (!wasStopped && createdRecords.isEmpty() && totalAlreadyShown > 0 && allSessionErrors.isEmpty()) {
-                    Toast.makeText(ui, "Already converted — skipped " + totalAlreadyShown + " file(s).", Toast.LENGTH_LONG).show();
+                    Toast.makeText(
+                            ui,
+                            allSkippedOriginals.isEmpty()
+                                    ? "Already converted — skipped " + totalAlreadyShown + " file(s)."
+                                    : "Already converted — skipped " + totalAlreadyShown + " file(s). You can move originals to Recycle Bin.",
+                            Toast.LENGTH_LONG
+                    ).show();
                 }
 
                 Runnable renderDone = () -> ui.showCompletionScreen(
@@ -5664,7 +5712,8 @@ public class MainActivity extends Activity {
                         completedCount,
                         allSessionErrors,
                         allAlreadyConverted,
-                        wasStopped
+                        wasStopped,
+                        allSkippedOriginals
                 );
 
                 // If Android 11+ MediaStore URIs needed system Trash confirmation, launch it automatically now
@@ -5744,6 +5793,34 @@ public class MainActivity extends Activity {
             List<String> alreadyConvertedNames,
             boolean wasStopped
     ) {
+        showCompletionScreen(
+                records, totalAttempted, totalOrigBytes, totalOutBytes, targetOpenDir,
+                hadError, finishOnDone, autoTrashedCount, alreadyConvertedCount, okSkippedCount,
+                brokenCount, suspectCount, truncatedCount, sessionBatchesCount, errorItems,
+                alreadyConvertedNames, wasStopped, new ArrayList<>()
+        );
+    }
+
+    private void showCompletionScreen(
+            List<ProcessedRecord> records,
+            int totalAttempted,
+            long totalOrigBytes,
+            long totalOutBytes,
+            File targetOpenDir,
+            boolean hadError,
+            boolean finishOnDone,
+            int autoTrashedCount,
+            int alreadyConvertedCount,
+            int okSkippedCount,
+            int brokenCount,
+            int suspectCount,
+            int truncatedCount,
+            int sessionBatchesCount,
+            List<String> errorItems,
+            List<String> alreadyConvertedNames,
+            boolean wasStopped,
+            List<ProcessedRecord> skippedOriginalRecords
+    ) {
         Runnable onDone = finishOnDone ? this::finish : this::buildLauncherMenu;
         String screenHeading = wasStopped
                 ? "Compression Stopped"
@@ -5760,6 +5837,16 @@ public class MainActivity extends Activity {
             else if (r != null && r.origDeleted) deletedOrigCount++;
             if (isNewRecordExisting(r) && canMoveToOriginalFolder(r) && !r.movedToOriginal) movableNewCount++;
             else if (r != null && r.movedToOriginal) movedNewCount++;
+        }
+
+        int existingSkippedOrigCount = 0;
+        int deletedSkippedOrigCount = 0;
+        if (skippedOriginalRecords != null) {
+            for (ProcessedRecord sr : skippedOriginalRecords) {
+                if (sr == null) continue;
+                if (isOriginalRecordExisting(sr) && isNewRecordExisting(sr)) existingSkippedOrigCount++;
+                else if (sr.origDeleted) deletedSkippedOrigCount++;
+            }
         }
 
         long diffBytes = totalOrigBytes - totalOutBytes;
@@ -5842,60 +5929,136 @@ public class MainActivity extends Activity {
                 records, totalAttempted, totalOrigBytes, totalOutBytes, targetOpenDir,
                 hadError, finishOnDone, autoTrashedCount,
                 alreadyConvertedCount, okSkippedCount, brokenCount, suspectCount, truncatedCount,
-                sessionBatchesCount, errorItems, alreadyConvertedNames, wasStopped
+                sessionBatchesCount, errorItems, alreadyConvertedNames, wasStopped, skippedOriginalRecords
         );
 
-        String deleteBtnLabel;
-        if (existingOrigCount > 0) {
-            deleteBtnLabel = "Move Originals to Recycle Bin (" + existingOrigCount + ")";
-        } else if (deletedOrigCount > 0) {
-            deleteBtnLabel = "Originals Moved to Recycle Bin ✓";
-        } else {
-            deleteBtnLabel = "No Originals to Move";
-        }
-        Button deleteOrigBtn = createStyledButton(deleteBtnLabel, BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
-        deleteOrigBtn.setEnabled(existingOrigCount > 0);
-        deleteOrigBtn.setOnClickListener(v -> {
-            List<ProcessedRecord> existingList = new ArrayList<>();
-            for (ProcessedRecord r : records) {
-                if (isOriginalRecordExisting(r)) existingList.add(r);
-            }
-            if (existingList.isEmpty()) return;
-            new AlertDialog.Builder(this)
-                    .setTitle("Move Originals to Recycle Bin")
-                    .setMessage("Move " + existingList.size() + " original file(s) to the Recycle Bin? They will be kept for 30 days before permanent removal.")
-                    .setPositiveButton("Move to Bin", (d, w) -> deleteOriginalRecordsWithFallback(existingList, refreshThisCompletion))
-                    .setNegativeButton("Keep", null)
-                    .show();
-        });
-        content.addView(deleteOrigBtn, createButtonLayoutParams());
+        LinearLayout skipCard = null;
+        if (alreadyConvertedNames != null && !alreadyConvertedNames.isEmpty()) {
+            skipCard = new LinearLayout(this);
+            skipCard.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable skBg = new GradientDrawable();
+            skBg.setCornerRadius(dp(12));
+            skBg.setColor(0xFFEFF6FF);
+            skBg.setStroke(dp(1), 0xFF93C5FD);
+            skipCard.setBackground(skBg);
+            skipCard.setPadding(dp(14), dp(14), dp(14), dp(14));
 
-        String moveBtnLabel;
-        if (movableNewCount > 0) {
-            moveBtnLabel = "Move New to Original Location & Replace (" + movableNewCount + ")";
-        } else if (movedNewCount > 0) {
-            moveBtnLabel = "Moved to Original Location ✓";
-        } else {
-            moveBtnLabel = "Move to Original Location (No Folder Path)";
-        }
-        Button moveReplaceBtn = createStyledButton(moveBtnLabel, BTN_ADV_PURPLE, BTN_ADV_PURPLE_PRESSED, Color.WHITE);
-        moveReplaceBtn.setEnabled(movableNewCount > 0);
-        moveReplaceBtn.setOnClickListener(v -> {
-            List<ProcessedRecord> movableList = new ArrayList<>();
-            for (ProcessedRecord r : records) {
-                if (isNewRecordExisting(r) && canMoveToOriginalFolder(r) && !r.movedToOriginal) {
-                    movableList.add(r);
-                }
+            TextView skHeader = new TextView(this);
+            skHeader.setText("Already Converted — Skipped (" + alreadyConvertedNames.size() + ")");
+            skHeader.setTextColor(0xFF1E3A8A);
+            skHeader.setTypeface(null, Typeface.BOLD);
+            skHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            skipCard.addView(skHeader);
+
+            StringBuilder skSb = new StringBuilder();
+            for (int sIdx = 0; sIdx < alreadyConvertedNames.size(); sIdx++) {
+                if (sIdx > 0) skSb.append("\n");
+                skSb.append("• ").append(alreadyConvertedNames.get(sIdx));
             }
-            if (movableList.isEmpty()) return;
-            new AlertDialog.Builder(this)
-                    .setTitle("Move & Replace Originals")
-                    .setMessage("Move " + movableList.size() + " new compressed file(s) to their original folder(s) and move the originals to the 30-day Recycle Bin?")
-                    .setPositiveButton("Move & Replace", (d, w) -> moveNewRecordsToOriginalAndReplace(movableList, refreshThisCompletion))
-                    .setNegativeButton("Cancel", null)
-                    .show();
-        });
-        content.addView(moveReplaceBtn, createButtonLayoutParams());
+            TextView skBody = new TextView(this);
+            skBody.setText(skSb.toString());
+            skBody.setTextColor(0xFF1E40AF);
+            skBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            skBody.setSingleLine(false);
+            skBody.setTextIsSelectable(true);
+            skBody.setPadding(0, dp(6), 0, 0);
+            skipCard.addView(skBody);
+
+            if (existingSkippedOrigCount > 0 || deletedSkippedOrigCount > 0) {
+                TextView skOfferNote = new TextView(this);
+                skOfferNote.setText(existingSkippedOrigCount > 0
+                        ? "Converted copies are available. You can safely move the skipped original file(s) to the 30-day Recycle Bin."
+                        : "Skipped original file(s) moved to the 30-day Recycle Bin. Converted copies are kept.");
+                skOfferNote.setTextColor(0xFF1E3A8A);
+                skOfferNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                skOfferNote.setPadding(0, dp(8), 0, dp(4));
+                skipCard.addView(skOfferNote);
+
+                String skipDelLabel = existingSkippedOrigCount > 0
+                        ? "Move Skipped Originals to Recycle Bin (" + existingSkippedOrigCount + ")"
+                        : "Skipped Originals Moved to Recycle Bin ✓";
+                Button deleteSkippedBtn = createStyledButton(skipDelLabel, BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
+                deleteSkippedBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                deleteSkippedBtn.setEnabled(existingSkippedOrigCount > 0);
+                deleteSkippedBtn.setOnClickListener(v -> {
+                    List<ProcessedRecord> deletableSkipped = new ArrayList<>();
+                    if (skippedOriginalRecords != null) {
+                        for (ProcessedRecord sr : skippedOriginalRecords) {
+                            if (sr != null && isOriginalRecordExisting(sr) && isNewRecordExisting(sr)) {
+                                deletableSkipped.add(sr);
+                            }
+                        }
+                    }
+                    if (deletableSkipped.isEmpty()) return;
+                    new AlertDialog.Builder(this)
+                            .setTitle("Delete Skipped Originals")
+                            .setMessage("Move " + deletableSkipped.size() + " skipped original file(s) to the Recycle Bin? Their converted files are already saved and will be kept.")
+                            .setPositiveButton("Move to Bin", (d, w) -> deleteOriginalRecordsWithFallback(deletableSkipped, refreshThisCompletion))
+                            .setNegativeButton("Keep", null)
+                            .show();
+                });
+                skipCard.addView(deleteSkippedBtn, createMatchWrapParams(dp(4)));
+            }
+        }
+
+        boolean showSkipCardAboveActions = skipCard != null && records.isEmpty() && (existingSkippedOrigCount > 0 || deletedSkippedOrigCount > 0);
+        if (showSkipCardAboveActions) {
+            content.addView(skipCard, createMatchWrapParams(dp(12)));
+        }
+
+        if (!(records.isEmpty() && (existingSkippedOrigCount > 0 || deletedSkippedOrigCount > 0))) {
+            String deleteBtnLabel;
+            if (existingOrigCount > 0) {
+                deleteBtnLabel = "Move Originals to Recycle Bin (" + existingOrigCount + ")";
+            } else if (deletedOrigCount > 0) {
+                deleteBtnLabel = "Originals Moved to Recycle Bin ✓";
+            } else {
+                deleteBtnLabel = "No Originals to Move";
+            }
+            Button deleteOrigBtn = createStyledButton(deleteBtnLabel, BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
+            deleteOrigBtn.setEnabled(existingOrigCount > 0);
+            deleteOrigBtn.setOnClickListener(v -> {
+                List<ProcessedRecord> existingList = new ArrayList<>();
+                for (ProcessedRecord r : records) {
+                    if (isOriginalRecordExisting(r)) existingList.add(r);
+                }
+                if (existingList.isEmpty()) return;
+                new AlertDialog.Builder(this)
+                        .setTitle("Move Originals to Recycle Bin")
+                        .setMessage("Move " + existingList.size() + " original file(s) to the Recycle Bin? They will be kept for 30 days before permanent removal.")
+                        .setPositiveButton("Move to Bin", (d, w) -> deleteOriginalRecordsWithFallback(existingList, refreshThisCompletion))
+                        .setNegativeButton("Keep", null)
+                        .show();
+            });
+            content.addView(deleteOrigBtn, createButtonLayoutParams());
+
+            String moveBtnLabel;
+            if (movableNewCount > 0) {
+                moveBtnLabel = "Move New to Original Location & Replace (" + movableNewCount + ")";
+            } else if (movedNewCount > 0) {
+                moveBtnLabel = "Moved to Original Location ✓";
+            } else {
+                moveBtnLabel = "Move to Original Location (No Folder Path)";
+            }
+            Button moveReplaceBtn = createStyledButton(moveBtnLabel, BTN_ADV_PURPLE, BTN_ADV_PURPLE_PRESSED, Color.WHITE);
+            moveReplaceBtn.setEnabled(movableNewCount > 0);
+            moveReplaceBtn.setOnClickListener(v -> {
+                List<ProcessedRecord> movableList = new ArrayList<>();
+                for (ProcessedRecord r : records) {
+                    if (isNewRecordExisting(r) && canMoveToOriginalFolder(r) && !r.movedToOriginal) {
+                        movableList.add(r);
+                    }
+                }
+                if (movableList.isEmpty()) return;
+                new AlertDialog.Builder(this)
+                        .setTitle("Move & Replace Originals")
+                        .setMessage("Move " + movableList.size() + " new compressed file(s) to their original folder(s) and move the originals to the 30-day Recycle Bin?")
+                        .setPositiveButton("Move & Replace", (d, w) -> moveNewRecordsToOriginalAndReplace(movableList, refreshThisCompletion))
+                        .setNegativeButton("Cancel", null)
+                        .show();
+            });
+            content.addView(moveReplaceBtn, createButtonLayoutParams());
+        }
 
         // Neat 2-column row for secondary folder / history actions
         LinearLayout quickRow = new LinearLayout(this);
@@ -5953,37 +6116,7 @@ public class MainActivity extends Activity {
             content.addView(errCard, createMatchWrapParams(dp(16)));
         }
 
-        if (alreadyConvertedNames != null && !alreadyConvertedNames.isEmpty()) {
-            LinearLayout skipCard = new LinearLayout(this);
-            skipCard.setOrientation(LinearLayout.VERTICAL);
-            GradientDrawable skBg = new GradientDrawable();
-            skBg.setCornerRadius(dp(12));
-            skBg.setColor(0xFFEFF6FF);
-            skBg.setStroke(dp(1), 0xFF93C5FD);
-            skipCard.setBackground(skBg);
-            skipCard.setPadding(dp(14), dp(14), dp(14), dp(14));
-
-            TextView skHeader = new TextView(this);
-            skHeader.setText("Already Converted — Skipped (" + alreadyConvertedNames.size() + ")");
-            skHeader.setTextColor(0xFF1E3A8A);
-            skHeader.setTypeface(null, Typeface.BOLD);
-            skHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-            skipCard.addView(skHeader);
-
-            StringBuilder skSb = new StringBuilder();
-            for (int sIdx = 0; sIdx < alreadyConvertedNames.size(); sIdx++) {
-                if (sIdx > 0) skSb.append("\n");
-                skSb.append("• ").append(alreadyConvertedNames.get(sIdx));
-            }
-            TextView skBody = new TextView(this);
-            skBody.setText(skSb.toString());
-            skBody.setTextColor(0xFF1E40AF);
-            skBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            skBody.setSingleLine(false);
-            skBody.setTextIsSelectable(true);
-            skBody.setPadding(0, dp(6), 0, 0);
-            skipCard.addView(skBody);
-
+        if (skipCard != null && !showSkipCardAboveActions) {
             content.addView(skipCard, createMatchWrapParams(dp(16)));
         }
 
@@ -6144,9 +6277,23 @@ public class MainActivity extends Activity {
         return finalOut;
     }
 
+    private static class ConvertedMatch {
+        final String itemId;
+        final String newPath;
+        final String newName;
+        final long newSize;
+
+        ConvertedMatch(String itemId, String newPath, String newName, long newSize) {
+            this.itemId = itemId;
+            this.newPath = newPath;
+            this.newName = newName;
+            this.newSize = newSize;
+        }
+    }
+
     private static class ConvertedHistoryIndex {
         final Set<String> outputKeys = new HashSet<>();
-        final Set<String> sourceToDestKeys = new HashSet<>();
+        final Map<String, ConvertedMatch> sourceToDestMatches = new HashMap<>();
     }
 
     private static String normalizeDirKey(String path) {
@@ -6187,30 +6334,42 @@ public class MainActivity extends Activity {
                 long origSize = obj.optLong("origSize", 0L);
                 if (origSize <= 0) continue;
 
+                String itemId = obj.optString("itemId", "");
+                String nn = obj.optString("newName", newFile.getName());
+                if (nn == null || nn.isEmpty()) nn = newFile.getName();
+                ConvertedMatch match = new ConvertedMatch(itemId, np, nn, newFile.length());
+
                 String op = obj.optString("origPath", "");
                 if (!op.isEmpty()) {
-                    index.sourceToDestKeys.add("p:" + op.trim().replace('\\', '/').toLowerCase(Locale.US) + "|" + origSize + "|" + destDirKey);
+                    String pk = "p:" + op.trim().replace('\\', '/').toLowerCase(Locale.US) + "|" + origSize + "|" + destDirKey;
+                    if (!index.sourceToDestMatches.containsKey(pk)) {
+                        index.sourceToDestMatches.put(pk, match);
+                    }
                 }
                 String ou = obj.optString("origUri", "");
                 if (!ou.isEmpty()) {
-                    index.sourceToDestKeys.add("u:" + ou.trim().toLowerCase(Locale.US) + "|" + origSize + "|" + destDirKey);
+                    String uk = "u:" + ou.trim().toLowerCase(Locale.US) + "|" + origSize + "|" + destDirKey;
+                    if (!index.sourceToDestMatches.containsKey(uk)) {
+                        index.sourceToDestMatches.put(uk, match);
+                    }
                 }
                 String on = obj.optString("origName", "");
                 if (!on.isEmpty()) {
-                    index.sourceToDestKeys.add("n:" + on.trim().toLowerCase(Locale.US) + "|" + origSize + "|" + destDirKey);
+                    String nk = "n:" + on.trim().toLowerCase(Locale.US) + "|" + origSize + "|" + destDirKey;
+                    if (!index.sourceToDestMatches.containsKey(nk)) {
+                        index.sourceToDestMatches.put(nk, match);
+                    }
                 }
             }
         }
         return index;
     }
 
-    private boolean isPreviouslyConvertedForDestination(
+    private boolean isAlreadyOutputFile(
             String path,
-            String uriStr,
             String fileName,
             long fileSize,
             MediaType mediaType,
-            File outDir,
             File saveBaseDir,
             ConvertedHistoryIndex index
     ) {
@@ -6233,24 +6392,81 @@ public class MainActivity extends Activity {
                 return true;
             }
         }
-        if (fileSize > 0 && outDir != null && index != null && !index.sourceToDestKeys.isEmpty()) {
-            String destDirKey = normalizeDirKey(outDir.getAbsolutePath());
-            if (!destDirKey.isEmpty()) {
-                if (path != null && !path.isEmpty()) {
-                    String pk = "p:" + path.trim().replace('\\', '/').toLowerCase(Locale.US) + "|" + fileSize + "|" + destDirKey;
-                    if (index.sourceToDestKeys.contains(pk)) return true;
-                }
-                if (uriStr != null && !uriStr.isEmpty()) {
-                    String uk = "u:" + uriStr.trim().toLowerCase(Locale.US) + "|" + fileSize + "|" + destDirKey;
-                    if (index.sourceToDestKeys.contains(uk)) return true;
-                }
-                if (fileName != null && !fileName.isEmpty()) {
-                    String nk = "n:" + fileName.trim().toLowerCase(Locale.US) + "|" + fileSize + "|" + destDirKey;
-                    if (index.sourceToDestKeys.contains(nk)) return true;
-                }
+        return false;
+    }
+
+    private ConvertedMatch findConvertedOutputMatch(
+            String path,
+            String uriStr,
+            String fileName,
+            long fileSize,
+            File outDir,
+            ConvertedHistoryIndex index
+    ) {
+        if (fileSize <= 0 || outDir == null || index == null || index.sourceToDestMatches.isEmpty()) {
+            return null;
+        }
+        String destDirKey = normalizeDirKey(outDir.getAbsolutePath());
+        if (destDirKey.isEmpty()) return null;
+
+        ConvertedMatch match = null;
+        if (path != null && !path.isEmpty()) {
+            String pk = "p:" + path.trim().replace('\\', '/').toLowerCase(Locale.US) + "|" + fileSize + "|" + destDirKey;
+            match = index.sourceToDestMatches.get(pk);
+        }
+        if (match == null && uriStr != null && !uriStr.isEmpty()) {
+            String uk = "u:" + uriStr.trim().toLowerCase(Locale.US) + "|" + fileSize + "|" + destDirKey;
+            match = index.sourceToDestMatches.get(uk);
+        }
+        if (match == null && fileName != null && !fileName.isEmpty()) {
+            String nk = "n:" + fileName.trim().toLowerCase(Locale.US) + "|" + fileSize + "|" + destDirKey;
+            match = index.sourceToDestMatches.get(nk);
+        }
+        if (match != null) {
+            File outF = new File(match.newPath);
+            if (!outF.exists() || outF.length() <= 0) {
+                return null;
             }
         }
-        return false;
+        return match;
+    }
+
+    private void addSkippedOriginalRecordIfAbsent(
+            List<ProcessedRecord> target,
+            MediaItem item,
+            String origName,
+            String resolvedOrigPath,
+            long fileSize,
+            ConvertedMatch match
+    ) {
+        if (target == null || match == null || match.newPath == null || match.newPath.isEmpty()) return;
+        File newFile = new File(match.newPath);
+        if (!newFile.exists() || newFile.length() <= 0) return;
+
+        String op = resolvedOrigPath != null ? resolvedOrigPath.trim() : "";
+        String ou = (item != null && item.uri != null) ? item.uri.toString().trim() : "";
+        if (!op.isEmpty() && op.equalsIgnoreCase(match.newPath.trim())) return;
+        if (op.isEmpty() && ou.isEmpty()) return;
+
+        for (ProcessedRecord existing : target) {
+            if (!op.isEmpty() && op.equalsIgnoreCase(existing.origPath)) return;
+            if (!ou.isEmpty() && ou.equalsIgnoreCase(existing.origUri)) return;
+        }
+
+        ProcessedRecord rec = new ProcessedRecord();
+        rec.itemId = (match.itemId != null && !match.itemId.isEmpty())
+                ? match.itemId
+                : ("skipped_" + System.currentTimeMillis() + "_" + Math.abs((op + "|" + ou + "|" + origName).hashCode()));
+        rec.origName = origName;
+        rec.origPath = op;
+        rec.origUri = ou;
+        rec.origSize = fileSize;
+        rec.origDeleted = false;
+        rec.newName = (match.newName != null && !match.newName.isEmpty()) ? match.newName : newFile.getName();
+        rec.newPath = match.newPath;
+        rec.newSize = newFile.length();
+        rec.movedToOriginal = false;
+        target.add(rec);
     }
 
     private VideoProbeInfo probeVideoFromSaf(Context ctx, Uri safUri, long fileSize) {
