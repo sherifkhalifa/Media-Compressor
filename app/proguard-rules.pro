@@ -10,5 +10,8 @@
 -keep class com.arthenica.smartexception.** { *; }
 -dontwarn com.arthenica.smartexception.**
 
-# Preserve MainActivity
+# Preserve app components
 -keep class com.media.compressor.MainActivity { *; }
+-keep class com.media.compressor.ShareActivity { *; }
+-keep class com.media.compressor.CompressionService { *; }
+

@@ -29,13 +29,17 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.StrictMode;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.Editable;
+import android.text.SpannableString;
+import android.text.Spanned;
 import android.text.TextWatcher;
+import android.text.style.ForegroundColorSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -70,8 +74,11 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.attribute.FileTime;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -84,6 +91,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -99,6 +107,9 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_SINGLE_FOLDER_SAF = 202;
     private static final int REQ_EXPORT_BACKUP = 301;
     private static final int REQ_IMPORT_BACKUP = 302;
+
+    public static final String EXTRA_FROM_SHARE_TRAMPOLINE = "extra_from_share_trampoline";
+    public static final String EXTRA_OPEN_PROGRESS = "extra_open_progress";
 
     private static final int NOTIFY_ID = 1;
     private static final String CHANNEL_ID = "CompressorChannel";
@@ -477,6 +488,7 @@ public class MainActivity extends Activity {
         boolean hasVideo = false;
         boolean hasAudio = false;
         boolean hasConvertedTag = false;
+        long creationTimeMs = 0;
         boolean probeFailed = false;
         String probeError = "";
     }
@@ -493,9 +505,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private NotificationManager notificationManager;
-    private Notification.Builder notificationBuilder;
-
     private ProgressBar progressFileBar;
     private ProgressBar progressTotalBar;
     private TextView progressFileTitleView;
@@ -508,16 +517,30 @@ public class MainActivity extends Activity {
     private View activeProgressScreenView;
     private Boolean lumaFilterAvailable = null;
 
-    private final Object queueLock = new Object();
-    private final ArrayDeque<CompressionJob> jobQueue = new ArrayDeque<>();
-    private final Set<String> activeJobItemKeys = new HashSet<>();
-    private final ArrayList<String> sessionErrorItems = new ArrayList<>();
-    private int sessionBatchesCompleted = 0;
-    private double encTotalSec = 0.0;
-    private double encElapsedSec = 0.0;
+    private static final Object queueLock = new Object();
+    private static final ArrayDeque<CompressionJob> jobQueue = new ArrayDeque<>();
+    private static final Set<String> activeJobItemKeys = new HashSet<>();
+    private static final ArrayList<String> sessionErrorItems = new ArrayList<>();
+    private static int sessionBatchesCompleted = 0;
+    private static double encTotalSec = 0.0;
+    private static double encElapsedSec = 0.0;
+
+    private static volatile boolean isProcessing = false;
+    private static WeakReference<MainActivity> currentActivityRef = new WeakReference<>(null);
+    private static volatile String activePresetName = "";
+    private static volatile int activeTotalFiles = 0;
+    private static volatile int activeCompletedFiles = 0;
+    private static volatile String activeFileTitle = "Preparing...";
+    private static volatile String activeFileInfo = "";
+    private static volatile String activeFileEta = "";
+    private static volatile String activeFileStage = "Starting...";
+    private static volatile int activeFilePermille = 0;
+    private static volatile boolean activeFileIndet = false;
+    private static volatile int activeTotalPermille = 0;
+    private static volatile int activeTotalPct = 0;
+    private static volatile String activeTotalEtaText = "";
 
     private Preset activePreset;
-    private boolean isProcessing = false;
     private List<ProcessedRecord> pendingTrashRecords;
     private Runnable pendingTrashCompleteCallback;
 
@@ -526,6 +549,7 @@ public class MainActivity extends Activity {
     private boolean isOnSettingsScreen = false;
 
     private Button permissionButton;
+    private Button settingsBackgroundBtn;
     private TextView statusText;
     private TextView activeConfigText;
     private TextView mainSaveFolderLabel;
@@ -534,6 +558,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        currentActivityRef = new WeakReference<>(this);
 
         StrictMode.VmPolicy.Builder builder = new StrictMode.VmPolicy.Builder();
         StrictMode.setVmPolicy(builder.build());
@@ -556,12 +581,18 @@ public class MainActivity extends Activity {
             return;
         }
 
+        if (isProcessing) {
+            returnToActiveProgressScreen();
+            return;
+        }
+
         buildLauncherMenu();
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        currentActivityRef = new WeakReference<>(this);
         setIntent(intent);
         if (intent == null) return;
         String action = intent.getAction();
@@ -571,7 +602,22 @@ public class MainActivity extends Activity {
                 return;
             }
             handleShareIntent(intent);
+            return;
         }
+        if (isProcessing || intent.getBooleanExtra(EXTRA_OPEN_PROGRESS, false)) {
+            if (isProcessing) {
+                returnToActiveProgressScreen();
+            }
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        MainActivity ref = currentActivityRef.get();
+        if (ref == this) {
+            currentActivityRef = new WeakReference<>(null);
+        }
+        super.onDestroy();
     }
 
     @Override
@@ -586,6 +632,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        currentActivityRef = new WeakReference<>(this);
+        if (isOnSettingsScreen && settingsBackgroundBtn != null) {
+            updateBackgroundButtonState(settingsBackgroundBtn);
+        }
         if (isOnLauncherScreen) {
             if (permissionButton != null) {
                 boolean granted = hasStoragePermission();
@@ -787,11 +837,41 @@ public class MainActivity extends Activity {
         int pad = dp(20);
         root.setPadding(pad, dp(16), pad, dp(24));
 
+        // Neat app icon + title header
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER);
+        headerRow.setPadding(0, dp(2), 0, dp(8));
+
+        android.widget.ImageView appIconView = new android.widget.ImageView(this);
+        appIconView.setImageResource(R.drawable.ic_launcher);
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        iconLp.rightMargin = dp(10);
+        headerRow.addView(appIconView, iconLp);
+
+        TextView appTitleView = new TextView(this);
+        appTitleView.setText("Super Compressor");
+        appTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21);
+        appTitleView.setTypeface(Typeface.DEFAULT_BOLD);
+        headerRow.addView(appTitleView);
+        root.addView(headerRow, createMatchWrapParams(dp(6)));
+
+        LinearLayout summaryCard = new LinearLayout(this);
+        summaryCard.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable sumBg = new GradientDrawable();
+        sumBg.setColor(0xFFF8FAFC);
+        sumBg.setCornerRadius(dp(12));
+        sumBg.setStroke(dp(1), 0xFFCBD5E1);
+        summaryCard.setBackground(sumBg);
+        summaryCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+
         activeConfigText = new TextView(this);
-        activeConfigText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        activeConfigText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        activeConfigText.setTextColor(0xFF1E293B);
         activeConfigText.setGravity(Gravity.CENTER);
-        activeConfigText.setPadding(0, dp(4), 0, dp(14));
-        root.addView(activeConfigText);
+        activeConfigText.setSingleLine(false);
+        summaryCard.addView(activeConfigText);
+        root.addView(summaryCard, createMatchWrapParams(dp(12)));
         updateMainConfigSummary();
 
         // Prominent Auto-start on Share toggle card directly on main screen
@@ -3113,6 +3193,20 @@ public class MainActivity extends Activity {
 
         content.addView(folderOptsCard, createMatchWrapParams(dp(14)));
 
+        // Background execution permission button (requested by user)
+        content.addView(makeSectionTitle("Background"));
+
+        settingsBackgroundBtn = createStyledButton("Allow Running in Background", BTN_PRIMARY_BLUE, BTN_PRIMARY_BLUE_PRESSED, Color.WHITE);
+        updateBackgroundButtonState(settingsBackgroundBtn);
+        settingsBackgroundBtn.setOnClickListener(v -> {
+            if (isIgnoringBatteryOptimizationsCompat()) {
+                Toast.makeText(this, "Already allowed to run in background.", Toast.LENGTH_SHORT).show();
+            } else {
+                requestAllowBackgroundRun();
+            }
+        });
+        content.addView(settingsBackgroundBtn, createButtonLayoutParams());
+
         // 4. Backup & Restore
         content.addView(makeSectionTitle("Backup & Restore"));
 
@@ -3490,14 +3584,123 @@ public class MainActivity extends Activity {
     }
 
     private void returnToActiveProgressScreen() {
-        if (isProcessing && activeProgressScreenView != null) {
-            isOnLauncherScreen = false;
-            setTitle("Compressing Media");
-            currentBackAction = () -> Toast.makeText(this, "Compression in progress. Please wait...", Toast.LENGTH_SHORT).show();
-            setContentView(activeProgressScreenView);
-            refreshQueueBanner();
-        } else if (!isProcessing) {
+        if (isProcessing) {
+            if (activeProgressScreenView == null) {
+                showCompressionProgressScreen(
+                        activePresetName != null && !activePresetName.isEmpty() ? activePresetName : (activePreset != null ? activePreset.name : ""),
+                        Math.max(1, activeTotalFiles)
+                );
+                applyActiveProgressSnapshotToViews();
+            } else {
+                isOnLauncherScreen = false;
+                isOnSettingsScreen = false;
+                setTitle("Compressing Media");
+                currentBackAction = () -> Toast.makeText(this, "Compression in progress. Please wait...", Toast.LENGTH_SHORT).show();
+                setContentView(activeProgressScreenView);
+                applyActiveProgressSnapshotToViews();
+                refreshQueueBanner();
+            }
+        } else {
             finish();
+        }
+    }
+
+    private void applyActiveProgressSnapshotToViews() {
+        if (progressFileTitleView != null) {
+            progressFileTitleView.setText(activeFileTitle);
+        }
+        if (progressFileInfoView != null) {
+            progressFileInfoView.setText(activeFileInfo);
+            progressFileInfoView.setVisibility(activeFileInfo.isEmpty() ? View.GONE : View.VISIBLE);
+        }
+        if (progressFileEtaView != null) {
+            progressFileEtaView.setText(activeFileEta);
+            progressFileEtaView.setVisibility(activeFileEta.isEmpty() ? View.GONE : View.VISIBLE);
+        }
+        if (progressFileStageView != null) {
+            progressFileStageView.setText(activeFileStage);
+        }
+        if (progressFileBar != null) {
+            progressFileBar.setIndeterminate(activeFileIndet);
+            if (!activeFileIndet) {
+                progressFileBar.setProgress(activeFilePermille);
+            }
+        }
+        if (progressTotalLabelView != null && activeTotalFiles > 0) {
+            progressTotalLabelView.setText("Total Progress: " + activeTotalPct + "%  (" + activeCompletedFiles + " / " + activeTotalFiles + " files)");
+        }
+        if (progressTotalBar != null) {
+            progressTotalBar.setProgress(activeTotalPermille);
+        }
+        if (progressEtaView != null && !activeTotalEtaText.isEmpty()) {
+            progressEtaView.setText(activeTotalEtaText);
+        }
+    }
+
+    private boolean isIgnoringBatteryOptimizationsCompat() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+            }
+        } catch (Throwable ignored) {
+        }
+        return true;
+    }
+
+    private void requestAllowBackgroundRun() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                i.setData(Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            }
+        } catch (Throwable ignored) {
+            Toast.makeText(this, "Could not open battery optimization settings.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void updateBackgroundButtonState(Button btn) {
+        if (btn == null) return;
+        boolean allowed = isIgnoringBatteryOptimizationsCompat();
+        if (allowed) {
+            String base = "Allow Running in Background  ";
+            String tick = "✓";
+            SpannableString ss = new SpannableString(base + tick);
+            ss.setSpan(new ForegroundColorSpan(0xFF16A34A), base.length(), base.length() + tick.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            btn.setText(ss);
+            btn.setTextColor(0xFF475569);
+            btn.setAllCaps(false);
+            btn.setElevation(0);
+
+            GradientDrawable activeBg = new GradientDrawable();
+            activeBg.setColor(0xFFE2E8F0);
+            activeBg.setCornerRadius(dp(12));
+            activeBg.setStroke(dp(1), 0xFFCBD5E1);
+            btn.setBackground(activeBg);
+        } else {
+            btn.setText("Allow Running in Background");
+            btn.setTextColor(Color.WHITE);
+            btn.setAllCaps(false);
+            btn.setElevation(dp(2));
+
+            GradientDrawable normalBg = new GradientDrawable();
+            normalBg.setColor(BTN_PRIMARY_BLUE);
+            normalBg.setCornerRadius(dp(12));
+            GradientDrawable pressedBg = new GradientDrawable();
+            pressedBg.setColor(BTN_PRIMARY_BLUE_PRESSED);
+            pressedBg.setCornerRadius(dp(12));
+            StateListDrawable states = new StateListDrawable();
+            states.addState(new int[]{android.R.attr.state_pressed}, pressedBg);
+            states.addState(new int[]{}, normalBg);
+            btn.setBackground(states);
         }
     }
 
@@ -4097,10 +4300,11 @@ public class MainActivity extends Activity {
             if (resultCode == RESULT_OK && pendingTrashRecords != null) {
                 Set<String> deletedIds = new HashSet<>();
                 for (ProcessedRecord r : pendingTrashRecords) {
+                    r.origDeleted = true;
                     deletedIds.add(r.itemId);
                 }
                 markHistoryOriginalsDeleted(deletedIds);
-                Toast.makeText(this, "Original file(s) moved to trash.", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "Original file(s) moved to Trash.", Toast.LENGTH_SHORT).show();
             }
             Runnable cb = pendingTrashCompleteCallback;
             pendingTrashRecords = null;
@@ -4539,27 +4743,31 @@ public class MainActivity extends Activity {
         final File saveBaseDir = job.saveBaseDir != null ? job.saveBaseDir : ensureSaveBaseDir();
         final int totalFiles = items.size();
 
-        showCompressionProgressScreen(preset.name, totalFiles);
+        final Context appCtx = getApplicationContext();
+        activePresetName = preset.name != null ? preset.name : "";
+        activeTotalFiles = totalFiles;
+        activeCompletedFiles = 0;
+        activeFileTitle = "Preparing file 1 of " + totalFiles + "...";
+        activeFileInfo = "";
+        activeFileEta = "";
+        activeFileStage = "Starting...";
+        activeFilePermille = 0;
+        activeFileIndet = false;
+        activeTotalPermille = 0;
+        activeTotalPct = 0;
+        activeTotalEtaText = "Elapsed: 0s  •  Time for all " + totalFiles + " left: calculating...";
 
-        notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID,
-                    "Compression Progress",
-                    NotificationManager.IMPORTANCE_LOW
-            );
-            notificationManager.createNotificationChannel(channel);
-            notificationBuilder = new Notification.Builder(this, CHANNEL_ID);
-        } else {
-            notificationBuilder = new Notification.Builder(this);
+        if (!isFinishing() && !isDestroyed()) {
+            showCompressionProgressScreen(preset.name, totalFiles);
         }
 
-        notificationBuilder.setContentTitle("Super Compressor")
-                .setContentText("Preparing " + totalFiles + " file(s)...")
-                .setSmallIcon(android.R.drawable.ic_menu_camera)
-                .setOngoing(true)
-                .setProgress(1000, 0, false);
-        notificationManager.notify(NOTIFY_ID, notificationBuilder.build());
+        CompressionService.startOrUpdate(
+                appCtx,
+                "Super Compressor",
+                "Preparing " + totalFiles + " file(s)...",
+                0,
+                true
+        );
 
         final long batchStartMs = System.currentTimeMillis();
         final double[] maxTotalFractionSeen = new double[]{0.0};
@@ -4576,10 +4784,11 @@ public class MainActivity extends Activity {
         final double[] completedWeightHolder = new double[]{0.0};
         final double[] currentWeightHolder = new double[]{1.0};
         final long[] lastUiPushMs = new long[]{0L};
+        final long[] lastNotifPushMs = new long[]{0L};
 
         final Handler uiHandler = new Handler(Looper.getMainLooper());
         final Runnable pushUiSnapshot = () -> {
-            if (!isProcessing || isFinishing() || isDestroyed()) return;
+            if (!isProcessing) return;
             double totalFrac = (completedWeightHolder[0] + currentFileFracHolder[0] * currentWeightHolder[0]) / totalWeightHolder[0];
             if (totalFrac < maxTotalFractionSeen[0]) {
                 totalFrac = maxTotalFractionSeen[0];
@@ -4616,55 +4825,75 @@ public class MainActivity extends Activity {
                 }
             }
 
-            if (progressFileTitleView != null) {
-                progressFileTitleView.setText(currentFileTitleHolder[0]);
-            }
-            if (progressFileInfoView != null) {
-                progressFileInfoView.setText(currentFileInfoHolder[0]);
-                progressFileInfoView.setVisibility(currentFileInfoHolder[0].isEmpty() ? View.GONE : View.VISIBLE);
-            }
-            if (progressFileEtaView != null) {
-                progressFileEtaView.setText(fileEtaDisplay);
-                progressFileEtaView.setVisibility(fileEtaDisplay.isEmpty() ? View.GONE : View.VISIBLE);
-            }
-            if (progressFileStageView != null) {
-                progressFileStageView.setText(currentFileStageHolder[0]);
-            }
-            if (progressFileBar != null) {
-                progressFileBar.setIndeterminate(currentFileIndetHolder[0]);
-                if (!currentFileIndetHolder[0]) {
-                    progressFileBar.setProgress(filePermille);
-                }
-            }
-            if (progressTotalLabelView != null) {
-                progressTotalLabelView.setText("Total Progress: " + totalPct + "%  (" + completedFilesHolder[0] + " / " + totalFiles + " files)");
-            }
-            if (progressTotalBar != null) {
-                progressTotalBar.setProgress(totalPermille);
-            }
-            if (progressEtaView != null) {
-                progressEtaView.setText("Elapsed: " + formatDurationShort(elapsedMs) + "  •  " + allEtaPart);
-            }
-            refreshQueueBanner();
+            String totalEtaLine = "Elapsed: " + formatDurationShort(elapsedMs) + "  •  " + allEtaPart;
 
-            if (notificationManager != null && notificationBuilder != null) {
+            activeCompletedFiles = completedFilesHolder[0];
+            activeFileTitle = currentFileTitleHolder[0];
+            activeFileInfo = currentFileInfoHolder[0];
+            activeFileEta = fileEtaDisplay;
+            activeFileStage = currentFileStageHolder[0];
+            activeFilePermille = filePermille;
+            activeFileIndet = currentFileIndetHolder[0];
+            activeTotalPermille = totalPermille;
+            activeTotalPct = totalPct;
+            activeTotalEtaText = totalEtaLine;
+
+            MainActivity ui = currentActivityRef.get();
+            if (ui != null && !ui.isFinishing() && !ui.isDestroyed()) {
+                if (ui.progressFileTitleView != null) {
+                    ui.progressFileTitleView.setText(currentFileTitleHolder[0]);
+                }
+                if (ui.progressFileInfoView != null) {
+                    ui.progressFileInfoView.setText(currentFileInfoHolder[0]);
+                    ui.progressFileInfoView.setVisibility(currentFileInfoHolder[0].isEmpty() ? View.GONE : View.VISIBLE);
+                }
+                if (ui.progressFileEtaView != null) {
+                    ui.progressFileEtaView.setText(fileEtaDisplay);
+                    ui.progressFileEtaView.setVisibility(fileEtaDisplay.isEmpty() ? View.GONE : View.VISIBLE);
+                }
+                if (ui.progressFileStageView != null) {
+                    ui.progressFileStageView.setText(currentFileStageHolder[0]);
+                }
+                if (ui.progressFileBar != null) {
+                    ui.progressFileBar.setIndeterminate(currentFileIndetHolder[0]);
+                    if (!currentFileIndetHolder[0]) {
+                        ui.progressFileBar.setProgress(filePermille);
+                    }
+                }
+                if (ui.progressTotalLabelView != null) {
+                    ui.progressTotalLabelView.setText("Total Progress: " + totalPct + "%  (" + completedFilesHolder[0] + " / " + totalFiles + " files)");
+                }
+                if (ui.progressTotalBar != null) {
+                    ui.progressTotalBar.setProgress(totalPermille);
+                }
+                if (ui.progressEtaView != null) {
+                    ui.progressEtaView.setText(totalEtaLine);
+                }
+                ui.refreshQueueBanner();
+            }
+
+            long nowMs = System.currentTimeMillis();
+            if (nowMs - lastNotifPushMs[0] >= 500 || totalPermille >= 1000) {
+                lastNotifPushMs[0] = nowMs;
                 int qCount;
                 synchronized (queueLock) {
                     qCount = jobQueue.size();
                 }
                 String qSuffix = qCount > 0 ? " (+" + qCount + " queued)" : "";
-                notificationBuilder
-                        .setContentTitle("Super Compressor (" + totalPct + "%)" + qSuffix)
-                        .setContentText(currentFileStageHolder[0] + " • " + allEtaPart)
-                        .setProgress(1000, totalPermille, false);
-                notificationManager.notify(NOTIFY_ID, notificationBuilder.build());
+                CompressionService.startOrUpdate(
+                        appCtx,
+                        "Super Compressor (" + totalPct + "%)" + qSuffix,
+                        currentFileStageHolder[0] + " • " + allEtaPart,
+                        totalPermille,
+                        false
+                );
             }
         };
 
         final Runnable etaTicker = new Runnable() {
             @Override
             public void run() {
-                if (!isProcessing || isFinishing() || isDestroyed()) return;
+                if (!isProcessing) return;
                 pushUiSnapshot.run();
                 uiHandler.postDelayed(this, 1000L);
             }
@@ -4780,6 +5009,9 @@ public class MainActivity extends Activity {
                 VideoProbeInfo probe = null;
                 if (item.mediaType == MediaType.VIDEO) {
                     probe = probeVideo(inputFile, originalSize);
+                    if (origLastModifiedMs <= 0 && probe != null && probe.creationTimeMs > 0) {
+                        origLastModifiedMs = probe.creationTimeMs;
+                    }
                     // ALWAYS exclude previously converted videos (even if Check toggle is OFF)
                     if (probe.hasConvertedTag || isPreviouslyConvertedFast(resolvedOrigPath, origName, originalSize, item.mediaType, saveBaseDir, previouslyConvertedKeySet)) {
                         alreadyConvertedCount++;
@@ -4792,6 +5024,9 @@ public class MainActivity extends Activity {
                         continue;
                     }
                 } else {
+                    if (origLastModifiedMs <= 0) {
+                        origLastModifiedMs = extractExifTimestampMs(inputFile);
+                    }
                     if (isPreviouslyConvertedFast(resolvedOrigPath, origName, originalSize, item.mediaType, saveBaseDir, previouslyConvertedKeySet)) {
                         alreadyConvertedCount++;
                         currentFileStageHolder[0] = "Skipped (already converted earlier)";
@@ -4939,7 +5174,7 @@ public class MainActivity extends Activity {
                     if (preserveMeta && origLastModifiedMs > 0) {
                         applyFileTimestamp(outFile, origLastModifiedMs);
                     }
-                    MediaScannerConnection.scanFile(this, new String[]{outFile.getAbsolutePath()}, null, null);
+                    MediaScannerConnection.scanFile(appCtx, new String[]{outFile.getAbsolutePath()}, null, null);
                     long outputBytes = outFile.length();
                     ProcessedRecord rec = new ProcessedRecord();
                     rec.itemId = batchId + "_" + createdRecords.size();
@@ -5012,19 +5247,39 @@ public class MainActivity extends Activity {
             }
 
             int autoTrashed = 0;
+            final ArrayList<Uri> pendingAutoMediaUris = new ArrayList<>();
+            final ArrayList<ProcessedRecord> pendingAutoMediaRecords = new ArrayList<>();
             if (deleteOriginalsToBin && !createdRecords.isEmpty()) {
                 Set<String> movedIds = new HashSet<>();
                 synchronized (recycleLock) {
                     JSONArray binArr = loadRecycleBinArray();
                     int seq = 0;
                     for (ProcessedRecord rec : createdRecords) {
-                        if (rec.origPath == null || rec.origPath.isEmpty()) continue;
-                        File origF = new File(rec.origPath);
-                        if (!origF.exists()) continue;
-                        if (rec.newPath != null && origF.getAbsolutePath().equalsIgnoreCase(rec.newPath)) {
-                            continue;
+                        boolean moved = false;
+                        if (rec.origPath != null && !rec.origPath.isEmpty()) {
+                            File origF = new File(rec.origPath);
+                            if (origF.exists()
+                                    && (rec.newPath == null || !origF.getAbsolutePath().equalsIgnoreCase(rec.newPath))) {
+                                if (moveLocalFileToRecycleBin(origF, origF.getAbsolutePath(), rec.origName, true, rec.itemId, binArr, seq++)) {
+                                    moved = true;
+                                }
+                            }
                         }
-                        if (moveLocalFileToRecycleBin(origF, origF.getAbsolutePath(), rec.origName, true, rec.itemId, binArr, seq++)) {
+                        if (!moved && rec.origUri != null && !rec.origUri.isEmpty()) {
+                            try {
+                                Uri u = Uri.parse(rec.origUri);
+                                if ("media".equals(u.getAuthority()) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                    pendingAutoMediaUris.add(u);
+                                    pendingAutoMediaRecords.add(rec);
+                                } else {
+                                    if (DocumentsContract.deleteDocument(appCtx.getContentResolver(), u)) {
+                                        moved = true;
+                                    }
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        if (moved) {
                             rec.origDeleted = true;
                             movedIds.add(rec.itemId);
                         }
@@ -5049,7 +5304,7 @@ public class MainActivity extends Activity {
             final int finalSuspect = suspectCount;
             final int finalTruncated = truncatedCount;
 
-            runOnUiThread(() -> {
+            uiHandler.post(() -> {
                 uiHandler.removeCallbacks(etaTicker);
                 CompressionJob nextJob;
                 int completedCount;
@@ -5062,7 +5317,10 @@ public class MainActivity extends Activity {
                     nextJob = jobQueue.pollFirst();
                     if (nextJob == null) {
                         isProcessing = false;
-                        activeProgressScreenView = null;
+                        MainActivity live = currentActivityRef.get();
+                        if (live != null) {
+                            live.activeProgressScreenView = null;
+                        }
                         allSessionErrors = new ArrayList<>(sessionErrorItems);
                         sessionErrorItems.clear();
                     } else {
@@ -5073,31 +5331,38 @@ public class MainActivity extends Activity {
                     }
                 }
 
+                MainActivity ui = currentActivityRef.get();
                 if (nextJob != null) {
-                    Toast.makeText(
-                            this,
-                            "Batch done! Starting next queued batch (" + nextJob.items.size() + " file(s))...",
-                            Toast.LENGTH_SHORT
-                    ).show();
-                    runCompressionJob(nextJob);
-                    return;
-                }
-
-                if (notificationManager != null) {
-                    notificationManager.cancel(NOTIFY_ID);
-                }
-
-                if (createdRecords.isEmpty() && finalAlready == 0 && finalOkSkipped == 0 && finalBroken == 0 && finalSuspect == 0 && finalTruncated == 0 && allSessionErrors.isEmpty()) {
-                    Toast.makeText(this, "No files succeeded. Check error_log.txt", Toast.LENGTH_LONG).show();
-                    if (finishAfter) {
-                        finish();
+                    if (ui != null && !ui.isFinishing() && !ui.isDestroyed()) {
+                        Toast.makeText(
+                                ui,
+                                "Batch done! Starting next queued batch (" + nextJob.items.size() + " file(s))...",
+                                Toast.LENGTH_SHORT
+                        ).show();
+                        ui.runCompressionJob(nextJob);
                     } else {
-                        buildLauncherMenu();
+                        runCompressionJob(nextJob);
                     }
                     return;
                 }
 
-                showCompletionScreen(
+                CompressionService.stop(appCtx);
+
+                if (ui == null || ui.isFinishing() || ui.isDestroyed()) {
+                    return;
+                }
+
+                if (createdRecords.isEmpty() && finalAlready == 0 && finalOkSkipped == 0 && finalBroken == 0 && finalSuspect == 0 && finalTruncated == 0 && allSessionErrors.isEmpty()) {
+                    Toast.makeText(ui, "No files succeeded. Check error_log.txt", Toast.LENGTH_LONG).show();
+                    if (finishAfter) {
+                        ui.finish();
+                    } else {
+                        ui.buildLauncherMenu();
+                    }
+                    return;
+                }
+
+                Runnable renderDone = () -> ui.showCompletionScreen(
                         createdRecords,
                         totalFiles,
                         finalOrigBytes,
@@ -5114,6 +5379,22 @@ public class MainActivity extends Activity {
                         completedCount,
                         allSessionErrors
                 );
+
+                // If Android 11+ MediaStore URIs needed system Trash confirmation, launch it automatically now
+                if (!pendingAutoMediaUris.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try {
+                        ui.pendingTrashRecords = pendingAutoMediaRecords;
+                        ui.pendingTrashCompleteCallback = renderDone;
+                        PendingIntent trashIntent = MediaStore.createTrashRequest(ui.getContentResolver(), pendingAutoMediaUris, true);
+                        ui.startIntentSenderForResult(trashIntent.getIntentSender(), REQ_TRASH, null, 0, 0, 0);
+                        return;
+                    } catch (Exception ignored) {
+                        ui.pendingTrashRecords = null;
+                        ui.pendingTrashCompleteCallback = null;
+                    }
+                }
+
+                renderDone.run();
             });
         }).start();
     }
@@ -5153,6 +5434,17 @@ public class MainActivity extends Activity {
         LinearLayout content = new LinearLayout(this);
         LinearLayout screen = createSubScreenBase("Compression Complete", onDone, content);
 
+        int existingOrigCount = 0;
+        int deletedOrigCount = 0;
+        int movableNewCount = 0;
+        int movedNewCount = 0;
+        for (ProcessedRecord r : records) {
+            if (isOriginalRecordExisting(r)) existingOrigCount++;
+            else if (r != null && r.origDeleted) deletedOrigCount++;
+            if (isNewRecordExisting(r) && canMoveToOriginalFolder(r) && !r.movedToOriginal) movableNewCount++;
+            else if (r != null && r.movedToOriginal) movedNewCount++;
+        }
+
         long diffBytes = totalOrigBytes - totalOutBytes;
         int savedPct = totalOrigBytes > 0
                 ? (int) Math.round((diffBytes * 100.0) / totalOrigBytes)
@@ -5162,9 +5454,11 @@ public class MainActivity extends Activity {
                     ? "Saved space: " + formatSizeMb(diffBytes) + " (" + savedPct + "% saved)"
                     : "Size change: +" + formatSizeMb(-diffBytes) + " (" + Math.abs(savedPct) + "% larger)")
                 : "No new files compressed in this batch";
-        String binLine = autoTrashedCount > 0
-                ? "\nMoved to 30-day Recycle Bin: " + autoTrashedCount + " original file(s)"
-                : "";
+        String binLine = deletedOrigCount > 0
+                ? "\nMoved to 30-day Recycle Bin / Trash: " + deletedOrigCount + " original file(s)"
+                : (autoTrashedCount > 0
+                    ? "\nMoved to 30-day Recycle Bin: " + autoTrashedCount + " original file(s)"
+                    : "");
         StringBuilder extraSb = new StringBuilder();
         if (sessionBatchesCount > 1) {
             extraSb.append("\nQueued batches completed: ").append(sessionBatchesCount);
@@ -5183,6 +5477,9 @@ public class MainActivity extends Activity {
         }
         if (truncatedCount > 0) {
             extraSb.append("\nKept original (converted video shorter): ").append(truncatedCount);
+        }
+        if (existingOrigCount > 0 && deletedOrigCount == 0 && movableNewCount == 0) {
+            extraSb.append("\nNote: Original folder path was unavailable (shared URI). Tap the red button below to move originals to Trash.");
         }
 
         LinearLayout summaryCard = new LinearLayout(this);
@@ -5214,21 +5511,22 @@ public class MainActivity extends Activity {
         summaryCard.addView(summaryTv);
         content.addView(summaryCard, createMatchWrapParams(dp(16)));
 
-        int existingOrigCount = 0;
-        int movableNewCount = 0;
-        for (ProcessedRecord r : records) {
-            if (isOriginalRecordExisting(r)) existingOrigCount++;
-            if (isNewRecordExisting(r) && canMoveToOriginalFolder(r) && !r.movedToOriginal) movableNewCount++;
-        }
-
-        Button deleteOrigBtn = createStyledButton(
-                existingOrigCount > 0
-                        ? "Move Originals to Recycle Bin (" + existingOrigCount + ")"
-                        : "Originals Moved to Recycle Bin ✓",
-                BTN_DANGER_RED,
-                BTN_DANGER_RED_PRESSED,
-                Color.WHITE
+        final Runnable refreshThisCompletion = () -> showCompletionScreen(
+                records, totalAttempted, totalOrigBytes, totalOutBytes, targetOpenDir,
+                hadError, finishOnDone, autoTrashedCount,
+                alreadyConvertedCount, okSkippedCount, brokenCount, suspectCount, truncatedCount,
+                sessionBatchesCount, errorItems
         );
+
+        String deleteBtnLabel;
+        if (existingOrigCount > 0) {
+            deleteBtnLabel = "Move Originals to Recycle Bin (" + existingOrigCount + ")";
+        } else if (deletedOrigCount > 0) {
+            deleteBtnLabel = "Originals Moved to Recycle Bin ✓";
+        } else {
+            deleteBtnLabel = "No Originals to Move";
+        }
+        Button deleteOrigBtn = createStyledButton(deleteBtnLabel, BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
         deleteOrigBtn.setEnabled(existingOrigCount > 0);
         deleteOrigBtn.setOnClickListener(v -> {
             List<ProcessedRecord> existingList = new ArrayList<>();
@@ -5239,22 +5537,21 @@ public class MainActivity extends Activity {
             new AlertDialog.Builder(this)
                     .setTitle("Move Originals to Recycle Bin")
                     .setMessage("Move " + existingList.size() + " original file(s) to the Recycle Bin? They will be kept for 30 days before permanent removal.")
-                    .setPositiveButton("Move to Bin", (d, w) -> deleteOriginalRecordsWithFallback(existingList, () ->
-                            showCompletionScreen(records, totalAttempted, totalOrigBytes, totalOutBytes, targetOpenDir, hadError, finishOnDone, autoTrashedCount)
-                    ))
+                    .setPositiveButton("Move to Bin", (d, w) -> deleteOriginalRecordsWithFallback(existingList, refreshThisCompletion))
                     .setNegativeButton("Keep", null)
                     .show();
         });
         content.addView(deleteOrigBtn, createButtonLayoutParams());
 
-        Button moveReplaceBtn = createStyledButton(
-                movableNewCount > 0
-                        ? "Move New to Original Location & Replace (" + movableNewCount + ")"
-                        : "Moved to Original Location ✓",
-                BTN_ADV_PURPLE,
-                BTN_ADV_PURPLE_PRESSED,
-                Color.WHITE
-        );
+        String moveBtnLabel;
+        if (movableNewCount > 0) {
+            moveBtnLabel = "Move New to Original Location & Replace (" + movableNewCount + ")";
+        } else if (movedNewCount > 0) {
+            moveBtnLabel = "Moved to Original Location ✓";
+        } else {
+            moveBtnLabel = "Move to Original Location (No Folder Path)";
+        }
+        Button moveReplaceBtn = createStyledButton(moveBtnLabel, BTN_ADV_PURPLE, BTN_ADV_PURPLE_PRESSED, Color.WHITE);
         moveReplaceBtn.setEnabled(movableNewCount > 0);
         moveReplaceBtn.setOnClickListener(v -> {
             List<ProcessedRecord> movableList = new ArrayList<>();
@@ -5267,21 +5564,29 @@ public class MainActivity extends Activity {
             new AlertDialog.Builder(this)
                     .setTitle("Move & Replace Originals")
                     .setMessage("Move " + movableList.size() + " new compressed file(s) to their original folder(s) and move the originals to the 30-day Recycle Bin?")
-                    .setPositiveButton("Move & Replace", (d, w) -> moveNewRecordsToOriginalAndReplace(movableList, () ->
-                            showCompletionScreen(records, totalAttempted, totalOrigBytes, totalOutBytes, targetOpenDir, hadError, finishOnDone, autoTrashedCount)
-                    ))
+                    .setPositiveButton("Move & Replace", (d, w) -> moveNewRecordsToOriginalAndReplace(movableList, refreshThisCompletion))
                     .setNegativeButton("Cancel", null)
                     .show();
         });
         content.addView(moveReplaceBtn, createButtonLayoutParams());
 
+        // Neat 2-column row for secondary folder / history actions
+        LinearLayout quickRow = new LinearLayout(this);
+        quickRow.setOrientation(LinearLayout.HORIZONTAL);
         Button openFolderBtn = createStyledButton("Open Save Folder", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
+        openFolderBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         openFolderBtn.setOnClickListener(v -> openFolder(targetOpenDir, false));
-        content.addView(openFolderBtn, createButtonLayoutParams());
+        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        leftLp.rightMargin = dp(5);
+        quickRow.addView(openFolderBtn, leftLp);
 
-        Button historyBtn = createStyledButton("Manage Files in History", BTN_BASIC_INDIGO, BTN_BASIC_INDIGO_PRESSED, Color.WHITE);
+        Button historyBtn = createStyledButton("Manage History", BTN_BASIC_INDIGO, BTN_BASIC_INDIGO_PRESSED, Color.WHITE);
+        historyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         historyBtn.setOnClickListener(v -> showHistoryScreen(1));
-        content.addView(historyBtn, createButtonLayoutParams());
+        LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        rightLp.leftMargin = dp(5);
+        quickRow.addView(historyBtn, rightLp);
+        content.addView(quickRow, createMatchWrapParams(dp(10)));
 
         Button doneBtn = createStyledButton("Done", BTN_PRIMARY_BLUE, BTN_PRIMARY_BLUE_PRESSED, Color.WHITE);
         doneBtn.setOnClickListener(v -> onDone.run());
@@ -5540,9 +5845,21 @@ public class MainActivity extends Activity {
                 if ("1".equals(sc.trim())) {
                     info.hasConvertedTag = true;
                 }
+                String ct = tags.optString("creation_time", "");
+                if (!ct.isEmpty()) {
+                    long parsed = parseIsoTimestampMs(ct);
+                    if (parsed > 0) info.creationTimeMs = parsed;
+                }
             }
             if (mi.getStreams() != null) {
                 for (StreamInformation s : mi.getStreams()) {
+                    if (info.creationTimeMs <= 0 && s.getTags() != null) {
+                        String sct = s.getTags().optString("creation_time", "");
+                        if (!sct.isEmpty()) {
+                            long parsed = parseIsoTimestampMs(sct);
+                            if (parsed > 0) info.creationTimeMs = parsed;
+                        }
+                    }
                     String type = s.getType() != null ? s.getType().toLowerCase(Locale.US) : "";
                     if ("video".equals(type)) {
                         info.hasVideo = true;
@@ -6001,55 +6318,107 @@ public class MainActivity extends Activity {
                 }
             }
             if (item.uri != null && "content".equalsIgnoreCase(item.uri.getScheme())) {
-                try (Cursor c = getContentResolver().query(
-                        item.uri,
-                        new String[]{DocumentsContract.Document.COLUMN_LAST_MODIFIED},
-                        null,
-                        null,
-                        null
-                )) {
-                    if (c != null && c.moveToFirst()) {
-                        int idx = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED);
-                        if (idx >= 0 && !c.isNull(idx)) {
-                            long val = c.getLong(idx);
-                            if (val > 0) return val;
-                        }
-                    }
-                } catch (Exception ignored) {
-                }
-
-                try (Cursor c = getContentResolver().query(
-                        item.uri,
-                        new String[]{MediaStore.MediaColumns.DATE_TAKEN, MediaStore.MediaColumns.DATE_MODIFIED},
-                        null,
-                        null,
-                        null
-                )) {
-                    if (c != null && c.moveToFirst()) {
-                        int takenIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_TAKEN);
-                        if (takenIdx >= 0 && !c.isNull(takenIdx)) {
-                            long takenMs = c.getLong(takenIdx);
-                            if (takenMs > 0) return takenMs;
-                        }
-                        int modIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
-                        if (modIdx >= 0 && !c.isNull(modIdx)) {
-                            long modSec = c.getLong(modIdx);
-                            if (modSec > 0) return modSec * 1000L;
-                        }
-                    }
-                } catch (Exception ignored) {
-                }
+                // Query each column individually so one unsupported column never breaks the entire query
+                long t = queryUriTimestampColumnMs(item.uri, DocumentsContract.Document.COLUMN_LAST_MODIFIED, false);
+                if (t > 0) return t;
+                t = queryUriTimestampColumnMs(item.uri, MediaStore.MediaColumns.DATE_MODIFIED, true);
+                if (t > 0) return t;
+                t = queryUriTimestampColumnMs(item.uri, MediaStore.MediaColumns.DATE_TAKEN, false);
+                if (t > 0) return t;
             }
         } catch (Exception ignored) {
         }
         return 0L;
     }
 
+    private long queryUriTimestampColumnMs(Uri uri, String columnName, boolean isSeconds) {
+        try (Cursor c = getContentResolver().query(uri, new String[]{columnName}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(columnName);
+                if (idx >= 0 && !c.isNull(idx)) {
+                    long val = c.getLong(idx);
+                    if (val > 0) {
+                        return isSeconds && val < 10_000_000_000L ? val * 1000L : val;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0L;
+    }
+
+    private long extractExifTimestampMs(File file) {
+        if (file == null || !file.exists()) return 0L;
+        try {
+            ExifInterface exif = new ExifInterface(file.getAbsolutePath());
+            String[] dateTags = new String[]{
+                    ExifInterface.TAG_DATETIME_ORIGINAL,
+                    ExifInterface.TAG_DATETIME_DIGITIZED,
+                    ExifInterface.TAG_DATETIME
+            };
+            String[] formats = new String[]{
+                    "yyyy:MM:dd HH:mm:ss",
+                    "yyyy-MM-dd HH:mm:ss"
+            };
+            for (String tag : dateTags) {
+                String val = exif.getAttribute(tag);
+                if (val == null || val.trim().isEmpty()) continue;
+                String clean = val.trim();
+                for (String fmt : formats) {
+                    try {
+                        SimpleDateFormat sdf = new SimpleDateFormat(fmt, Locale.US);
+                        Date d = sdf.parse(clean);
+                        if (d != null && d.getTime() > 946684800000L) {
+                            return d.getTime();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0L;
+    }
+
+    private long parseIsoTimestampMs(String raw) {
+        if (raw == null) return 0L;
+        String clean = raw.trim();
+        if (clean.isEmpty()) return 0L;
+        // Strip fractional seconds if present (e.g. 2024-05-01T12:34:56.000000Z)
+        String normalized = clean.replaceAll("\\.\\d+", "");
+        String[] patterns = new String[]{
+                "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                "yyyy-MM-dd'T'HH:mm:ssX",
+                "yyyy-MM-dd HH:mm:ss",
+                "yyyy-MM-dd'T'HH:mm:ss"
+        };
+        for (String p : patterns) {
+            try {
+                SimpleDateFormat sdf = new SimpleDateFormat(p, Locale.US);
+                if (p.contains("'Z'") || p.equals("yyyy-MM-dd'T'HH:mm:ss")) {
+                    sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
+                }
+                Date d = sdf.parse(normalized);
+                if (d != null && d.getTime() > 946684800000L) {
+                    return d.getTime();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return 0L;
+    }
+
     private void applyFileTimestamp(File file, long lastModifiedMs) {
         if (file == null || lastModifiedMs <= 0 || !file.exists()) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                Files.setLastModifiedTime(file.toPath(), FileTime.fromMillis(lastModifiedMs));
+            } catch (Throwable ignored) {
+            }
+        }
         try {
             file.setLastModified(lastModifiedMs);
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
         }
     }
 
@@ -7240,10 +7609,14 @@ public class MainActivity extends Activity {
     }
 
     private boolean moveOrCopyFile(File src, File dst) {
+        long srcTime = src != null && src.exists() ? src.lastModified() : 0L;
         if (src.renameTo(dst)) {
             return true;
         }
         if (copyFile(src, dst)) {
+            if (srcTime > 0) {
+                applyFileTimestamp(dst, srcTime);
+            }
             src.delete();
             return true;
         }
