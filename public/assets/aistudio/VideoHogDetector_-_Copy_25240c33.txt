@@ -1,0 +1,2233 @@
+@echo off
+setlocal
+title Video Hog Detector
+set "BAT_PATH=%~f0"
+if not "%~1"=="" set "SCAN_ARG=%~1"
+
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ScriptDir='%~dp0'; $c=[IO.File]::ReadAllText('%~f0'); $i=$c.LastIndexOf('#__PS_START__'); if($i -lt 0){Write-Host 'ERROR: PS block missing'; Write-Host 'Press any key to exit...'; try { [Console]::ReadKey($true) | Out-Null } catch { Start-Sleep 3 }; exit 1}; iex $c.Substring($i + 13)"
+if errorlevel 1 ( echo. & echo [ERROR] PowerShell exited with code %errorlevel%. & pause )
+exit /b
+
+#__PS_START__
+$ErrorActionPreference = 'Stop'
+$ScriptDir = $ScriptDir.TrimEnd('\', '/')
+$ScanArg   = $env:SCAN_ARG
+$BatPath   = $env:BAT_PATH
+$logFile   = Join-Path $ScriptDir 'VideoHogDetector.log'
+$script:LogInit = $false
+$DecodeMode  = 'thorough'
+$Handling    = 'skip'
+
+$SuspiciousMBPerMin = 5
+$DecodeTimeoutMs    = 1000
+$DecodeRetryMs      = 2000
+$DecodeTailSec      = 5
+$DecodeRecheckMs    = 12000
+$RecheckBudgetMs    = 8000        # ONE budget for the whole serial recheck of a file
+$RecheckPhaseMaxSec = 180         # the recheck phase stops here; whatever is left is SUSPECT
+$LumaBlackMax       = 20
+
+# Parallel workers: bounded by CPU cores (8 is plenty - the work is process + disk bound)
+$ParallelWorkers = [Math]::Max(1, [Math]::Min(8, [Environment]::ProcessorCount))
+if ($env:VIDEOHOG_WORKERS -match '^\d+$') { $ParallelWorkers = [Math]::Max(1, [int]$env:VIDEOHOG_WORKERS) }
+
+Add-Type -AssemblyName System.Drawing
+
+function Write-Log {
+    param([string]$msg, [string]$level = 'INFO')
+    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $line = "[$ts] [$level] $msg"
+    try {
+        if (-not $script:LogInit) { Set-Content -Path $logFile -Value $line -Encoding UTF8; $script:LogInit = $true }
+        else { Add-Content -Path $logFile -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue }
+    } catch { }
+}
+
+function Format-Duration($sec) {
+    if (-not $sec -or $sec -le 0) { return "unknown" }
+    try {
+        $t = [TimeSpan]::FromSeconds([double]$sec)
+        if ($t.TotalHours -ge 1) { return ("{0}h{1:00}m" -f [int]$t.TotalHours, $t.Minutes) }
+        return ("{0}m{1:00}s" -f $t.Minutes, $t.Seconds)
+    } catch { return "unknown" }
+}
+
+# ---- live status line (console only: never in the report, never in the log) ---
+# One line, rewritten in place with a carriage return, so a long phase can never
+# look like a hang and the console is never flooded. The width comes from the real
+# console window; when output is redirected the same line is printed once per 10%
+# instead of being overwritten.
+$script:StatusWidth    = 0
+$script:StatusLen      = 0
+$script:StatusAnimated = $true
+$script:StatusEvery    = 0
+$script:PhaseActive    = $false
+$script:PhaseName      = ''
+$script:PhaseSw        = $null
+try { if ([Console]::IsOutputRedirected) { $script:StatusAnimated = $false } } catch { }
+
+function Get-ConsoleWidth {
+    if ($script:StatusWidth -gt 0) { return $script:StatusWidth }
+    $w = 0
+    try { if (-not [Console]::IsOutputRedirected) { $w = [Console]::WindowWidth } } catch { $w = 0 }
+    if (-not $w -or $w -lt 40) { $w = 100 }
+    $script:StatusWidth = $w
+    return $w
+}
+
+function Format-Eta {
+    param($sec)
+    if ($null -eq $sec) { return '?' }
+    try {
+        $s = [int][Math]::Round([double]$sec)
+        if ($s -lt 0) { $s = 0 }
+        if ($s -ge 3600) { return ('{0}h{1:00}m' -f [int][Math]::Floor($s / 3600), [int](($s % 3600) / 60)) }
+        return ('{0}m{1:00}s' -f [int][Math]::Floor($s / 60), ($s % 60))
+    } catch { return '?' }
+}
+
+function Write-ConsoleRaw {
+    param([string]$text)
+    try { [Console]::Out.Write($text); [Console]::Out.Flush() }
+    catch { try { Write-Host $text -NoNewline } catch { } }
+}
+
+function Write-ConsoleLine {
+    param([string]$text)
+    try { [Console]::Out.WriteLine($text); [Console]::Out.Flush() }
+    catch { try { Write-Host $text } catch { } }
+}
+
+function Clear-StatusLine {
+    if ($script:StatusLen -gt 0) {
+        Write-ConsoleRaw ("`r" + (' ' * $script:StatusLen) + "`r")
+        $script:StatusLen = 0
+    }
+}
+
+# The progress bar: 24 cells inside square brackets, '#' done and '-' to go. ASCII
+# only, so it renders the same on any Windows code page, and it is built from the
+# phase's own counts, never the whole run. A phase with no known total shows an
+# empty bar and the count it does have, rather than disappearing.
+function Get-ProgressBar {
+    param([int]$Done, [int]$Total, [int]$Width = 24)
+    $pct = Get-Percent $Done $Total
+    $fill = [int][Math]::Round(($pct * $Width) / 100.0)
+    if ($pct -ge 100) { $fill = $Width }
+    if ($Total -gt 0 -and $Done -gt 0 -and $fill -eq 0) { $fill = 1 }
+    if ($fill -lt 0) { $fill = 0 }
+    if ($fill -gt $Width) { $fill = $Width }
+    return ('[' + ('#' * $fill) + ('-' * ($Width - $fill)) + ']')
+}
+
+function Get-Percent {
+    param([int]$Done, [int]$Total)
+    if ($Total -le 0) { return 0 }
+    if ($Done -lt 0) { return 0 }
+    $p = [int][Math]::Round((100.0 * $Done) / $Total)
+    if ($p -gt 100) { $p = 100 }
+    return $p
+}
+
+function Show-Status {
+    param([string]$Phase, [int]$Done, [int]$Total, [string]$Name = '')
+    if ($Done -lt 0) { $Done = 0 }
+    $known = ($Total -gt 0)
+    if ($known -and $Done -gt $Total) { $Done = $Total }
+    $elapsed = 0.0
+    try { if ($script:PhaseSw) { $elapsed = $script:PhaseSw.Elapsed.TotalSeconds } } catch { }
+    $eta = '?'
+    if ($known -and $Done -gt 0 -and $elapsed -gt 0.4) { $eta = Format-Eta ([Math]::Max(0, ($elapsed / $Done) * ($Total - $Done))) }
+    $pct = Get-Percent $Done $Total
+    $cnt = "$Done/?"
+    if ($known) { $cnt = "$Done/$Total" }
+    $width = Get-ConsoleWidth
+    $maxLen = $width - 1
+    # the bar gives way first on a narrow window: the numbers and the time are what
+    # the line is for, so the bar shrinks (never below 8 cells) before anything is cut
+    $barW = 24
+    $head = ''
+    while ($true) {
+        $head = '{0}  {1,3}%  {2}  {3}  left {4}' -f (Get-ProgressBar $Done $Total $barW), $pct, $cnt, (Format-Eta $elapsed), $eta
+        if ($barW -le 8 -or $head.Length -le ($maxLen - 12)) { break }
+        $barW = $barW - 4
+    }
+    $room = $maxLen - $head.Length - 2
+    if ($room -lt 10) { $room = 10 }
+    $line = $head
+    if ($Name) {
+        $n = $Name
+        if ($n.Length -gt $room) {
+            if ($room -le 3) { $n = '' } else { $n = '...' + $n.Substring($n.Length - ($room - 3)) }
+        }
+        if ($n) { $line = $head + '  ' + $n }
+    }
+    if ($line.Length -gt ($width - 1)) { $line = $line.Substring(0, $width - 1) }
+    if ($script:StatusAnimated) {
+        $pad = ''
+        if ($script:StatusLen -gt $line.Length) { $pad = ' ' * ($script:StatusLen - $line.Length) }
+        Write-ConsoleRaw ("`r" + $line + $pad)
+        $script:StatusLen = ($line + $pad).Length
+    } else {
+        if ($script:StatusEvery -le 0) { $script:StatusEvery = [Math]::Max(1, [int][Math]::Floor($Total / 10)) }
+        if (($Done % $script:StatusEvery) -eq 0 -or $Done -eq $Total) {
+            Write-ConsoleLine $line
+        }
+    }
+}
+
+function Start-Phase {
+    param([string]$Name, [int]$Total = 0)
+    Clear-StatusLine
+    $script:PhaseName = $Name
+    $script:PhaseActive = $true
+    $script:StatusEvery = 0
+    $script:PhaseSw = [System.Diagnostics.Stopwatch]::StartNew()
+    if ($Total -gt 0) {
+        Write-Host ("--- {0}  ({1} file{2}) ---" -f $Name, $Total, $(if ($Total -ne 1) { 's' } else { '' })) -ForegroundColor Cyan
+    } else {
+        Write-Host ("--- {0} ---" -f $Name) -ForegroundColor Cyan
+    }
+}
+
+function Complete-Phase {
+    param([string]$Note = '')
+    if (-not $script:PhaseActive) { return }
+    Clear-StatusLine
+    $secs = 0.0
+    try { if ($script:PhaseSw) { $script:PhaseSw.Stop(); $secs = $script:PhaseSw.Elapsed.TotalSeconds } } catch { }
+    $script:PhaseActive = $false
+    if ($Note) {
+        Write-Host ("--- {0}  done in {1}  ({2}) ---" -f $script:PhaseName, (Format-Eta $secs), $Note) -ForegroundColor Cyan
+    } else {
+        Write-Host ("--- {0}  done in {1} ---" -f $script:PhaseName, (Format-Eta $secs)) -ForegroundColor Cyan
+    }
+}
+
+function Stop-Phase {
+    # a phase that failed: clear the line and drop the phase without a "done" line
+    Clear-StatusLine
+    $script:PhaseActive = $false
+}
+
+# ---- Send To shortcut -------------------------------------------------------
+# One shortcut, one fixed name, always pointing at this copy. Anything else of
+# ours in the Send To folder (a shortcut to an older copy of this same tool, or a
+# second one under another name) is removed, so the menu can never grow a
+# "Video Hog (2)". All of this is best-effort: a failure logs one line and the
+# tool still does its work.
+# Test seams: VIDEOREPAIR_SENDTO_DIR / VIDEOHOG_SENDTO_DIR point the folder
+# somewhere else, and VIDEOREPAIR_LNK_STUB / VIDEOHOG_LNK_STUB replace the
+# WScript.Shell shortcut with a sidecar file, so this runs off Windows too.
+function Test-SendToStub {
+    return [bool]($env:VIDEOHOG_LNK_STUB -or $env:VIDEOREPAIR_LNK_STUB)
+}
+
+function Get-SendToFolder {
+    try {
+        if ($env:VIDEOHOG_SENDTO_DIR -and (Test-Path -LiteralPath $env:VIDEOHOG_SENDTO_DIR)) { return [string]$env:VIDEOHOG_SENDTO_DIR }
+        if ($env:VIDEOREPAIR_SENDTO_DIR -and (Test-Path -LiteralPath $env:VIDEOREPAIR_SENDTO_DIR)) { return [string]$env:VIDEOREPAIR_SENDTO_DIR }
+    } catch { }
+    try {
+        $d = [Environment]::GetFolderPath('SendTo')
+        if ($d -and (Test-Path -LiteralPath $d)) { return $d }
+    } catch { }
+    try {
+        $d = Join-Path $env:APPDATA 'Microsoft\Windows\SendTo'
+        if ($d -and (Test-Path -LiteralPath $d)) { return $d }
+    } catch { }
+    return $null
+}
+
+function Get-ShortcutTarget {
+    param($ws, [string]$lnkPath)
+    if (Test-SendToStub) {
+        $side = "$lnkPath.target"
+        if (Test-Path -LiteralPath $side) { return ([string](Get-Content -LiteralPath $side -Raw)).Trim() }
+        return ''
+    }
+    try { return [string]$ws.CreateShortcut($lnkPath).TargetPath } catch { return '' }
+}
+
+function Get-ShortcutIcon {
+    param($ws, [string]$lnkPath)
+    if (Test-SendToStub) {
+        $side = "$lnkPath.icon"
+        if (Test-Path -LiteralPath $side) { return ([string](Get-Content -LiteralPath $side -Raw)).Trim() }
+        return ''
+    }
+    try { return [string]$ws.CreateShortcut($lnkPath).IconLocation } catch { return '' }
+}
+
+function Set-Shortcut {
+    param($ws, [string]$lnkPath, [string]$Target, [string]$WorkDir, [string]$Icon, [string]$Desc)
+    if (Test-SendToStub) {
+        Set-Content -LiteralPath $lnkPath -Value 'stub' -Encoding ASCII
+        Set-Content -LiteralPath "$lnkPath.target" -Value $Target -Encoding ASCII
+        Set-Content -LiteralPath "$lnkPath.icon" -Value $Icon -Encoding ASCII
+        return
+    }
+    $sc = $ws.CreateShortcut($lnkPath)
+    $sc.TargetPath = $Target
+    $sc.WorkingDirectory = $WorkDir
+    $sc.IconLocation = $Icon
+    $sc.Description = $Desc
+    $sc.Save()
+}
+
+# A flat icon drawn once and kept next to the script: dark tile, light shape.
+# Both sizes Windows asks for (32 and 16) go into the .ico, as PNG entries.
+function New-IconBitmap {
+    param([int]$size, [string]$Kind)
+    $s = $size / 32.0
+    $bmp = New-Object System.Drawing.Bitmap $size, $size
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try { $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias } catch { }
+    $dark = [System.Drawing.Color]::FromArgb(30, 32, 36)
+    $bg = New-Object System.Drawing.SolidBrush $dark
+    $fg = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(240, 240, 240))
+    $g.FillRectangle($bg, 0, 0, $size, $size)
+    if ($Kind -eq 'hog') {
+        # film strip: sprocket holes down both sides, a play triangle in the middle
+        for ($k = 0; $k -lt 3; $k++) {
+            $y = (3 + $k * 9) * $s
+            $g.FillRectangle($fg, 3 * $s, $y, 4 * $s, 5 * $s)
+            $g.FillRectangle($fg, 25 * $s, $y, 4 * $s, 5 * $s)
+        }
+        $pts = @(
+            (New-Object System.Drawing.PointF ([single](11 * $s)), ([single](9 * $s))),
+            (New-Object System.Drawing.PointF ([single](24 * $s)), ([single](16 * $s))),
+            (New-Object System.Drawing.PointF ([single](11 * $s)), ([single](23 * $s)))
+        )
+        $g.FillPolygon($fg, $pts)
+    } else {
+        # wrench: a handle, a ring at one end, a jaw at the other
+        $pen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(240, 240, 240)), ([single][Math]::Max(2, 4 * $s))
+        $g.DrawLine($pen, ([single](9 * $s)), ([single](23 * $s)), ([single](21 * $s)), ([single](11 * $s)))
+        $g.FillEllipse($fg, ([single](18 * $s)), ([single](4 * $s)), ([single](10 * $s)), ([single](10 * $s)))
+        $g.FillEllipse($bg, ([single](21 * $s)), ([single](7 * $s)), ([single](4 * $s)), ([single](4 * $s)))
+        $g.FillEllipse($fg, ([single](4 * $s)), ([single](19 * $s)), ([single](9 * $s)), ([single](9 * $s)))
+        $pen.Dispose()
+    }
+    $bg.Dispose(); $fg.Dispose()
+    $g.Dispose()
+    return $bmp
+}
+
+function Save-IconFile {
+    param([string]$path, [string]$Kind)
+    $sizes = @(32, 16)
+    $png = @()
+    foreach ($sz in $sizes) {
+        $bmp = New-IconBitmap $sz $Kind
+        $ms = New-Object System.IO.MemoryStream
+        $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+        $png += ,$ms.ToArray()
+        $bmp.Dispose(); $ms.Dispose()
+    }
+    $fs = [System.IO.File]::Create($path)
+    $bw = New-Object System.IO.BinaryWriter($fs)
+    try {
+        $bw.Write([UInt16]0); $bw.Write([UInt16]1); $bw.Write([UInt16]$sizes.Count)
+        $off = 6 + 16 * $sizes.Count
+        for ($i = 0; $i -lt $sizes.Count; $i++) {
+            $bw.Write([byte]$sizes[$i]); $bw.Write([byte]$sizes[$i])
+            $bw.Write([byte]0); $bw.Write([byte]0)
+            $bw.Write([UInt16]1); $bw.Write([UInt16]32)
+            $bw.Write([UInt32]$png[$i].Length); $bw.Write([UInt32]$off)
+            $off += $png[$i].Length
+        }
+        foreach ($p in $png) { $bw.Write($p) }
+        $bw.Flush()
+    } finally { $bw.Dispose(); $fs.Dispose() }
+}
+
+# The icon as a shortcut wants it ("file.ico,0"), or a system icon when the .ico
+# cannot be made. Never throws, never fails a run.
+function Get-ToolIconPath {
+    param([string]$Bat, [string]$Kind)
+    $sys = 'shell32.dll'
+    try { if ($env:SystemRoot) { $sys = Join-Path $env:SystemRoot 'System32\shell32.dll' } } catch { }
+    try {
+        $dir = Split-Path -Parent $Bat
+        $name = 'VideoRepair.ico'
+        if ($Kind -eq 'hog') { $name = 'VideoHog.ico' }
+        $ico = Join-Path $dir $name
+        if (-not (Test-Path -LiteralPath $ico)) {
+            Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+            Save-IconFile $ico $Kind
+        }
+        if (Test-Path -LiteralPath $ico) { return "$ico,0" }
+    } catch {
+        Write-Log "Send To: could not build the icon ($($_.Exception.Message)) - a system icon is used" "WARN"
+    }
+    return "$sys,15"
+}
+
+# Exactly one shortcut: the one that points at this copy, under the fixed name.
+# A correct one says nothing at all; a missing or wrong one is simply fixed.
+function Update-SendToShortcut {
+    param([string]$Bat, [string]$Name, [string]$Kind)
+    if (-not $Bat) { return }
+    $dir = Get-SendToFolder
+    if (-not $dir) { return }
+    $want = Join-Path $dir ($Name + '.lnk')
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($Bat)
+    $root = $stem
+    if ($stem) {
+        $i = $stem.IndexOf('-')
+        if ($i -gt 3) { $root = $stem.Substring(0, $i) }
+    }
+    if (-not $root) { $root = $Name }
+    $ws = $null
+    if (-not (Test-SendToStub)) {
+        try { $ws = New-Object -ComObject WScript.Shell }
+        catch {
+            Write-Log "Send To: shortcuts are not available here ($($_.Exception.Message))" "WARN"
+            return
+        }
+    }
+    # ours = a shortcut that points at this file, or at another copy of this tool
+    # (same root name before the dash, any build suffix)
+    $ours = @()
+    try {
+        foreach ($l in @(Get-ChildItem -LiteralPath $dir -Filter '*.lnk' -ErrorAction SilentlyContinue)) {
+            $target = Get-ShortcutTarget $ws $l.FullName
+            $tstem = ''
+            if ($target) {
+                try {
+                    # the leaf of a Windows path (backslash) or a posix one (slash)
+                    $leaf = $target
+                    $k = $leaf.LastIndexOfAny([char[]]@('\', '/'))
+                    if ($k -ge 0) { $leaf = $leaf.Substring($k + 1) }
+                    $tstem = [System.IO.Path]::GetFileNameWithoutExtension($leaf)
+                } catch { $tstem = '' }
+            }
+            $isOurs = ($target -and ($target -ieq $Bat))
+            if (-not $isOurs -and $tstem) {
+                if ($tstem -ieq $root) { $isOurs = $true }
+                elseif ($tstem.Length -gt $root.Length) {
+                    $c = $tstem.Substring($root.Length, 1)
+                    if ($c -eq '-' -or $c -eq '_' -or $c -eq '.') { $isOurs = $true }
+                }
+            }
+            if ($isOurs) { $ours += [PSCustomObject]@{ Path = $l.FullName; Target = $target } }
+        }
+    } catch { }
+
+    $good = $null
+    foreach ($o in $ours) {
+        if ($o.Path -ieq $want -and $o.Target -and ($o.Target -ieq $Bat)) { $good = $o }
+    }
+    # every other one of ours goes, silently: no duplicates, no old copies
+    foreach ($o in $ours) {
+        if ($o.Path -ieq $want) { continue }
+        try {
+            Remove-Item -LiteralPath $o.Path -Force -ErrorAction Stop
+            Write-Log "Send To: removed a stale shortcut $($o.Path)"
+        } catch { Write-Log "Send To: could not remove $($o.Path) ($($_.Exception.Message))" "WARN" }
+    }
+
+    $icon = Get-ToolIconPath $Bat $Kind
+    if ($good) {
+        # correct and pointing here: nothing to say, only a wrong icon is refreshed
+        try {
+            if ((Get-ShortcutIcon $ws $want) -ne $icon) {
+                Set-Shortcut $ws $want $Bat (Split-Path -Parent $Bat) $icon $Name
+            }
+        } catch { }
+        return
+    }
+    try {
+        Set-Shortcut $ws $want $Bat (Split-Path -Parent $Bat) $icon $Name
+        Write-Host ("Send To  : {0}" -f $want) -ForegroundColor DarkGray
+        Write-Log "Send To shortcut written: $want"
+    } catch {
+        Write-Log "Send To: could not write the shortcut ($($_.Exception.Message))" "WARN"
+    }
+}
+
+function Invoke-Exe {
+    param([string]$exe, [string[]]$arguments, [int]$timeoutMs = 15000)
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $exe
+        $psi.Arguments = ($arguments | ForEach-Object {
+            if ($_ -match '[\s"]' -or $_ -eq '') { '"' + ($_ -replace '"','\"') + '"' } else { $_ }
+        }) -join ' '
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError  = $true
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow  = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $timedOut = $false
+        if (-not $proc.WaitForExit($timeoutMs)) {
+            $timedOut = $true
+            try { $proc.Kill() } catch {}
+            try { $proc.WaitForExit(500) | Out-Null } catch {}
+        }
+        $out = ""; $err = ""
+        if ($outTask.Wait(500)) { try { $out = $outTask.Result } catch {} }
+        if ($errTask.Wait(500)) { try { $err = $errTask.Result } catch {} }
+        $ec = -1
+        if ($timedOut) { $ec = -2 } else { try { $ec = $proc.ExitCode } catch {} }
+        return [PSCustomObject]@{ Out = $out.Trim(); Err = $err.Trim(); ExitCode = $ec; TimedOut = $timedOut }
+    } catch {
+        return [PSCustomObject]@{ Out = ""; Err = $_.Exception.Message; ExitCode = -1; TimedOut = $false }
+    }
+}
+
+function Get-ImageDimensions {
+    param([string]$path)
+    try {
+        $fs = [System.IO.File]::OpenRead($path)
+        try {
+            $img = [System.Drawing.Image]::FromStream($fs)
+            try { $w = $img.Width; $h = $img.Height } finally { $img.Dispose() }
+            return @{ Width = $w; Height = $h; Megapixels = [math]::Round(($w * $h) / 1000000.0, 2) }
+        } finally { $fs.Close() }
+    } catch { return $null }
+}
+
+function Get-ImageMagic {
+    param([string]$path)
+    try {
+        $fs = [System.IO.File]::OpenRead($path)
+        try {
+            $buf = New-Object byte[] 16
+            $read = $fs.Read($buf, 0, 16)
+            if ($read -lt 4) { return $null }
+            if ($buf[0] -eq 0x89 -and $buf[1] -eq 0x50 -and $buf[2] -eq 0x4E -and $buf[3] -eq 0x47) { return 'PNG' }
+            if ($buf[0] -eq 0xFF -and $buf[1] -eq 0xD8 -and $buf[2] -eq 0xFF) { return 'JPG' }
+            if ($buf[0] -eq 0x47 -and $buf[1] -eq 0x49 -and $buf[2] -eq 0x46 -and $buf[3] -eq 0x38) { return 'GIF' }
+            if ($buf[0] -eq 0x42 -and $buf[1] -eq 0x4D) { return 'BMP' }
+            if ($read -ge 12 -and $buf[0] -eq 0x52 -and $buf[1] -eq 0x49 -and $buf[2] -eq 0x46 -and $buf[3] -eq 0x46) {
+                $sub = [System.Text.Encoding]::ASCII.GetString($buf, 8, 4)
+                if ($sub -eq 'WEBP') { return 'WEBP' }
+            }
+            if ($read -ge 12 -and $buf[4] -eq 0x66 -and $buf[5] -eq 0x74 -and $buf[6] -eq 0x79 -and $buf[7] -eq 0x70) {
+                $brand = [System.Text.Encoding]::ASCII.GetString($buf, 8, 4)
+                if ($brand -match '^hei') { return 'HEIC' }
+                if ($brand -match '^avi') { return 'AVIF' }
+                if ($brand -match '^mif') { return 'HEIF' }
+            }
+            if (($buf[0] -eq 0x49 -and $buf[1] -eq 0x49 -and $buf[2] -eq 0x2A -and $buf[3] -eq 0x00) -or
+                ($buf[0] -eq 0x4D -and $buf[1] -eq 0x4D -and $buf[2] -eq 0x00 -and $buf[3] -eq 0x2A)) { return 'TIFF' }
+            return $null
+        } finally { $fs.Close() }
+    } catch { return $null }
+}
+
+function Find-FFProbe {
+    $cmd = Get-Command ffprobe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $try = Join-Path $ScriptDir 'ffprobe.exe'
+    if (Test-Path -LiteralPath $try -PathType Leaf) { return (Resolve-Path -LiteralPath $try).Path }
+    foreach ($p in @('C:\Tools\FFmpeg\ffprobe.exe','C:\Tools\FFmpeg\bin\ffprobe.exe','C:\ffmpeg\bin\ffprobe.exe')) {
+        if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+    }
+    return $null
+}
+
+function Find-FFmpeg {
+    param([string]$ffprobePath)
+    $cmd = Get-Command ffmpeg -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    if ($ffprobePath) {
+        $dir = Split-Path -Parent $ffprobePath
+        $sibling = Join-Path $dir 'ffmpeg.exe'
+        if (Test-Path -LiteralPath $sibling -PathType Leaf) { return $sibling }
+    }
+    foreach ($p in @('C:\Tools\FFmpeg\ffmpeg.exe','C:\Tools\FFmpeg\bin\ffmpeg.exe','C:\ffmpeg\bin\ffmpeg.exe')) {
+        if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+    }
+    return $null
+}
+
+function Find-PdfInfo {
+    $cmd = Get-Command pdfinfo -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $try = Join-Path $ScriptDir 'pdfinfo.exe'
+    if (Test-Path -LiteralPath $try -PathType Leaf) { return (Resolve-Path -LiteralPath $try).Path }
+    foreach ($p in @('C:\Tools\Poppler\pdfinfo.exe','C:\Tools\FFmpeg\pdfinfo.exe')) {
+        if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+    }
+    return $null
+}
+
+# ---- black-video check -------------------------------------------------------
+# Every decode point also samples the picture it is already decoding: 1 frame per
+# second through signalstats, printed to stdout. No second ffmpeg run, no extra
+# process. $script:LumaCheck is switched on at startup only when the real ffmpeg
+# accepts that filter chain (see the probe in the ffmpeg block), so an old build
+# simply has no black check instead of a broken one.
+$script:LumaCheck = $false
+# Errors that come from our own filter chain, never from the file. They must not
+# be read as "the video is broken".
+$script:FilterNoisePatterns = @(
+    'Failed to configure input pad',
+    'Error reinitializing filters',
+    'Failed to inject frame into filter network',
+    'No such filter',
+    'Error while filtering',
+    'Reconfiguring filter graph'
+)
+
+$script:BenignErrPatterns = @(
+    'Application provided invalid.*non monotonically',
+    'non monotonically increasing dts',
+    'Non-monotonous DTS',
+    'Non-monotonic DTS'
+)
+
+function Test-IsBenignError {
+    param([string]$line)
+    foreach ($p in $script:BenignErrPatterns) { if ($line -match $p) { return $true } }
+    return $false
+}
+
+function Get-FirstFatalError {
+    param([string]$errText)
+    if (-not $errText -or $errText -notmatch '\S') { return $null }
+    $lines = @($errText -split "`r?`n" | Where-Object { $_.Trim() })
+    foreach ($line in $lines) {
+        if (-not (Test-IsBenignError $line)) { return $line }
+    }
+    return $null
+}
+
+# Fast structural sanity check, run before a decode check and before anything is
+# decoded. It uses only the ffprobe facts already in hand, so it costs no extra
+# process: a header that does not describe the file (no duration, no bitrate, or a
+# declared size nowhere near the real file size - what a truncated index looks like)
+# is caught here instead of costing a decode. Returns $null when the structure looks
+# sane, otherwise a short reason.
+function Test-VideoStructure {
+    param($fact, [long]$fileBytes)
+    if (-not $fact) { return 'no probe result' }
+    if ($fact.TimedOut) { return $null }          # already reported as SUSPECT
+    if (-not $fact.HasVideo) { return $null }     # AUDIO-ONLY / NO STREAMS handle that
+    $dur = 0.0
+    if ($fact.Duration) { try { $dur = [double]$fact.Duration } catch { $dur = 0 } }
+    if ($dur -le 0) { return 'no duration in the header' }
+    $br = 0.0
+    if ($fact.Bitrate) { try { $br = [double]$fact.Bitrate } catch { $br = 0 } }
+    if ($br -gt 0) {
+        # the format reports a bitrate (.ts/.m2ts/.mts): declared size must be in the
+        # same ballpark as the real file, else the index does not describe the data
+        $declared = $br / 8 * $dur
+        if ($fileBytes -gt 0) {
+            $ratio = $declared / [double]$fileBytes
+            if ($ratio -lt 0.25 -or $ratio -gt 4) {
+                return ("header bitrate says {0} MB for {1} MB of file (index mismatch)" -f [math]::Round($declared / 1MB, 1), [math]::Round($fileBytes / 1MB, 1))
+            }
+        }
+    } elseif ($fileBytes -gt 0) {
+        # containers probed for duration only: the rate implied by the file must at
+        # least be a sane positive number
+        $implied = ($fileBytes * 8) / $dur
+        if ($implied -le 0) { return 'bitrate cannot be derived from the file' }
+    }
+    return $null
+}
+
+# DECODE CHECK
+#   Thorough: 3 points - 2s from the start, then a short window at the tail
+#             (the last $DecodeTailSec seconds), then 1s at 90% of the duration.
+#             The tail window is cheap and looks exactly where a cut-off file
+#             breaks; the 90% point covers the middle of a long file, and it runs
+#             last, so a file that already failed or timed out at the start or the
+#             tail never pays for it.
+#   Fast    : 1 point (start), 1s timeout, early exit
+#   A timeout is not corruption. The start and tail points are retried once at
+#   $DecodeRetryMs (2s). Still timing out there does not decide anything here: the
+#   caller puts the file on the slow list and decides it in the serial recheck pass
+#   (one ffmpeg at a time, $DecodeRecheckMs), because 8 workers hitting one disk is
+#   what usually caused the timeout.
+#   The 90% point is best effort: 1s, no retry, and a timeout there is ignored -
+#   it can never turn a file into SUSPECT and never costs more than 1s. Only a
+#   hard decoder error at that point counts. Hard decoder errors anywhere = CORRUPT.
+#   Every point also reports the average luma of the frames it decoded (1 frame per
+#   second through signalstats), which is how an all-black video is caught without
+#   a second ffmpeg run.
+#   Returns an object: Status = OK | UNVERIFIED | CORRUPT, Message (CORRUPT detail),
+#   Pending (start/tail points that did not pass), Points (per-point luma samples).
+function Test-VideoDecode {
+    param([string]$ffmpegPath, [string]$filePath, [double]$duration, [int]$timeoutMs = 1000,
+          [string[]]$OnlyPoints = $null, [int]$retryMs = $DecodeRetryMs, [int]$TotalBudgetMs = 0)
+
+    # Each point is a seek position, how much to decode from there, whether a
+    # timeout is retried, and whether a timeout there may decide the verdict.
+    # Order matters: the 90% point is last, so a file that already failed or timed
+    # out at the start or the tail never reaches it.
+    $points = @()
+    if ($DecodeMode -eq 'thorough' -and $duration -gt 120) {
+        $tail = [int][Math]::Floor($duration - $DecodeTailSec)
+        if ($tail -lt 1) { $tail = 1 }
+        $mid = [int][Math]::Floor($duration * 0.9)
+        if ($mid -lt 1) { $mid = 1 }
+        $points = @(
+            [PSCustomObject]@{ Name = 'start'; Seek = 2; Len = 1; Retry = $true; Soft = $false }
+            [PSCustomObject]@{ Name = 'tail'; Seek = $tail; Len = $DecodeTailSec; Retry = $true; Soft = $false }
+            [PSCustomObject]@{ Name = 'mid'; Seek = $mid; Len = 1; Retry = $false; Soft = $true }
+        )
+    } else {
+        $points = @([PSCustomObject]@{ Name = 'start'; Seek = 0; Len = 1; Retry = $true; Soft = $false })
+    }
+    if ($OnlyPoints -and $OnlyPoints.Count -gt 0) {
+        $points = @($points | Where-Object { $OnlyPoints -contains $_.Name })
+    }
+
+    $failures = @()
+    $timedOut = $false
+    $passed = @()
+    $stats = @()
+    # One budget for the whole file, not one per point: each point gets a share of it
+    # and never more than what is left. A file that will not decode costs the budget
+    # once, so the caller can promise a worst case. 0 = no budget, per-point timeout.
+    $budgetSw = $null
+    if ($TotalBudgetMs -gt 0) { $budgetSw = [System.Diagnostics.Stopwatch]::StartNew() }
+    $budgetOut = $false
+    foreach ($pt in $points) {
+        $p = [int]$pt.Seek
+        $argList = @('-v','error','-err_detect','ignore_err')
+        if ($p -gt 0) { $argList += @('-ss', "$p") }
+        $argList += @('-t', ([string][int]$pt.Len), '-i', $filePath)
+        if ($script:LumaCheck) { $argList += @('-vf', 'fps=1,signalstats,metadata=mode=print:file=-') }
+        $argList += @('-f','null','-')
+
+        $ptTimeout = $timeoutMs
+        if ($budgetSw) {
+            $left = $TotalBudgetMs - [int]$budgetSw.Elapsed.TotalMilliseconds
+            if ($left -lt 400) { $budgetOut = $true; break }
+            # start gets half, the tail window a bit over a third, 90% only the rest
+            $share = 0.50
+            if ($pt.Name -eq 'tail') { $share = 0.35 } elseif ($pt.Name -eq 'mid') { $share = 0.15 }
+            $ptTimeout = [int][Math]::Min($left, [Math]::Max(400, [int]($TotalBudgetMs * $share)))
+        }
+        $r = Invoke-Exe $ffmpegPath $argList -timeoutMs $ptTimeout
+        if ($r.TimedOut -and $pt.Retry -and $retryMs -gt 0) {
+            $retryThis = $retryMs
+            if ($budgetSw) {
+                $left = $TotalBudgetMs - [int]$budgetSw.Elapsed.TotalMilliseconds
+                if ($left -lt 400) { $budgetOut = $true; break }
+                if ($retryThis -gt $left) { $retryThis = $left }
+            }
+            $r = Invoke-Exe $ffmpegPath $argList -timeoutMs $retryThis
+        }
+
+        # average luma of the frames this point actually produced
+        $st = [PSCustomObject]@{ Name = $pt.Name; N = 0; Sum = 0.0; Black = $false }
+        if ($r.Out -and $r.Out -match 'YAVG=') {
+            foreach ($m in [regex]::Matches($r.Out, 'lavfi\.signalstats\.YAVG=([0-9]+(?:\.[0-9]+)?)')) {
+                try {
+                    $st.Sum += [double]$m.Groups[1].Value
+                    $st.N++
+                } catch { }
+            }
+            if ($st.N -gt 0 -and ($st.Sum / $st.N) -le $LumaBlackMax) { $st.Black = $true }
+        }
+        $stats += $st
+
+        if ($r.TimedOut) {
+            if ($pt.Soft) { continue }        # best effort: a timeout here decides nothing
+            $timedOut = $true
+            break
+        }
+        $errText = [string]$r.Err
+        if ($script:LumaCheck -and $errText) {
+            # drop complaints that are about our own filter chain, not the file
+            $kept = @()
+            foreach ($ln in ($errText -split "`r?`n")) {
+                if (-not $ln.Trim()) { continue }
+                $noise = $false
+                foreach ($fp in $script:FilterNoisePatterns) { if ($ln -match $fp) { $noise = $true; break } }
+                if (-not $noise) { $kept += $ln }
+            }
+            $errText = ($kept -join "`n")
+        }
+        $fatal = Get-FirstFatalError $errText
+        if ($fatal) {
+            $msg = ($fatal -replace '^\[[^\]]+\]\s*','').Trim()
+            $failures += "${p}s: $msg"
+            break
+        }
+        $passed += $pt.Name
+    }
+
+    $pending = @()
+    foreach ($pt in $points) {
+        if ($pt.Soft) { continue }
+        if ($passed -notcontains $pt.Name) { $pending += $pt.Name }
+    }
+
+    $status = 'OK'
+    $message = ''
+    if ($failures.Count -gt 0) { $status = 'CORRUPT'; $message = "CORRUPT: $($failures[0])" }
+    elseif ($budgetOut -and $pending.Count -gt 0) {
+        # out of time with a point still undecided: that is unverified, and the
+        # caller says so in the report instead of leaving the file silently OK
+        $status = 'UNVERIFIED'; $message = "the $([int]($TotalBudgetMs/1000))s recheck budget ran out"
+    }
+    elseif ($timedOut) { $status = 'UNVERIFIED' }
+    return [PSCustomObject]@{ Status = $status; Message = $message; Pending = $pending; Points = $stats; BudgetOut = $budgetOut }
+}
+
+function Get-PdfPageCount-Pure {
+    param([string]$path)
+    try {
+        $fs = [System.IO.File]::OpenRead($path)
+        try {
+            $size = $fs.Length
+            $headLen = [Math]::Min(2097152, $size)
+            $tailLen = [Math]::Min(2097152, [Math]::Max(0, $size - $headLen))
+            $buf = New-Object byte[] ($headLen + $tailLen)
+            $fs.Read($buf, 0, $headLen) | Out-Null
+            if ($tailLen -gt 0) {
+                $fs.Seek(-$tailLen, [System.IO.SeekOrigin]::End) | Out-Null
+                $fs.Read($buf, $headLen, $tailLen) | Out-Null
+            }
+            $text = [System.Text.Encoding]::ASCII.GetString($buf)
+        } finally { $fs.Close() }
+        $counts = @()
+        foreach ($m in [regex]::Matches($text, '/Count\s+(\d+)')) { $counts += [int]$m.Groups[1].Value }
+        if ($counts.Count -gt 0) { return ($counts | Measure-Object -Maximum).Maximum }
+        $pc = [regex]::Matches($text, '/Type\s*/Page(?![sS])').Count
+        if ($pc -gt 0) { return $pc }
+        return $null
+    } catch { return $null }
+}
+
+function Build-EverythingParts {
+    param($targets, [int]$chunkSize = 90)
+    $parts = @()
+    if ($targets.Count -eq 0) { return $parts }
+    for ($i = 0; $i -lt $targets.Count; $i += $chunkSize) {
+        $end = [Math]::Min($i + $chunkSize - 1, $targets.Count - 1)
+        $chunk = $targets[$i..$end]
+        $parts += (($chunk | ForEach-Object { '"' + $_.File + '"' }) -join ' | ')
+    }
+    return $parts
+}
+
+function Test-InReportedFolder {
+    param([string]$filePath, [string]$rootDir, [hashtable]$foldersWithReport)
+    $dir = Split-Path -Parent $filePath
+    while ($dir) {
+        if ($foldersWithReport.ContainsKey($dir)) { return $foldersWithReport[$dir] }
+        if ($dir -ieq $rootDir) { return $null }
+        $parent = Split-Path -Parent $dir
+        if (-not $parent -or $parent -eq $dir) { return $null }
+        $dir = $parent
+    }
+    return $null
+}
+
+# ============ SPEED LAYER ============
+# Probing and decode checks are the slow part, so they run in a bounded runspace pool.
+# Classification stays here, in file order, so the report is the same as a sequential run.
+$script:FactCache = @{}
+$script:FactStore = @{}
+$script:CacheHits = 0
+$script:CacheMiss = 0
+
+function New-FactItem {
+    param($file, [string]$kind)
+    return [PSCustomObject]@{
+        Kind = $kind; File = $file.FullName; Ext = $file.Extension.ToLower()
+        Length = [long]$file.Length; MTime = $file.LastWriteTimeUtc.Ticks.ToString()
+    }
+}
+
+# Raw facts for one file. No classification here - the main loop still decides the class.
+function Get-FileFacts {
+    param($cfg, $item)
+    $fact = [PSCustomObject]@{
+        Kind = $item.Kind; Path = $item.File; Size = [long]$item.Length; MTime = [string]$item.MTime
+        Duration = $null; Bitrate = $null; HasVideo = $false; HasAudio = $false; TimedOut = $false; ProbeErr = ''
+        Dims = $null; Magic = $null; Pages = $null; PdfErr = ''
+        Recheck = ''
+    }
+    if ($item.Kind -eq 'VID') {
+        $ffprobe = $cfg.FFProbe
+        if ($item.Ext -in @('.ts','.m2ts','.mts')) {
+            $a1 = @('-v','error','-read_intervals','%+#5','-show_entries','format=bit_rate:stream=codec_type','-of','default=noprint_wrappers=1',$item.File)
+            $r = Invoke-Exe $ffprobe $a1 -timeoutMs 15000
+            if ($r.TimedOut) { $r = Invoke-Exe $ffprobe $a1 -timeoutMs 60000 }
+            $fact.TimedOut = $r.TimedOut; $fact.ProbeErr = $r.Err
+            foreach ($line in ($r.Out -split "`r?`n")) {
+                $l = $line.Trim()
+                if ($l -match '^bit_rate=(\d+)$') { try { $fact.Bitrate = [double]$Matches[1] } catch {} }
+                elseif ($l -match '^codec_type=(.+)$') {
+                    if ($Matches[1] -eq 'video') { $fact.HasVideo = $true }
+                    elseif ($Matches[1] -eq 'audio') { $fact.HasAudio = $true }
+                }
+            }
+            if (-not $fact.TimedOut -and (-not $fact.Bitrate -or $fact.Bitrate -le 0)) {
+                $a2 = @('-v','error','-show_entries','format=duration:stream=codec_type','-of','default=noprint_wrappers=1',$item.File)
+                $r2 = Invoke-Exe $ffprobe $a2 -timeoutMs 90000
+                $fact.TimedOut = $r2.TimedOut; $fact.ProbeErr = $r2.Err
+                foreach ($line in ($r2.Out -split "`r?`n")) {
+                    $l = $line.Trim()
+                    if ($l -match '^duration=(\d+(\.\d+)?)$') { try { $fact.Duration = [double]$Matches[1] } catch {} }
+                    elseif ($l -match '^codec_type=(.+)$') {
+                        if ($Matches[1] -eq 'video') { $fact.HasVideo = $true }
+                        elseif ($Matches[1] -eq 'audio') { $fact.HasAudio = $true }
+                    }
+                }
+            }
+        } else {
+            $a1 = @('-v','error','-show_entries','format=duration:stream=codec_type','-of','default=noprint_wrappers=1',$item.File)
+            $r = Invoke-Exe $ffprobe $a1 -timeoutMs 15000
+            if ($r.TimedOut) { $r = Invoke-Exe $ffprobe $a1 -timeoutMs 60000 }
+            $fact.TimedOut = $r.TimedOut; $fact.ProbeErr = $r.Err
+            foreach ($line in ($r.Out -split "`r?`n")) {
+                $l = $line.Trim()
+                if ($l -match '^duration=(\d+(\.\d+)?)$') { try { $fact.Duration = [double]$Matches[1] } catch {} }
+                elseif ($l -match '^codec_type=(.+)$') {
+                    if ($Matches[1] -eq 'video') { $fact.HasVideo = $true }
+                    elseif ($Matches[1] -eq 'audio') { $fact.HasAudio = $true }
+                }
+            }
+        }
+    }
+    elseif ($item.Kind -eq 'IMG') {
+        $fact.Dims = Get-ImageDimensions $item.File
+        if (-not ($fact.Dims -and $fact.Dims.Megapixels -gt 0)) { $fact.Magic = Get-ImageMagic $item.File }
+    }
+    else {
+        $pages = $null; $pdfErr = ""
+        if ($cfg.HavePdfInfo) {
+            $pr = Invoke-Exe $cfg.PdfInfo @($item.File) -timeoutMs 15000
+            if ($pr.TimedOut) { $pdfErr = "TIMEOUT >15s (likely corrupt)" }
+            elseif ($pr.Out -match 'Encrypted:\s+yes') { $pdfErr = "ENCRYPTED (cannot count)" }
+            elseif ($pr.Err) {
+                $errFull = ($pr.Err -replace "`r?`n",' ').Trim()
+                $pdfErr = "pdfinfo: $errFull"
+            }
+            if ($pr.Out -match 'Pages:\s+(\d+)') { $pages = [int]$Matches[1] }
+        }
+        if (-not $pages -and -not $pdfErr) { $pages = Get-PdfPageCount-Pure $item.File }
+        $fact.Pages = $pages; $fact.PdfErr = $pdfErr
+    }
+    return $fact
+}
+
+function Get-DecodeVerdict {
+    param($cfg, $item)
+    return (Test-VideoDecode $cfg.FFmpeg $item.File ([double]$item.Duration) -timeoutMs ([int]$cfg.DecodeTimeoutMs))
+}
+
+# Black video: every decode point that produced frames is near black, and at least
+# two points did. One black point is an intro or an outro, not a black video, and a
+# point with no luma output (timeout, no frames, unreadable stats) is not black.
+# Returns the overall average luma, or $null when the file is not a black video.
+function Get-BlackAverage {
+    param($points)
+    $seen = @()
+    foreach ($p in @($points)) {
+        if (-not $p) { continue }
+        try { if ([int]$p.N -gt 0) { $seen += $p } } catch { }
+    }
+    if ($seen.Count -lt 2) { return $null }
+    $sum = 0.0; $n = 0
+    foreach ($p in $seen) {
+        if (-not $p.Black) { return $null }
+        $sum += [double]$p.Sum; $n += [int]$p.N
+    }
+    if ($n -le 0) { return $null }
+    return [math]::Round($sum / $n, 1)
+}
+
+# A black video is broken, not a hog: it goes in the broken group like any other
+# unreadable file, and the detail says why.
+function Set-BlackRow {
+    param($row, [double]$avg)
+    $row.Class = 'HOG'; $row.Broken = $true; $row.Severity = 999999
+    $row.Detail = ("black video (avg luma {0:0.0})" -f $avg)
+    Write-Log "VID BLACK [$($row.File)] every decode point is near black (avg luma $avg) - classed broken" "WARN"
+}
+
+# The serial recheck stores its verdict on the fact so the next run does not redo it.
+# Setting a property the object does not carry throws, so it is set through here and
+# a cache entry can never take a run down again.
+function Set-FactRecheck {
+    param($fact, [string]$value)
+    if (-not $fact) { return }
+    try {
+        $p = $null
+        try { $p = $fact.PSObject.Properties['Recheck'] } catch { $p = $null }
+        if ($null -eq $p) { $fact | Add-Member -NotePropertyName 'Recheck' -NotePropertyValue $value -Force }
+        else { $fact.Recheck = $value }
+    } catch {
+        Write-Log "cache: could not store the recheck verdict ($($_.Exception.Message))" "WARN"
+    }
+}
+
+# One entry on the slow list. Outcome is part of the entry from the moment it is made:
+# the serial recheck writes its verdict there and the report counts from it, so no
+# entry can be missing it - the same class of bug as the cached fact above.
+function New-SlowEntry {
+    param($row, $item, $fact, $pending, $points)
+    return [PSCustomObject]@{
+        Row = $row; Item = $item; Fact = $fact
+        Pending = @($pending); Points = @($points); Outcome = ''
+    }
+}
+
+
+# Build the text a worker runspace runs: the functions it needs, then one call.
+function New-WorkerText {
+    param([string[]]$FuncNames, [string]$Call)
+    $defs = ''
+    foreach ($fn in $FuncNames) {
+        $defs += "function $fn { $((Get-Item -Path "function:$fn").Definition) }`n"
+    }
+    $patterns = '@(' + ((@($script:BenignErrPatterns) | ForEach-Object { "'" + ([string]$_ -replace "'", "''") + "'" }) -join ',') + ')'
+    $text = "param(`$cfg, `$item)`n"
+    $text += "try { Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue } catch {}`n"
+    $text += "`$script:BenignErrPatterns = $patterns`n"
+    $text += "`$DecodeMode = '$DecodeMode'`n"
+    $text += "`$DecodeRetryMs = $DecodeRetryMs`n"
+    $text += "`$DecodeTailSec = $DecodeTailSec`n"
+    $lumaFlag = if ($script:LumaCheck) { '$true' } else { '$false' }
+    $text += "`$script:LumaCheck = $lumaFlag`n"
+    $text += "`$LumaBlackMax = $LumaBlackMax`n"
+    $fnList = '@(' + ((@($script:FilterNoisePatterns) | ForEach-Object { "'" + ([string]$_ -replace "'", "''") + "'" }) -join ',') + ')'
+    $text += "`$script:FilterNoisePatterns = $fnList`n"
+    $text += $defs
+    $text += "`n" + $Call
+    return $text
+}
+
+# ---- parallel layer: speed only, never correctness --------------------------
+# Every failure below (pool create, pool open, job submit, worker throws, worker
+# returns nothing, worker never returns) is caught, written to the log, and
+# leaves that slot $null. The caller then does the same work in-process, so a
+# broken pool costs time, never the run and never a classification.
+$script:JobTimeoutSec  = 240
+$script:PoolFaultTotal = 0
+$script:PoolFaultShown = 0
+
+function Write-PoolFault {
+    param([string]$where, $err)
+    $msg = ''
+    try {
+        if ($null -eq $err) { $msg = 'unknown error' }
+        elseif ($err -is [System.Exception]) { $msg = $err.Message }
+        else { $msg = [string]$err }
+    } catch { $msg = 'unprintable error' }
+    if (-not $msg) { $msg = 'unknown error' }
+    $msg = ($msg -replace "`r?`n", ' ').Trim()
+    $script:PoolFaultTotal++
+    if ($script:PoolFaultShown -lt 8) {
+        $script:PoolFaultShown++
+        Write-Log "PARALLEL: $where failed ($msg) - those files run sequentially instead" "WARN"
+    } elseif ($script:PoolFaultShown -eq 8) {
+        $script:PoolFaultShown++
+        Write-Log "PARALLEL: more worker failures in this batch - not logged one by one" "WARN"
+    }
+}
+
+function Start-PoolJob {
+    param($pool, [string]$ScriptText, $Config, $Item, [int]$Idx)
+    $ps = $null
+    try {
+        $ps = [PowerShell]::Create()
+        $ps.RunspacePool = $pool
+        $null = $ps.AddScript($ScriptText).AddArgument($Config).AddArgument($Item)
+        $h = $ps.BeginInvoke()
+        return [PSCustomObject]@{ PS = $ps; Handle = $h; Idx = $Idx }
+    } catch {
+        try { if ($ps) { $ps.Dispose() } } catch { }
+        throw
+    }
+}
+
+# Run one worker call per item, bounded, and return results in input order.
+# A $null slot means "the pool did not deliver" - the caller runs that item in-process.
+function Invoke-Parallel {
+    param([string]$ScriptText, $Config, [object[]]$Items, [int]$Workers, [string]$Activity = 'Working')
+    $out = New-Object object[] $Items.Count
+    if ($Items.Count -eq 0) { return ,$out }
+    $script:PoolFaultShown = 0
+    if ($Workers -le 1) { return ,$out }
+    if (-not $ScriptText) { Write-PoolFault 'worker script' 'worker text is empty'; return ,$out }
+
+    $workers = [Math]::Max(1, [Math]::Min($Workers, $Items.Count))
+    if ($workers -le 1) { return ,$out }
+    $window = [Math]::Max(4, $workers * 4)
+    $queue = New-Object System.Collections.Queue
+    $pool = $null
+    $next = 0
+    $done = 0
+    $abort = $false
+    try {
+        try {
+            $pool = [runspacefactory]::CreateRunspacePool(1, $workers)
+            $pool.Open()
+        } catch {
+            Write-PoolFault 'runspace pool' $_.Exception
+            try { if ($pool) { $pool.Dispose() } } catch { }
+            return ,$out
+        }
+
+        while ($next -lt $Items.Count -and $queue.Count -lt $window) {
+            try { $queue.Enqueue((Start-PoolJob $pool $ScriptText $Config $Items[$next] $next)) }
+            catch { Write-PoolFault "start job $next" $_.Exception; $abort = $true; break }
+            $next++
+        }
+
+        while ($queue.Count -gt 0) {
+            $job = $queue.Dequeue()
+            $done++
+            $curName = ''
+            try { if ($Items[$job.Idx].PSObject.Properties['File']) { $curName = [string]$Items[$job.Idx].File } } catch { }
+            Show-Status $Activity $done $Items.Count $curName
+            if ($abort) {
+                try { $job.PS.Stop() } catch { }
+                try { $job.PS.Dispose() } catch { }
+                continue
+            }
+            try {
+                $finished = $true
+                if ($script:JobTimeoutSec -gt 0 -and $job.Handle) {
+                    $finished = $job.Handle.AsyncWaitHandle.WaitOne([int]($script:JobTimeoutSec * 1000))
+                }
+                if (-not $finished) {
+                    Write-PoolFault "job $($job.Idx)" "no result after $($script:JobTimeoutSec)s"
+                    try { $job.PS.Stop() } catch { }
+                    $abort = $true
+                } else {
+                    $res = $job.PS.EndInvoke($job.Handle)
+                    if ($res -and $res.Count -gt 0) { $out[$job.Idx] = $res[$res.Count - 1] }
+                    else { Write-PoolFault "job $($job.Idx)" 'worker returned no result' }
+                }
+            } catch {
+                Write-PoolFault "job $($job.Idx)" $_.Exception
+                try { $job.PS.Stop() } catch { }
+            } finally {
+                try { $job.PS.Dispose() } catch { }
+            }
+            if (-not $abort) {
+                while ($next -lt $Items.Count -and $queue.Count -lt $window) {
+                    try { $queue.Enqueue((Start-PoolJob $pool $ScriptText $Config $Items[$next] $next)) }
+                    catch { Write-PoolFault "start job $next" $_.Exception; $abort = $true; break }
+                    $next++
+                }
+            }
+        }
+    } catch {
+        Write-PoolFault 'parallel runner' $_.Exception
+    } finally {
+        try { if ($pool) { $pool.Close() } } catch { }
+        try { if ($pool) { $pool.Dispose() } } catch { }
+    }
+    return ,$out
+}
+
+# Every fact has the same shape, and a fact that comes back from the cache must have
+# it too. The cache is JSON written by an earlier run, so a property added to the
+# shape since then is simply not there - and with $ErrorActionPreference = 'Stop',
+# setting a missing property throws ("The property 'Recheck' cannot be found on this
+# object") and takes the caller with it. That is exactly how the videos phase died on
+# a library whose facts were all cached. Every cached fact is completed here, once,
+# so nothing downstream can ever meet a missing property again.
+$script:FactShape = [ordered]@{
+    Kind = ''; Path = ''; Size = 0L; MTime = ''; Duration = $null; Bitrate = $null
+    HasVideo = $false; HasAudio = $false; TimedOut = $false; ProbeErr = ''
+    Dims = $null; Magic = $null; Pages = $null; PdfErr = ''; Recheck = ''
+}
+
+function Complete-Fact {
+    param($fact)
+    if (-not $fact) { return $fact }
+    foreach ($k in @($script:FactShape.Keys)) {
+        $has = $false
+        try { $has = ($null -ne $fact.PSObject.Properties[$k]) } catch { $has = $false }
+        if (-not $has) {
+            try { $fact | Add-Member -NotePropertyName $k -NotePropertyValue $script:FactShape[$k] -Force } catch { }
+        }
+    }
+    return $fact
+}
+
+# Cache: path + size + last-write time keyed facts, so an unchanged file is never probed twice.
+function Read-FactCache {
+    param([string]$path, [string]$sig)
+    $map = @{}
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $map }
+    try {
+        $raw = Get-Content -LiteralPath $path -Raw -Encoding UTF8 -ErrorAction Stop
+        if (-not $raw) { return $map }
+        $obj = $raw | ConvertFrom-Json -ErrorAction Stop
+        if ([string]$obj.Sig -ne $sig) { return $map }
+        foreach ($e in @($obj.Files)) {
+            if ($e -and $e.Path) { $map[[string]$e.Path] = (Complete-Fact $e) }
+        }
+    } catch { Write-Log "Cache read skipped: $($_.Exception.Message)" "WARN" }
+    return $map
+}
+
+function Save-FactCache {
+    param([string]$path, [string]$sig)
+    try {
+        $all = @{}
+        foreach ($k in $script:FactCache.Keys) { $all[$k] = $script:FactCache[$k] }
+        foreach ($k in $script:FactStore.Keys) { $all[$k] = $script:FactStore[$k] }
+        $files = New-Object System.Collections.ArrayList
+        foreach ($k in ($all.Keys | Sort-Object)) {
+            $e = $all[$k]
+            if (-not $e) { continue }
+            if (-not $script:FactStore.ContainsKey($k)) {
+                # entries from an earlier scan of another folder: keep only while the file is unchanged
+                try {
+                    $fi = Get-Item -LiteralPath $k -ErrorAction Stop
+                    if ([long]$fi.Length -ne [long]$e.Size) { continue }
+                    if ($fi.LastWriteTimeUtc.Ticks.ToString() -ne [string]$e.MTime) { continue }
+                } catch { continue }
+            }
+            [void]$files.Add($e)
+        }
+        $obj = [PSCustomObject]@{ Sig = $sig; Saved = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); Files = $files }
+        Set-Content -LiteralPath $path -Value ($obj | ConvertTo-Json -Depth 6 -Compress) -Encoding UTF8 -Force
+    } catch { Write-Log "Cache write skipped: $($_.Exception.Message)" "WARN" }
+}
+
+function Get-CachedFact {
+    param([string]$kind, $file)
+    if (-not $script:FactCache) { return $null }
+    $e = Complete-Fact $script:FactCache[$file.FullName]
+    if (-not $e) { return $null }
+    if ([string]$e.Kind -ne $kind) { return $null }
+    if ([long]$e.Size -ne [long]$file.Length) { return $null }
+    if ([string]$e.MTime -ne $file.LastWriteTimeUtc.Ticks.ToString()) { return $null }
+    return $e
+}
+
+# Facts for a whole list: cache hits first, the rest probed in parallel, in input order.
+# Anything the pool does not deliver is done in-process, so the facts (and therefore
+# the classification) are identical whether the pool worked or not.
+function Get-FactsBatch {
+    param([string]$Kind, $Files)
+    $n = $Files.Count
+    $facts = New-Object object[] $n
+    $need = New-Object System.Collections.ArrayList
+    for ($k = 0; $k -lt $n; $k++) {
+        $f = $Files[$k]
+        if ($f.Length -eq 0) { continue }
+        $cached = Get-CachedFact $Kind $f
+        if ($cached) {
+            $facts[$k] = $cached
+            $script:FactStore[$f.FullName] = $cached
+            $script:CacheHits++
+        } else { [void]$need.Add($k) }
+    }
+    if ($need.Count -gt 0) {
+        $script:CacheMiss += $need.Count
+        $lbl = switch ($Kind) {
+            'VID' { 'probing videos' }
+            'IMG' { 'probing photos' }
+            'PDF' { 'probing PDFs' }
+            default { "probing $Kind" }
+        }
+        $items = New-Object object[] $need.Count
+        for ($j = 0; $j -lt $need.Count; $j++) { $items[$j] = New-FactItem $Files[$need[$j]] $Kind }
+        Start-Phase $lbl $items.Count
+        $probed = $null
+        try { $probed = Invoke-Parallel $script:FactWorkerText $script:FactCfg $items $ParallelWorkers $lbl }
+        catch { Write-PoolFault "probe batch $Kind" $_.Exception; $probed = $null }
+        $seq = 0
+        for ($j = 0; $j -lt $items.Count; $j++) {
+            $res = $null
+            try { if ($probed) { $res = $probed[$j] } } catch { $res = $null }
+            if (-not $res) {
+                $seq++
+                Show-Status $lbl ($j + 1) $items.Count $items[$j].File
+                try { $res = Get-FileFacts $script:FactCfg $items[$j] }
+                catch { Write-PoolFault "sequential facts for $($items[$j].File)" $_.Exception; $res = $null }
+            }
+            $facts[$need[$j]] = $res
+            if ($res) { $script:FactStore[[string]$res.Path] = $res }
+        }
+        if ($seq -gt 0) { Write-Log "Facts $Kind : $seq of $($items.Count) file(s) probed sequentially (in-process)" "INFO" }
+        Complete-Phase
+    }
+    return ,$facts
+}
+
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+try {
+    Clear-Host
+    Write-Host "===============================================" -ForegroundColor Cyan
+    Write-Host "  Media Hog Detector" -ForegroundColor Cyan
+    Write-Host "===============================================`n" -ForegroundColor Cyan
+
+    # --- PROMPT 1: decode mode (1=Thorough default, 2=Fast) ---
+    Write-Host "Decode check mode:" -ForegroundColor Cyan
+    Write-Host "  1) Thorough (default) - 3 points (start, last $DecodeTailSec s, 90%). Catches start + middle + end." -ForegroundColor Green
+    Write-Host "     A point that times out under load is rechecked one file at a time before it counts." -ForegroundColor DarkGray
+    Write-Host "  2) Fast               - 1 point (start).     ~0.5s/file. Catches truly broken files."
+    Write-Host "Choose [1/2] (Enter=1): " -NoNewline
+    $modeKey = '1'
+    try { $modeKey = [Console]::ReadKey($true).KeyChar } catch { }
+    Write-Host $modeKey
+    if ($modeKey -eq '2') { $DecodeMode = 'fast' } else { $DecodeMode = 'thorough' }
+    Write-Host "Mode: $DecodeMode`n" -ForegroundColor Yellow
+
+    Write-Log "=== Media Hog Detector started ==="
+    Write-Log "Script dir : $ScriptDir"
+    Write-Log "SuspiciousMBPerMin=$SuspiciousMBPerMin DecodeTimeoutMs=$DecodeTimeoutMs Mode=$DecodeMode"
+    Write-Log "Parallel: workers=$ParallelWorkers (1 = sequential, no runspace pool), worker timeout=$($script:JobTimeoutSec)s"
+
+    # --- Tools ---
+    $ffprobe = Find-FFProbe
+    $haveFFProbe = $false
+    if ($ffprobe) {
+        $vr = Invoke-Exe $ffprobe @('-version')
+        if ($vr.Out -match 'ffprobe version') {
+            $haveFFProbe = $true
+            Write-Host "ffprobe  : $ffprobe" -ForegroundColor DarkGray
+        } else { Write-Host "ffprobe  : FAILED ($($vr.Err))" -ForegroundColor Red }
+    } else { Write-Host "ffprobe  : NOT FOUND" -ForegroundColor Yellow }
+
+    $ffmpeg = Find-FFmpeg $ffprobe
+    $haveFFmpeg = $false
+    if ($ffmpeg) {
+        $vr = Invoke-Exe $ffmpeg @('-version')
+        if ($vr.Out -match 'ffmpeg version') {
+            $haveFFmpeg = $true
+            Write-Host "ffmpeg   : $ffmpeg  (decode mode: $DecodeMode)" -ForegroundColor DarkGray
+        } else { Write-Host "ffmpeg   : FAILED (decode check disabled)" -ForegroundColor Yellow }
+    } else { Write-Host "ffmpeg   : NOT FOUND (decode check disabled)" -ForegroundColor Yellow }
+
+    # Black-video check: does this ffmpeg accept the luma filter chain? One throwaway
+    # run on a generated black frame, at startup only. If it fails, the black check is
+    # simply off and every decode point runs exactly as it did before.
+    if ($haveFFmpeg) {
+        $lumaArgs = @('-hide_banner','-v','error','-f','lavfi','-i','color=black:s=64x64:r=10:d=1','-vf','fps=1,signalstats,metadata=mode=print:file=-','-f','null','-')
+        $lr = Invoke-Exe $ffmpeg $lumaArgs -timeoutMs 20000
+        if ((-not $lr.TimedOut) -and $lr.Out -match 'lavfi\.signalstats\.YAVG=') { $script:LumaCheck = $true }
+        if ($script:LumaCheck) {
+            Write-Host "black    : check on (avg luma taken from the decode runs, no extra ffmpeg run)" -ForegroundColor DarkGray
+        } else {
+            Write-Host "black    : check unavailable (this ffmpeg rejected the signalstats filter)" -ForegroundColor Yellow
+        }
+    }
+
+    $pdfinfo = Find-PdfInfo
+    $havePdfInfo = $false
+    if ($pdfinfo) {
+        $vr = Invoke-Exe $pdfinfo @('-v')
+        if (($vr.Out + "`n" + $vr.Err) -match 'pdfinfo version') {
+            $havePdfInfo = $true
+            Write-Host "pdfinfo  : $pdfinfo" -ForegroundColor DarkGray
+        }
+    }
+    if (-not $havePdfInfo) { Write-Host "pdfinfo  : NOT FOUND (PDFs use pure-PS)" -ForegroundColor Yellow }
+
+    # --- Send To shortcut: one fixed entry, pointing at this copy, done on start ---
+    try { Update-SendToShortcut $BatPath 'Video Hog' 'hog' } catch { Write-Log "Send To: $($_.Exception.Message)" "WARN" }
+
+    # --- Speed layer: config for workers, worker scripts, fact cache ---
+    $script:FactCfg = [PSCustomObject]@{
+        FFProbe = $ffprobe; FFmpeg = $ffmpeg; PdfInfo = $pdfinfo
+        HaveFFmpeg = $haveFFmpeg; HavePdfInfo = $havePdfInfo
+        DecodeMode = $DecodeMode; DecodeTimeoutMs = $DecodeTimeoutMs; DecodeRetryMs = $DecodeRetryMs
+    }
+    $script:FactWorkerText = New-WorkerText @('Invoke-Exe','Test-IsBenignError','Get-FirstFatalError','Test-VideoDecode','Get-ImageDimensions','Get-ImageMagic','Get-PdfPageCount-Pure','Get-FileFacts') 'Get-FileFacts $cfg $item'
+    $script:DecodeWorkerText = New-WorkerText @('Invoke-Exe','Test-IsBenignError','Get-FirstFatalError','Test-VideoDecode','Get-DecodeVerdict') 'Get-DecodeVerdict $cfg $item'
+    $cachePath = Join-Path $ScriptDir 'VideoHogDetector.cache.json'
+    # Signature covers only what changes a cached FACT (probe / dimensions / page count).
+    # Decode timings do not change a fact, so the historical "|4000" is kept verbatim to
+    # keep existing caches valid across this change (no forced re-probe of the library).
+    $cacheSig  = "v1|$DecodeMode|$DecodeTimeoutMs|4000"
+    $script:FactCache = Read-FactCache $cachePath $cacheSig
+    if ($ParallelWorkers -le 1) {
+        Write-Host "Workers  : 1  (sequential, no runspace pool)  (cache: $($script:FactCache.Count) known files)" -ForegroundColor DarkGray
+    } else {
+        Write-Host "Workers  : $ParallelWorkers  (cache: $($script:FactCache.Count) known files)" -ForegroundColor DarkGray
+    }
+    Write-Host ""
+
+    # --- Scan dir ---
+    $scanDir = $ScanArg
+    if ([string]::IsNullOrWhiteSpace($scanDir)) {
+        $scanDir = $ScriptDir
+        Write-Host "Mode      : script location" -ForegroundColor DarkGray
+    } else {
+        Write-Host "Mode      : Send To argument" -ForegroundColor DarkGray
+        if (Test-Path -LiteralPath $scanDir -PathType Leaf) { $scanDir = Split-Path -Parent $scanDir }
+    }
+    if (-not (Test-Path -LiteralPath $scanDir -PathType Container)) {
+        Write-Host "Scan folder not found: $scanDir" -ForegroundColor Red
+        return
+    }
+    $scanDir = (Resolve-Path -LiteralPath $scanDir).Path
+    Write-Host "Scan dir  : $scanDir" -ForegroundColor Green
+
+    $videoExts = @('.mp4','.m4v','.mkv','.avi','.mov','.wmv','.flv','.webm','.ts','.m2ts','.mts',
+                   '.mpg','.mpeg','.m2v','.3gp','.3g2','.rm','.rmvb','.vob','.ogv','.f4v',
+                   '.asf','.divx','.mxf','.dv')
+    $photoExts = @('.jpg','.jpeg','.jfif','.png','.webp','.bmp','.tiff','.tif','.gif','.heic','.heif','.avif')
+    $pdfExts   = @('.pdf')
+
+    # --- Enumerate ALL files ---
+    Write-Host "Enumerating files..." -ForegroundColor DarkGray
+    $enumSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $allFiles = @(Get-ChildItem -LiteralPath $scanDir -Recurse -File -ErrorAction SilentlyContinue)
+    $enumSw.Stop()
+    Write-Host ("Enumerated {0} file(s) in {1}" -f $allFiles.Count, (Format-Eta $enumSw.Elapsed.TotalSeconds)) -ForegroundColor DarkGray
+
+    # --- Detect existing reports ---
+    $rootReportPath = $null
+    $reportFolders = @{}
+    foreach ($rf in ($allFiles | Where-Object { $_.Name -ieq 'videohogdeletoo.txt' })) {
+        $rfFolder = $rf.Directory.FullName
+        if ($rfFolder -ieq $scanDir) { $rootReportPath = $rf.FullName }
+        else { $reportFolders[$rfFolder] = $rf.FullName }
+    }
+    $existingReportCount = $reportFolders.Count + $(if ($rootReportPath) { 1 } else { 0 })
+
+    # --- PROMPT 2: handling (only if reports exist) ---
+    if ($existingReportCount -gt 0) {
+        Write-Host ""
+        Write-Host "Existing reports found: $existingReportCount" -ForegroundColor Yellow
+        if ($rootReportPath)  { Write-Host "  [ROOT] $rootReportPath" -ForegroundColor DarkGray }
+        foreach ($rpt in $reportFolders.Values) { Write-Host "  [SUB ] $rpt" -ForegroundColor DarkGray }
+        Write-Host ""
+        Write-Host "Choose how to handle existing reports:" -ForegroundColor Cyan
+        Write-Host "  1) Skip (default) - Don't scan anything. Keep existing reports as-is." -ForegroundColor Green
+        Write-Host "  2) Inherit        - Skip subfolders with reports, scan root + new, merge reports at bottom." -ForegroundColor Yellow
+        Write-Host "  3) Override       - Rescan everything fresh. Replace root report. (sub reports become STALE)"
+        Write-Host "Choose [1/2/3] (Enter=1): " -NoNewline
+        $handlingKey = '1'
+        try { $handlingKey = [Console]::ReadKey($true).KeyChar } catch {}
+        Write-Host $handlingKey
+        if ($handlingKey -eq '3') { $Handling = 'override' }
+        elseif ($handlingKey -eq '2') { $Handling = 'inherit' }
+        else { $Handling = 'skip' }
+        Write-Host "Handling: $Handling`n" -ForegroundColor Yellow
+
+        if ($Handling -eq 'skip') {
+            Write-Host "===============================================" -ForegroundColor Cyan
+            Write-Host "  SKIPPED" -ForegroundColor Yellow
+            Write-Host "===============================================" -ForegroundColor Cyan
+            Write-Host "Scan skipped per user choice. Existing reports preserved:" -ForegroundColor Green
+            if ($rootReportPath) { Write-Host "  [ROOT] $rootReportPath" -ForegroundColor White }
+            foreach ($rpt in $reportFolders.Values) { Write-Host "  [SUB ] $rpt" -ForegroundColor White }
+            Write-Host ""
+            Write-Log "User chose SKIP. No scan performed. Existing reports preserved."
+            return
+        }
+    } else {
+        $Handling = 'override'
+    }
+
+    # --- Restart timer after all prompts ---
+    $sw.Restart()
+
+    # --- Classify: own files vs inherited ---
+    $ownVideoFiles = @()
+    $ownPhotoFiles = @()
+    $ownPdfFiles   = @()
+    $inheritedReports = @{}
+    $skippedFileCount = 0
+
+    if ($Handling -eq 'override') {
+        foreach ($f in $allFiles) {
+            $ext = $f.Extension.ToLower()
+            if ($videoExts -contains $ext)     { $ownVideoFiles += $f }
+            elseif ($photoExts -contains $ext) { $ownPhotoFiles += $f }
+            elseif ($pdfExts -contains $ext)   { $ownPdfFiles   += $f }
+        }
+    } else {
+        foreach ($f in $allFiles) {
+            $ext = $f.Extension.ToLower()
+            $isMedia = ($videoExts -contains $ext) -or ($photoExts -contains $ext) -or ($pdfExts -contains $ext)
+            if (-not $isMedia) { continue }
+            $inReport = Test-InReportedFolder $f.FullName $scanDir $reportFolders
+            if ($inReport) {
+                $skippedFileCount++
+                $inheritedReports[$inReport] = $true
+            } else {
+                if ($videoExts -contains $ext)     { $ownVideoFiles += $f }
+                elseif ($photoExts -contains $ext) { $ownPhotoFiles += $f }
+                elseif ($pdfExts -contains $ext)   { $ownPdfFiles   += $f }
+            }
+        }
+    }
+    $inheritedFolderCount = $inheritedReports.Count
+
+    Write-Host "Found: $($ownVideoFiles.Count) videos, $($ownPhotoFiles.Count) photos, $($ownPdfFiles.Count) PDFs (own scan)" -ForegroundColor Cyan
+    if ($inheritedFolderCount -gt 0) {
+        Write-Host "Inheriting: $inheritedFolderCount folder(s), $skippedFileCount media files skipped" -ForegroundColor Yellow
+    }
+    Write-Host ""
+    Write-Log "Files: V=$($ownVideoFiles.Count) IMG=$($ownPhotoFiles.Count) PDF=$($ownPdfFiles.Count) | InheritedFolders=$inheritedFolderCount SkippedMedia=$skippedFileCount | Handling=$Handling"
+
+    if ($ownVideoFiles.Count + $ownPhotoFiles.Count + $ownPdfFiles.Count -eq 0) {
+        if ($inheritedReports.Count -gt 0) {
+            Write-Host "No own media to scan. Writing inherited-only report..." -ForegroundColor Yellow
+        } else {
+            Write-Host "No media files found." -ForegroundColor Yellow
+            return
+        }
+    }
+
+    $results = New-Object System.Collections.Generic.List[object]
+    $videoProblem = 0
+    $decodeChecked = 0
+    $decodeFailed = 0
+    $videoUnverified = 0
+    $recheckNeeded = 0
+    $recheckPassed = 0
+    $recheckCached = 0
+    $recheckSkipped = 0
+    $recheckSuspect = 0
+    $recheckBudget = 0
+    $recheckStopped = 0
+    $recheckBroken = 0
+    $recheckBlack = 0
+    $blackVideos = 0
+    $photoProblem = 0
+    $photoUnverified = 0
+    $pdfProblem = 0
+
+    $phaseErrors = New-Object System.Collections.ArrayList
+    try {
+        # ============ VIDEOS ============
+        if ($haveFFProbe -and $ownVideoFiles.Count -gt 0) {
+            $videoFacts = Get-FactsBatch 'VID' $ownVideoFiles
+            $decodeQueue = New-Object System.Collections.ArrayList
+            $i = 0
+            Start-Phase 'classifying videos' $ownVideoFiles.Count
+            foreach ($f in $ownVideoFiles) {
+                $i++
+                Show-Status 'classifying videos' $i $ownVideoFiles.Count $f.FullName
+                $sizeMB = $f.Length / 1MB
+                $ext = $f.Extension.ToLower()
+
+                if ($f.Length -eq 0) {
+                    $videoProblem++
+                    $results.Add([PSCustomObject]@{
+                        Type = 'VID'; MetricValue = $null; Severity = 999999; Class = 'HOG'; Broken = $true
+                        SizeMB = 0; Detail = "EMPTY FILE (0 bytes)"; File = $f.FullName
+                    }) | Out-Null
+                    continue
+                }
+
+                $fact = $videoFacts[$i - 1]
+                $duration = $fact.Duration; $bitrate = $fact.Bitrate
+                $hasVideo = $fact.HasVideo; $hasAudio = $fact.HasAudio
+                $timedOut = $fact.TimedOut; $probeErr = $fact.ProbeErr
+
+                $problem = $null; $mbPerMin = $null; $unverified = $false; $unverifiedWhy = ''
+                $decodePending = $false; $dItem = $null; $structWhy = $null
+
+                if ($timedOut) { $unverified = $true; $unverifiedWhy = 'ffprobe timeout' }
+                elseif (-not $hasVideo -and -not $hasAudio) {
+                    if ($probeErr) {
+                        $errFull = ($probeErr -replace "`r?`n",' ').Trim()
+                        $problem = "PROBE ERROR: $errFull"
+                    } else { $problem = "NO STREAMS (corrupt)" }
+                }
+                elseif (-not $hasVideo) {
+                    if ($bitrate -and $bitrate -gt 0) {
+                        $mbPerMin = $bitrate * 60 / 8 / 1048576
+                        $duration = $f.Length * 8 / $bitrate
+                    } elseif ($duration -and $duration -gt 0) {
+                        $mbPerMin = $sizeMB / ($duration / 60)
+                    }
+                    $problem = "AUDIO-ONLY (no video stream)"
+                }
+                else {
+                    if ($bitrate -and $bitrate -gt 0) {
+                        $mbPerMin = $bitrate * 60 / 8 / 1048576
+                        $duration = $f.Length * 8 / $bitrate
+                    } elseif ($duration -and $duration -gt 0) {
+                        $mbPerMin = $sizeMB / ($duration / 60)
+                    } else { $problem = "NO DURATION (corrupt header)" }
+
+                    # Decode only where the result can change the verdict: a low-bitrate file that
+                    # would otherwise pass as OK. HOG files are re-encoded anyway and are never decoded.
+                    if (-not $problem -and $haveFFmpeg -and $mbPerMin -lt $SuspiciousMBPerMin -and $duration -gt 60) {
+                        # structure first: it is free, and a header that does not describe
+                        # the file is already enough to call it SUSPECT - no decode needed
+                        $structWhy = Test-VideoStructure $fact $f.Length
+                        if ($structWhy) {
+                            $decodePending = $false
+                        } else {
+                            $decodeChecked++
+                            $decodePending = $true
+                            $dItem = [PSCustomObject]@{ File = $f.FullName; Duration = $duration }
+                        }
+                    }
+                }
+
+                if ($problem) {
+                    $videoProblem++
+                    $problem = ($problem -replace "`r?`n",' ').Trim()
+                    $mv = if ($mbPerMin) { [math]::Round($mbPerMin, 2) } else { $null }
+                    $results.Add([PSCustomObject]@{
+                        Type = 'VID'; MetricValue = $mv; Severity = 999999; Class = 'HOG'; Broken = $true
+                        SizeMB = [math]::Round($sizeMB, 1); Detail = $problem; File = $f.FullName
+                    }) | Out-Null
+                }
+                elseif ($null -ne $mbPerMin) {
+                    $sev = $mbPerMin / 30
+                    $cls = if ($sev -ge 1) { 'HOG' } elseif ($sev -ge 0.5) { 'MINIHOG' } else { 'OK' }
+                    $detail = Format-Duration $duration
+                    if ($unverified) { $detail = "SUSPECT ($unverifiedWhy) - $detail" }
+                    if ($structWhy) {
+                        $cls = 'SUSPECT'
+                        $videoUnverified++
+                        $detail = "SUSPECT (structure: $structWhy) - $detail"
+                        Write-Log "VID SUSPECT [$($f.FullName)] structure: $structWhy" "WARN"
+                    }
+                    $row = [PSCustomObject]@{
+                        Type = 'VID'; MetricValue = [math]::Round($mbPerMin, 2); Severity = $sev; Class = $cls; Broken = $false
+                        SizeMB = [math]::Round($sizeMB, 1); Detail = $detail; File = $f.FullName
+                    }
+                    $results.Add($row) | Out-Null
+                    if ($decodePending) { [void]$decodeQueue.Add([PSCustomObject]@{ Row = $row; Item = $dItem; Fact = $fact; Done = $false }) }
+                }
+                elseif ($unverified) {
+                    $videoUnverified++
+                    $results.Add([PSCustomObject]@{
+                        Type = 'VID'; MetricValue = $null; Severity = 0; Class = 'SUSPECT'
+                        SizeMB = [math]::Round($sizeMB, 1); Detail = "SUSPECT ($unverifiedWhy)"; File = $f.FullName
+                    }) | Out-Null
+                }
+            }
+            Complete-Phase
+
+            # --- decode checks: parallel, applied in file order ---
+            if ($decodeQueue.Count -gt 0) {
+                $slowList = New-Object System.Collections.ArrayList
+                # Nothing in here may take the videos phase down. Every row is already in
+                # $results, so a throw costs at most the verdicts that had not been applied
+                # yet: it is logged, the affected file is classed SUSPECT (never a silent
+                # OK), and the run carries on to the report.
+                try {
+                    Start-Phase 'decode checks' $decodeQueue.Count
+                    $dItems = New-Object object[] $decodeQueue.Count
+                    for ($k = 0; $k -lt $decodeQueue.Count; $k++) { $dItems[$k] = $decodeQueue[$k].Item }
+                    $dVerdicts = $null
+                    try { $dVerdicts = Invoke-Parallel $script:DecodeWorkerText $script:FactCfg $dItems $ParallelWorkers 'decode checks' }
+                    catch { Write-PoolFault 'decode batch' $_.Exception; $dVerdicts = $null }
+                    for ($k = 0; $k -lt $decodeQueue.Count; $k++) {
+                        # one file may never take the batch down: each verdict is applied in
+                        # its own try, and the finally marks the file as decided
+                        try {
+                            $row = $decodeQueue[$k].Row
+                            $dItem = $dItems[$k]
+                            $dFact = $decodeQueue[$k].Fact
+                            $decRes = $null
+                            if ($dVerdicts) { $decRes = $dVerdicts[$k] }
+                            if (-not $decRes) {
+                                Show-Status 'decode checks' ($k + 1) $decodeQueue.Count $row.File
+                                try { $decRes = Get-DecodeVerdict $script:FactCfg $dItem }
+                                catch { Write-PoolFault "sequential decode for $($row.File)" $_.Exception; $decRes = $null }
+                            }
+                            if (-not $decRes) {
+                                # no verdict at all: the serial recheck decides this file, never a guess here
+                                [void]$slowList.Add((New-SlowEntry $row $dItem $dFact @('start','tail') @()))
+                                Write-Log "VID DECODE NO RESULT [$($row.File)] queued for the serial recheck" "WARN"
+                                continue
+                            }
+                            $dStatus = [string]$decRes.Status
+                            if ($dStatus -eq 'CORRUPT') {
+                                $decodeFailed++
+                                $videoProblem++
+                                $row.Class = 'HOG'; $row.Broken = $true; $row.Severity = 999999
+                                $row.Detail = ([string]$decRes.Message -replace "`r?`n",' ').Trim()
+                                Write-Log "VID BROKEN [$($row.File)] $($decRes.Message)" "WARN"
+                            } elseif ($dStatus -eq 'UNVERIFIED') {
+                                # A timeout under load is not evidence about the file. Keep the
+                                # size-based class for now and decide it one file at a time below.
+                                [void]$slowList.Add((New-SlowEntry $row $dItem $dFact $decRes.Pending $decRes.Points))
+                                Write-Log "VID DECODE TIMEOUT [$($row.File)] pending - serial recheck" "INFO"
+                            } else {
+                                Write-Log "VID DECODE OK [$($row.File)]" "INFO"
+                                $lumaAvg = Get-BlackAverage @($decRes.Points)
+                                if ($null -ne $lumaAvg) {
+                                    $blackVideos++
+                                    $videoProblem++
+                                    Set-BlackRow $row $lumaAvg
+                                }
+                            }
+                        } catch {
+                            $dErr = $_.Exception.Message
+                            if (-not $dErr) { $dErr = 'unknown error' }
+                            $decodeQueue[$k].Row.Class = 'SUSPECT'
+                            if ($decodeQueue[$k].Row.Detail -notmatch '^SUSPECT') { $decodeQueue[$k].Row.Detail = "SUSPECT (decode check error) - $($decodeQueue[$k].Row.Detail)" }
+                            $videoUnverified++
+                            Write-Log "VID DECODE ERROR [$($decodeQueue[$k].Row.File)] $dErr - classed SUSPECT, the batch continues" "WARN"
+                        } finally {
+                            $decodeQueue[$k].Done = $true
+                        }
+                    }
+                    Complete-Phase
+
+                    # --- serial recheck: one ffmpeg at a time, only the files that timed out ---
+                    # 8 workers hammering one disk is what produced most timeouts, so the same
+                    # points are retried here with nothing else running. Only a file that also
+                    # times out alone, with $DecodeRecheckMs to itself, is called SUSPECT.
+                    # Each file is decided inside its own try, so one bad fact can never end
+                    # the phase again.
+                    if ($slowList.Count -gt 0) {
+                        Start-Phase 'rechecking slow files' $slowList.Count
+                        # What this phase can cost, said before it starts. One file at a
+                        # time, one budget for the whole file, and a hard stop for the
+                        # phase. The status line carries elapsed and time left, so a long
+                        # recheck can never look like a hang.
+                        $rcWorst = [Math]::Min($RecheckPhaseMaxSec, [int][Math]::Ceiling(($slowList.Count * $RecheckBudgetMs) / 1000))
+                        Write-Host ("  {0}s per file, {1} file(s), worst case {2} - the phase stops at {3}" -f [int]($RecheckBudgetMs/1000), $slowList.Count, (Format-Eta $rcWorst), (Format-Eta $RecheckPhaseMaxSec)) -ForegroundColor DarkGray
+                        Write-Log "RECHECK budget=$([int]($RecheckBudgetMs/1000))s per file, phase stop=$RecheckPhaseMaxSec s, files=$($slowList.Count)" "INFO"
+                        $rcPhaseSw = [System.Diagnostics.Stopwatch]::StartNew()
+                        $n = 0
+                        foreach ($s in $slowList) {
+                            $n++
+                            if ($rcPhaseSw.Elapsed.TotalSeconds -ge $RecheckPhaseMaxSec) { break }
+                            try {
+                                Show-Status 'rechecking slow files' $n $slowList.Count $s.Row.File
+                                $known = ''
+                                if ($s.Fact) { $known = [string]$s.Fact.Recheck }
+                                if ($known -eq 'ok') {
+                                    # same bytes, already verified one file at a time on an earlier run
+                                    $s.Outcome = 'cached'
+                                    $recheckCached++
+                                    Write-Log "VID RECHECK CACHED OK [$($s.Row.File)]" "INFO"
+                                    continue
+                                }
+                                if ($known -like 'black|*') {
+                                    $cachedAvg = 0.0
+                                    try { $cachedAvg = [double]$known.Substring(6) } catch { $cachedAvg = 0.0 }
+                                    $s.Outcome = 'black'
+                                    $recheckCached++
+                                    $blackVideos++
+                                    $videoProblem++
+                                    Set-BlackRow $s.Row $cachedAvg
+                                    continue
+                                }
+                                $rcPoints = @($s.Pending)
+                                if ($DecodeMode -eq 'thorough' -and ([double]$s.Item.Duration) -gt 120) { $rcPoints += 'mid' }
+                                $rc = $null
+                                try { $rc = Test-VideoDecode $script:FactCfg.FFmpeg $s.Item.File ([double]$s.Item.Duration) -timeoutMs $DecodeRecheckMs -OnlyPoints $rcPoints -retryMs 0 -TotalBudgetMs $RecheckBudgetMs }
+                                catch { Write-PoolFault "serial recheck for $($s.Row.File)" $_.Exception; $rc = $null }
+                                if (-not $rc) {
+                                    # no verdict is not a pass: it is exactly what SUSPECT means here
+                                    $s.Outcome = 'undecided'
+                                    $recheckSkipped++
+                                    $s.Row.Class = 'SUSPECT'
+                                    if ($s.Row.Detail -notmatch '^SUSPECT') { $s.Row.Detail = "SUSPECT (recheck did not run) - $($s.Row.Detail)" }
+                                    $videoUnverified++
+                                    Write-Log "VID RECHECK DID NOT RUN [$($s.Row.File)] classed SUSPECT" "WARN"
+                                    continue
+                                }
+                                if ([string]$rc.Status -eq 'CORRUPT') {
+                                    $s.Outcome = 'broken'
+                                    $decodeFailed++
+                                    $videoProblem++
+                                    $s.Row.Class = 'HOG'; $s.Row.Broken = $true; $s.Row.Severity = 999999
+                                    $s.Row.Detail = ([string]$rc.Message -replace "`r?`n",' ').Trim()
+                                    Write-Log "VID BROKEN [$($s.Row.File)] $($rc.Message) (serial recheck)" "WARN"
+                                    continue
+                                }
+                                if ([string]$rc.Status -eq 'UNVERIFIED') {
+                                    $videoUnverified++
+                                    $s.Row.Class = 'SUSPECT'
+                                    if ($rc.BudgetOut) {
+                                        # the whole per-file budget went by without a verdict
+                                        $s.Outcome = 'budget'
+                                        $recheckBudget++
+                                        $btxt = "SUSPECT (recheck budget $([int]($RecheckBudgetMs/1000))s spent without a verdict)"
+                                        if ($s.Row.Detail -notmatch '^SUSPECT') { $s.Row.Detail = "$btxt - $($s.Row.Detail)" }
+                                        Write-Log "VID RECHECK BUDGET [$($s.Row.File)] $([int]($RecheckBudgetMs/1000))s spent, no verdict - classed SUSPECT" "WARN"
+                                    } else {
+                                        $s.Outcome = 'suspect'
+                                        $recheckSuspect++
+                                        if ($s.Row.Detail -notmatch '^SUSPECT') { $s.Row.Detail = "SUSPECT (decode timeout within the $([int]($RecheckBudgetMs/1000))s recheck budget) - $($s.Row.Detail)" }
+                                        Write-Log "VID DECODE UNVERIFIED [$($s.Row.File)] still timing out on the serial recheck" "WARN"
+                                    }
+                                    continue
+                                }
+                                $lumaAvg = Get-BlackAverage (@($s.Points) + @($rc.Points))
+                                if ($null -ne $lumaAvg) {
+                                    $s.Outcome = 'black'
+                                    $blackVideos++
+                                    $videoProblem++
+                                    Set-BlackRow $s.Row $lumaAvg
+                                    Set-FactRecheck $s.Fact "black|$lumaAvg"
+                                } else {
+                                    $s.Outcome = 'passed'
+                                    $recheckPassed++
+                                    Set-FactRecheck $s.Fact 'ok'
+                                    Write-Log "VID RECHECK OK [$($s.Row.File)] passed one file at a time" "INFO"
+                                }
+                            } catch {
+                                $s.Outcome = 'error'
+                                $recheckSkipped++
+                                $s.Row.Class = 'SUSPECT'
+                                if ($s.Row.Detail -notmatch '^SUSPECT') { $s.Row.Detail = "SUSPECT (recheck error) - $($s.Row.Detail)" }
+                                $videoUnverified++
+                                $em = $_.Exception.Message
+                                if (-not $em) { $em = 'unknown error' }
+                                Write-Log "VID RECHECK ERROR [$($s.Row.File)] $em - classed SUSPECT, the phase continues" "WARN"
+                            }
+                        }
+                        # the phase limit: whatever the budget did not reach is SUSPECT with
+                        # the reason, and the run still goes on to the report
+                        $rcLeft = @($slowList | Where-Object { -not $_.Outcome })
+                        if ($rcLeft.Count -gt 0 -and $rcPhaseSw.Elapsed.TotalSeconds -ge $RecheckPhaseMaxSec) {
+                            foreach ($s in $rcLeft) {
+                                $s.Outcome = 'stopped'
+                                $s.Row.Class = 'SUSPECT'
+                                if ($s.Row.Detail -notmatch '^SUSPECT') { $s.Row.Detail = "SUSPECT (recheck stopped at the $(Format-Eta $RecheckPhaseMaxSec) phase limit) - $($s.Row.Detail)" }
+                                $videoUnverified++
+                            }
+                            Write-Log "RECHECK PHASE STOP: $([int]($RecheckPhaseMaxSec/60))m limit reached, $($rcLeft.Count) file(s) classed SUSPECT" "WARN"
+                            Write-Host ("  recheck stopped at the {0} limit - {1} file(s) left classed SUSPECT" -f (Format-Eta $RecheckPhaseMaxSec), $rcLeft.Count) -ForegroundColor Yellow
+                        }
+                        Complete-Phase
+                    }
+                } catch {
+                    $deMsg = $_.Exception.Message
+                    if (-not $deMsg) { $deMsg = 'unknown error' }
+                    [void]$phaseErrors.Add("decode checks stopped early: $deMsg")
+                    Write-Log "DECODE CHECKS STOPPED: $deMsg" "ERROR"
+                    Write-Host "Decode checks stopped early: $deMsg" -ForegroundColor Yellow
+                    Stop-Phase
+                }
+                # Nothing is left undecided and nothing is silently OK: a file that never
+                # got a verdict is SUSPECT, which is what "could not be verified" means here.
+                foreach ($q in $decodeQueue) {
+                    if ($q.Done) { continue }
+                    $q.Done = $true
+                    if ($q.Row.Broken -or $q.Row.Class -eq 'SUSPECT') { continue }
+                    $q.Row.Class = 'SUSPECT'
+                    if ($q.Row.Detail -notmatch '^SUSPECT') { $q.Row.Detail = "SUSPECT (decode check did not run) - $($q.Row.Detail)" }
+                    $videoUnverified++
+                    Write-Log "VID DECODE NOT RUN [$($q.Row.File)] classed SUSPECT" "WARN"
+                }
+                foreach ($s in $slowList) {
+                    if ($s.Outcome) { continue }
+                    $s.Outcome = 'undecided'
+                    $recheckSkipped++
+                    if ($s.Row.Broken -or $s.Row.Class -eq 'SUSPECT') { continue }
+                    $s.Row.Class = 'SUSPECT'
+                    if ($s.Row.Detail -notmatch '^SUSPECT') { $s.Row.Detail = "SUSPECT (recheck did not run) - $($s.Row.Detail)" }
+                    $videoUnverified++
+                    Write-Log "VID RECHECK NOT RUN [$($s.Row.File)] classed SUSPECT" "WARN"
+                }
+                # The recheck line is counted from the outcomes, so it always adds up to the
+                # number of files that timed out in the parallel pass.
+                if ($slowList.Count -gt 0) {
+                    $recheckNeeded  = $slowList.Count
+                    $recheckCached  = @($slowList | Where-Object { $_.Outcome -eq 'cached' }).Count
+                    $recheckPassed  = @($slowList | Where-Object { $_.Outcome -eq 'passed' }).Count
+                    $recheckSuspect = @($slowList | Where-Object { $_.Outcome -eq 'suspect' }).Count
+                    $recheckBudget  = @($slowList | Where-Object { $_.Outcome -eq 'budget' }).Count
+                    $recheckStopped = @($slowList | Where-Object { $_.Outcome -eq 'stopped' }).Count
+                    $recheckBroken  = @($slowList | Where-Object { $_.Outcome -eq 'broken' }).Count
+                    $recheckBlack   = @($slowList | Where-Object { $_.Outcome -eq 'black' }).Count
+                    $recheckSkipped = @($slowList | Where-Object { $_.Outcome -eq 'undecided' -or $_.Outcome -eq 'error' }).Count
+                    $rcSum = $recheckCached + $recheckPassed + $recheckSuspect + $recheckBudget + $recheckStopped + $recheckBroken + $recheckBlack + $recheckSkipped
+                    if ($rcSum -ne $recheckNeeded) { Write-Log "RECHECK COUNT MISMATCH: decided=$rcSum of $recheckNeeded" "WARN" }
+                }
+                Complete-Phase
+            }
+        }
+        elseif ($ownVideoFiles.Count -gt 0) {
+            Write-Host "Videos skipped (ffprobe not working)" -ForegroundColor Yellow
+            $videoProblem = $ownVideoFiles.Count
+        }
+    } catch {
+        $peMsg = $_.Exception.Message
+        if (-not $peMsg) { $peMsg = "unknown error" }
+        [void]$phaseErrors.Add("videos phase stopped early: $peMsg")
+        Write-Log "PHASE FAILED videos: $peMsg" "ERROR"
+        Write-Host "Videos phase stopped early: $peMsg" -ForegroundColor Yellow
+        Stop-Phase
+    }
+
+    try {
+        # ============ PHOTOS ============
+        if ($ownPhotoFiles.Count -gt 0) {
+            $photoFacts = Get-FactsBatch 'IMG' $ownPhotoFiles
+            $i = 0
+            Start-Phase 'classifying photos' $ownPhotoFiles.Count
+            foreach ($f in $ownPhotoFiles) {
+                $i++
+                Show-Status 'classifying photos' $i $ownPhotoFiles.Count $f.FullName
+                $ext = $f.Extension.ToLower()
+                $sizeMB = $f.Length / 1MB
+
+                if ($f.Length -eq 0) {
+                    $photoProblem++
+                    $results.Add([PSCustomObject]@{
+                        Type = 'IMG'; MetricValue = $null; Severity = 999999; Class = 'HOG'; Broken = $true
+                        SizeMB = 0; Detail = "EMPTY FILE (0 bytes)"; File = $f.FullName
+                    }) | Out-Null
+                    continue
+                }
+
+                $fact = $photoFacts[$i - 1]
+                $dims = $fact.Dims
+
+                if ($dims -and $dims.Megapixels -gt 0) {
+                    $mbPerMp = $sizeMB / $dims.Megapixels
+                    $sev = $mbPerMp / 1.0
+                    if ($ext -in @('.bmp','.tif','.tiff') -and $sizeMB -ge 2) { $sev = [math]::Max($sev, 2.0) }
+                    if ($ext -eq '.png' -and $sizeMB -ge 8) { $sev = [math]::Max($sev, 1.5) }
+                    $cls = if ($sev -ge 1) { 'HOG' } elseif ($sev -ge 0.5) { 'MINIHOG' } else { 'OK' }
+                    $results.Add([PSCustomObject]@{
+                        Type = 'IMG'; MetricValue = [math]::Round($mbPerMp, 2); Severity = $sev; Class = $cls
+                        SizeMB = [math]::Round($sizeMB, 1); Detail = ("{0}MP" -f $dims.Megapixels); File = $f.FullName
+                    }) | Out-Null
+                }
+                else {
+                    $magic = $fact.Magic
+                    if ($magic) {
+                        $photoUnverified++
+                        $sev = $sizeMB / 10
+                        $cls = if ($sev -ge 1) { 'HOG' } elseif ($sev -ge 0.5) { 'MINIHOG' } else { 'OK' }
+                        $results.Add([PSCustomObject]@{
+                            Type = 'IMG'; MetricValue = [math]::Round($sizeMB, 1); Severity = $sev; Class = $cls
+                            SizeMB = [math]::Round($sizeMB, 1); Detail = "?MB ($magic not decoded)"; File = $f.FullName
+                        }) | Out-Null
+                    } else {
+                        $photoProblem++
+                        $results.Add([PSCustomObject]@{
+                            Type = 'IMG'; MetricValue = $null; Severity = 999999; Class = 'HOG'; Broken = $true
+                            SizeMB = [math]::Round($sizeMB, 1); Detail = "NOT AN IMAGE (bad magic)"; File = $f.FullName
+                        }) | Out-Null
+                    }
+                }
+            }
+            Complete-Phase
+        }
+    } catch {
+        $peMsg = $_.Exception.Message
+        if (-not $peMsg) { $peMsg = "unknown error" }
+        [void]$phaseErrors.Add("photos phase stopped early: $peMsg")
+        Write-Log "PHASE FAILED photos: $peMsg" "ERROR"
+        Write-Host "Photos phase stopped early: $peMsg" -ForegroundColor Yellow
+        Stop-Phase
+    }
+
+    try {
+        # ============ PDFs ============
+        if ($ownPdfFiles.Count -gt 0) {
+            $pdfFacts = Get-FactsBatch 'PDF' $ownPdfFiles
+            $i = 0
+            Start-Phase 'classifying PDFs' $ownPdfFiles.Count
+            foreach ($f in $ownPdfFiles) {
+                $i++
+                Show-Status 'classifying PDFs' $i $ownPdfFiles.Count $f.FullName
+                $sizeMB = $f.Length / 1MB
+
+                if ($f.Length -eq 0) {
+                    $pdfProblem++
+                    $results.Add([PSCustomObject]@{
+                        Type = 'PDF'; MetricValue = $null; Severity = 999999; Class = 'HOG'; Broken = $true
+                        SizeMB = 0; Detail = "EMPTY FILE (0 bytes)"; File = $f.FullName
+                    }) | Out-Null
+                    continue
+                }
+
+                $fact = $pdfFacts[$i - 1]
+                $pages = $fact.Pages; $pdfErr = [string]$fact.PdfErr
+
+                if (-not $pages -or $pages -le 0) {
+                    $pdfProblem++
+                    $detail = if ($pdfErr) { $pdfErr } else { "NO PAGE COUNT (corrupt)" }
+                    $detail = ($detail -replace "`r?`n",' ').Trim()
+                    $results.Add([PSCustomObject]@{
+                        Type = 'PDF'; MetricValue = $null; Severity = 999999; Class = 'HOG'; Broken = $true
+                        SizeMB = [math]::Round($sizeMB, 1); Detail = $detail; File = $f.FullName
+                    }) | Out-Null
+                    continue
+                }
+
+                $mbpp = $sizeMB / $pages
+                $sev = $mbpp / 1.5
+                $cls = if ($sev -ge 1) { 'HOG' } elseif ($sev -ge 0.5) { 'MINIHOG' } else { 'OK' }
+                $results.Add([PSCustomObject]@{
+                    Type = 'PDF'; MetricValue = [math]::Round($mbpp, 2); Severity = $sev; Class = $cls
+                    SizeMB = [math]::Round($sizeMB, 1); Detail = ("{0}p" -f $pages); File = $f.FullName
+                }) | Out-Null
+            }
+            Complete-Phase
+        }
+    } catch {
+        $peMsg = $_.Exception.Message
+        if (-not $peMsg) { $peMsg = "unknown error" }
+        [void]$phaseErrors.Add("PDFs phase stopped early: $peMsg")
+        Write-Log "PHASE FAILED PDFs: $peMsg" "ERROR"
+        Write-Host "PDFs phase stopped early: $peMsg" -ForegroundColor Yellow
+        Stop-Phase
+    }
+
+    Save-FactCache $cachePath $cacheSig
+    Write-Log "Speed: workers=$ParallelWorkers cacheHits=$($script:CacheHits) cacheMiss=$($script:CacheMiss) parallelFaults=$($script:PoolFaultTotal)" "INFO"
+
+    # Report order: broken (hard decode or probe errors) first, then unverified (unconfirmed timeouts),
+    # then HOG, MINIHOG, OK. Within a tier, worst offenders first.
+    # Broken is tested first, so a file with a hard error stays in the broken tier and is never listed as unverified.
+    Start-Phase 'writing report'
+    $tierOf = { if ($_.Broken) { 0 } elseif ($_.Class -eq 'SUSPECT') { 1 } elseif ($_.Class -eq 'HOG') { 2 } elseif ($_.Class -eq 'MINIHOG') { 3 } else { 4 } }
+    $sorted = @($results | Sort-Object @{Expression=$tierOf;Descending=$false}, @{Expression='Severity';Descending=$true}, @{Expression='SizeMB';Descending=$true})
+    # The rows are the truth: every number printed about broken / suspect / black videos
+    # is counted from the rows themselves, so a summary line can never disagree with the
+    # list under it. (The first run on his library printed "Suspect: 0" over 40 OK rows
+    # that had never been verified - that is the disagreement this rules out.)
+    $vidRows       = @($sorted | Where-Object { $_.Type -eq 'VID' })
+    $rowVidBroken  = @($vidRows | Where-Object { $_.Broken }).Count
+    $rowVidSuspect = @($vidRows | Where-Object { -not $_.Broken -and $_.Class -eq 'SUSPECT' }).Count
+    $rowVidBlack   = @($vidRows | Where-Object { $_.Broken -and ([string]$_.Detail) -like 'black video*' }).Count
+    if ($videoUnverified -ne $rowVidSuspect) { Write-Log "COUNT MISMATCH: suspect counter=$videoUnverified rows=$rowVidSuspect (the report uses the rows)" "WARN" }
+    if ($blackVideos -ne $rowVidBlack) { Write-Log "COUNT MISMATCH: black counter=$blackVideos rows=$rowVidBlack (the report uses the rows)" "WARN" }
+    $outTxt = Join-Path $scanDir 'videohogdeletoo.txt'
+
+    $searchTargets = @($sorted | Where-Object { $_.Class -eq 'HOG' -or $_.Class -eq 'MINIHOG' })
+    $everythingParts = Build-EverythingParts $searchTargets 90
+    $hogTargets  = @($sorted | Where-Object { $_.Class -eq 'HOG'  })
+    $hogParts    = Build-EverythingParts $hogTargets 90
+    $miniHogTargets = @($sorted | Where-Object { $_.Class -eq 'MINIHOG' })
+    $miniHogParts   = Build-EverythingParts $miniHogTargets 90
+    $brokenTargets  = @($sorted | Where-Object { $_.Broken })
+    $brokenParts    = Build-EverythingParts $brokenTargets 90
+    $suspectTargets = @($sorted | Where-Object { -not $_.Broken -and $_.Class -eq 'SUSPECT' })
+    $suspectParts     = Build-EverythingParts $suspectTargets 90
+
+    $sw.Stop()
+    $elapsed = $sw.Elapsed
+
+    $lines = @()
+    $lines += "Media Hog Report (videos + photos + PDFs)"
+    $lines += "Generated : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+    $lines += "Scan dir  : $scanDir"
+    $lines += "Mode      : $DecodeMode  (decode check)"
+    $lines += "Handling  : $Handling"
+    $lines += "Elapsed   : $([math]::Round($elapsed.TotalSeconds, 1))s"
+    $lines += "Totals    : $($ownVideoFiles.Count) videos, $($ownPhotoFiles.Count) photos, $($ownPdfFiles.Count) PDFs (own scan)"
+    if ($phaseErrors -and $phaseErrors.Count -gt 0) {
+        foreach ($pe in $phaseErrors) { $lines += "WARNING   : $pe" }
+    }
+    if ($inheritedReports.Count -gt 0) {
+        $lines += "Inherited : $inheritedFolderCount folder(s) with existing videohogdeletoo.txt ($skippedFileCount media files skipped)"
+    }
+    $lines += ""
+    $lines += "Class legend (report order: broken, SUSPECT, HOG, MINIHOG, OK):"
+    $lines += "  HOG     = act on it: hog (re-compress / re-encode), or broken/unreadable (listed first)"
+    $lines += "  SUSPECT = could not be verified within the timeout, may be broken (listed after broken)"
+    $lines += "  MINIHOG = borderline (optional to compress)"
+    $lines += "  OK      = fine, leave alone"
+    $lines += ""
+    $lines += "Metrics:"
+    $lines += "  VID  = MB/min   HOG >= 30        MINIHOG 15-30"
+    $lines += "  IMG  = MB/MP*   HOG >= 1.0       MINIHOG 0.5-1.0"
+    $lines += "  PDF  = MB/page  HOG >= 1.5       MINIHOG 0.75-1.5"
+    $lines += "  *MB/MP = megabytes per megapixel"
+    $lines += ""
+    $lines += "Decode-check mode: $DecodeMode  (timeout $($DecodeTimeoutMs/1000)s per point, retry at $($DecodeRetryMs/1000)s, ignore_err enabled)"
+    if ($DecodeMode -eq 'thorough') {
+        $lines += "  Thorough: 3 points (2s from start + last $DecodeTailSec s + 90%), early exit on failure. Catches start + middle + truncation."
+    } else {
+        $lines += "  Fast: 1 point (start of file), early exit on failure. Catches truly broken."
+    }
+    $lines += "  Structure checked first (duration + video stream + bitrate sanity, no decode)"
+    $lines += "  Checked: $decodeChecked low-bitrate videos (< $SuspiciousMBPerMin MB/min)"
+    $lines += "  Failed : $rowVidBroken (broken videos: hard decode errors, probe errors, black from source)"
+    $lines += "  Suspect: $rowVidSuspect (could not be verified - timed out even on the serial recheck, or the recheck could not run - not counted as corrupt, class SUSPECT)"
+    if ($recheckNeeded -gt 0) {
+        $rcParts = @("$recheckPassed passed", "$recheckSuspect still timed out")
+        if ($recheckBudget -gt 0) { $rcParts += "$recheckBudget out of the $([int]($RecheckBudgetMs/1000))s budget" }
+        if ($recheckBlack -gt 0) { $rcParts += "$recheckBlack black from source" }
+        if ($recheckBroken -gt 0) { $rcParts += "$recheckBroken broken" }
+        if ($recheckCached -gt 0) { $rcParts += "$recheckCached already verified on an earlier run" }
+        if ($recheckStopped -gt 0) { $rcParts += "$recheckStopped not rechecked ($(Format-Eta $RecheckPhaseMaxSec) phase limit)" }
+        if ($recheckSkipped -gt 0) { $rcParts += "$recheckSkipped could not be rechecked" }
+        $lines += "  Recheck: $recheckNeeded file(s) timed out in the parallel pass - $($rcParts -join ', ')"
+    }
+    if ($rowVidBlack -gt 0) {
+        $lines += "  Black  : $rowVidBlack (every decode point near black, avg luma <= $LumaBlackMax - classed broken)"
+    }
+    if ($DecodeMode -eq 'thorough') {
+        $lines += "  90% point: best effort - 1s, no retry, a timeout there is ignored (never SUSPECT, never more than 1s)"
+    }
+    $lines += ""
+    $lines += ("{0,-7}  {1,-4}  {2,14}  {3,10}  {4,-80}  {5}" -f "Class","Type","Metric","SizeMB","Detail","File")
+    $lines += ("{0,-7}  {1,-4}  {2,14}  {3,10}  {4,-80}  {5}" -f "-------","----","------","------","--------------------------------------------------------------------------------","----")
+    foreach ($r in $sorted) {
+        $metricStr = switch ($r.Type) {
+            'VID' { if ($null -ne $r.MetricValue) { "{0} MB/m" -f $r.MetricValue } else { "-" } }
+            'IMG' {
+                if ($null -eq $r.MetricValue) { "-" }
+                elseif ($r.Detail -match '^\?MB') { "{0} MB" -f $r.MetricValue }
+                else { "{0} MB/MP" -f $r.MetricValue }
+            }
+            'PDF' { if ($null -ne $r.MetricValue) { "{0} MB/p" -f $r.MetricValue } else { "-" } }
+        }
+        $detailStr = ($r.Detail -replace "`r?`n",' ').Trim()
+        $lines += ("{0,-7}  {1,-4}  {2,14}  {3,10}  {4,-80}  {5}" -f $r.Class, $r.Type, $metricStr, $r.SizeMB, $detailStr, $r.File)
+    }
+
+    $lines += ""
+    $lines += "==============================================="
+    $lines += "EVERYTHING APP SEARCH (own scan only, copy a line)"
+    $lines += "Everything allows max 100 operators (| = 1 operator)."
+    $lines += "Each line below has at most 90 files = 89 operators."
+    $lines += "==============================================="
+    if ($everythingParts.Count -eq 0) {
+        $lines += "(no HOG or MINIHOG files in own scan)"
+    } else {
+        $partNum = 1
+        foreach ($part in $everythingParts) {
+            $lines += ""; $lines += "--- HOG+MINIHOG  Part $partNum of $($everythingParts.Count) ---"; $lines += $part; $partNum++
+        }
+    }
+    if ($hogParts.Count -gt 0) {
+        $partNum = 1
+        foreach ($part in $hogParts) {
+            $lines += ""; $lines += "--- HOG only  Part $partNum of $($hogParts.Count) ---"; $lines += $part; $partNum++
+        }
+    }
+    if ($miniHogParts.Count -gt 0) {
+        $partNum = 1
+        foreach ($part in $miniHogParts) {
+            $lines += ""; $lines += "--- MINIHOG only  Part $partNum of $($miniHogParts.Count) ---"; $lines += $part; $partNum++
+        }
+    }
+    if ($brokenParts.Count -gt 0) {
+        $partNum = 1
+        foreach ($part in $brokenParts) {
+            $lines += ""; $lines += "--- BROKEN files (HOG)  Part $partNum of $($brokenParts.Count) ---"; $lines += $part; $partNum++
+        }
+    }
+    if ($suspectParts.Count -gt 0) {
+        $partNum = 1
+        foreach ($part in $suspectParts) {
+            $lines += ""; $lines += "--- SUSPECT (could not verify)  Part $partNum of $($suspectParts.Count) ---"; $lines += $part; $partNum++
+        }
+    }
+
+    if ($inheritedReports.Count -gt 0) {
+        $lines += ""
+        $lines += "###############################################################"
+        $lines += "#  INHERITED FROM SUBFOLDERS"
+        $lines += "#  These subfolders already had their own videohogdeletoo.txt."
+        $lines += "#  Their media files were SKIPPED, their reports are included below."
+        $lines += "###############################################################"
+        foreach ($childTxt in ($inheritedReports.Keys | Sort-Object)) {
+            $lines += ""
+            $lines += "=== INHERITED FROM: $childTxt ==="
+            try {
+                $childContent = Get-Content -LiteralPath $childTxt -Encoding UTF8 -ErrorAction Stop
+                foreach ($l in $childContent) { $lines += $l }
+            } catch {
+                $lines += "(could not read: $($_.Exception.Message))"
+            }
+        }
+    }
+
+    Set-Content -Path $outTxt -Value $lines -Encoding UTF8 -Force
+    Complete-Phase ("{0} rows" -f $sorted.Count)
+
+    Write-Host "===============================================" -ForegroundColor Cyan
+    Write-Host "  RESULTS" -ForegroundColor Cyan
+    Write-Host "===============================================" -ForegroundColor Cyan
+
+    $videoAnalyzed  = @($results | Where-Object { $_.Type -eq 'VID' -and -not $_.Broken }).Count
+    $photoAnalyzed  = @($results | Where-Object { $_.Type -eq 'IMG' -and -not $_.Broken }).Count
+    $pdfAnalyzed    = @($results | Where-Object { $_.Type -eq 'PDF' -and -not $_.Broken }).Count
+
+    Write-Host "Videos : $($ownVideoFiles.Count) found, $videoAnalyzed analyzed, $videoProblem broken"
+    if ($decodeChecked -gt 0) {
+        Write-Host "         Decode-check: $decodeChecked checked, $decodeFailed failed, $rowVidSuspect suspect, $rowVidBlack black (mode=$DecodeMode)" -ForegroundColor DarkGray
+        if ($recheckNeeded -gt 0) {
+            $slowBits = @("$recheckPassed passed", "$recheckSuspect still suspect")
+            if ($recheckBudget -gt 0) { $slowBits += "$recheckBudget out of budget" }
+            if ($recheckBlack -gt 0) { $slowBits += "$recheckBlack black" }
+            if ($recheckBroken -gt 0) { $slowBits += "$recheckBroken broken" }
+            if ($recheckCached -gt 0) { $slowBits += "$recheckCached cached" }
+            if ($recheckStopped -gt 0) { $slowBits += "$recheckStopped not rechecked" }
+            if ($recheckSkipped -gt 0) { $slowBits += "$recheckSkipped not rechecked" }
+            Write-Host "         Slow files : $recheckNeeded rechecked one at a time - $($slowBits -join ', ')" -ForegroundColor DarkGray
+        }
+    }
+    Write-Host "Photos : $($ownPhotoFiles.Count) found, $photoAnalyzed analyzed, $photoProblem broken, $photoUnverified unverified"
+    Write-Host "PDFs   : $($ownPdfFiles.Count) found, $pdfAnalyzed analyzed, $pdfProblem broken"
+    Write-Host "Speed  : $ParallelWorkers workers, cache $($script:CacheHits) hit / $($script:CacheMiss) probed" -ForegroundColor DarkGray
+    if ($phaseErrors -and $phaseErrors.Count -gt 0) {
+        foreach ($pe in $phaseErrors) { Write-Host "WARNING: $pe" -ForegroundColor Yellow }
+    }
+    if ($inheritedFolderCount -gt 0) {
+        Write-Host "Inherited: $inheritedFolderCount folder(s), $skippedFileCount media files skipped" -ForegroundColor Yellow
+    }
+    Write-Host ""
+
+    $suspectCount = @($sorted | Where-Object { $_.Class -eq 'SUSPECT' }).Count
+    $brokenCount  = @($sorted | Where-Object { $_.Broken }).Count
+    $hogCount     = @($sorted | Where-Object { $_.Class -eq 'HOG'  }).Count
+    $miniHogCount = @($sorted | Where-Object { $_.Class -eq 'MINIHOG' }).Count
+    $bVid = @($sorted | Where-Object { $_.Broken -and $_.Type -eq 'VID' }).Count
+    $bImg = @($sorted | Where-Object { $_.Broken -and $_.Type -eq 'IMG' }).Count
+    $bPdf = @($sorted | Where-Object { $_.Broken -and $_.Type -eq 'PDF' }).Count
+
+    if ($suspectCount -gt 0) {
+        Write-Host "SUSPECT : $suspectCount  (could not be verified - may be broken, listed right after broken)" -ForegroundColor Magenta
+    }
+    Write-Host "HOG     : $hogCount  (broken: $brokenCount VID:$bVid IMG:$bImg PDF:$bPdf, listed first)" -ForegroundColor Red
+    Write-Host "          Everything: $($everythingParts.Count) part$(if($everythingParts.Count -ne 1){'s'})"
+    Write-Host "MINIHOG : $miniHogCount" -ForegroundColor Yellow
+    Write-Host "Elapsed: $([math]::Round($elapsed.TotalSeconds, 1))s" -ForegroundColor DarkGray
+    Write-Host ""
+
+    if ($sorted.Count -gt 0) {
+        Write-Host "Top 20 (broken, SUSPECT, then worst hogs):`n" -ForegroundColor Yellow
+        $sorted | Select-Object -First 20 | ForEach-Object {
+            $metricStr = switch ($_.Type) {
+                'VID' { if ($null -ne $_.MetricValue) { "{0} MB/m" -f $_.MetricValue } else { "-" } }
+                'IMG' {
+                    if ($null -eq $_.MetricValue) { "-" }
+                    elseif ($_.Detail -match '^\?MB') { "{0} MB" -f $_.MetricValue }
+                    else { "{0} MB/MP" -f $_.MetricValue }
+                }
+                'PDF' { if ($null -ne $_.MetricValue) { "{0} MB/p" -f $_.MetricValue } else { "-" } }
+            }
+            [PSCustomObject]@{
+                Class = $_.Class; Type = $_.Type; Metric = $metricStr
+                SizeMB = $_.SizeMB
+                Detail = ($_.Detail -replace "`r?`n",' ').Trim()
+                File = $_.File
+            }
+        } | Format-Table -AutoSize | Out-String -Width 4096 | Write-Host
+    }
+
+    Write-Host "===============================================" -ForegroundColor Cyan
+    Write-Host "  REPORT SAVED" -ForegroundColor Green
+    Write-Host "===============================================" -ForegroundColor Cyan
+    Write-Host "  TXT : $outTxt" -ForegroundColor White
+    Write-Host "  LOG : $logFile" -ForegroundColor White
+    Write-Host ""
+    Write-Log "Report saved: $outTxt | HOG=$hogCount (Broken=$brokenCount V=$bVid I=$bImg P=$bPdf) MINIHOG=$miniHogCount | DecodeChecked=$decodeChecked Failed=$decodeFailed Suspect=$rowVidSuspect Black=$rowVidBlack | Handling=$Handling InheritedFolders=$inheritedFolderCount SkippedMedia=$skippedFileCount | Elapsed=$([math]::Round($elapsed.TotalSeconds,1))s | Mode=$DecodeMode | ParallelFaults=$($script:PoolFaultTotal)"
+
+}
+catch {
+    Write-Host "`nERROR: $_" -ForegroundColor Red
+    Write-Log "FATAL: $_" "ERROR"
+}
+finally {
+    Clear-StatusLine
+    Write-Host ""
+    Write-Host "Log: $logFile" -ForegroundColor DarkGray
+    Write-Host "Press any key to exit..." -NoNewline
+    try { [Console]::ReadKey($true) | Out-Null } catch { Start-Sleep -Seconds 2 }
+    Write-Host ""
+}
