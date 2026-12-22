@@ -1514,8 +1514,10 @@ $ErrorActionPreference = 'SilentlyContinue'
 $filePath = $env:PS_FILE
 $ext = ('' + $env:PS_EXT).ToLower()
 $isVid = ($env:PS_ISVID -eq '1')
+$inv = [System.Globalization.CultureInfo]::InvariantCulture
+$numStyle = [System.Globalization.NumberStyles]::Float
 [double]$fileBytes = 0
-[void][double]::TryParse($env:PS_FSIZE, [ref]$fileBytes)
+[void][double]::TryParse($env:PS_FSIZE, $numStyle, $inv, [ref]$fileBytes)
 if ($fileBytes -le 0) {
     Write-Output 'BROKEN|EMPTY FILE (0 bytes)'
     exit 0
@@ -1576,7 +1578,7 @@ if (-not $isVid) {
             if ($sev -lt 1.5) { $sev = 1.5 }
         }
         $cls = if ($sev -ge 1.0) { 'HOG' } elseif ($sev -ge 0.5) { 'MINIHOG' } else { 'OK' }
-        Write-Output ("$cls|{0:0.00} MB/MP ({1:0.0} MP)" -f $mbPerMp, $mp)
+        Write-Output ("$cls|" + [string]::Format($inv, "{0:0.00} MB/MP ({1:0.0} MP)", $mbPerMp, $mp))
         exit 0
     } else {
         $magic = Get-ImageMagicLocal $filePath
@@ -1586,7 +1588,7 @@ if (-not $isVid) {
         }
         $sev = $sizeMB / 10.0
         $cls = if ($sev -ge 1.0) { 'HOG' } elseif ($sev -ge 0.5) { 'MINIHOG' } else { 'OK' }
-        Write-Output ("$cls|{0:0.1} MB ({1} not decoded)" -f $sizeMB, $magic)
+        Write-Output ("$cls|" + [string]::Format($inv, "{0:0.0} MB ({1} not decoded)", $sizeMB, $magic))
         exit 0
     }
 }
@@ -1609,11 +1611,11 @@ if (-not $hasVideo) {
 }
 
 [double]$dur = 0
-[void][double]::TryParse($env:PS_DUR, [ref]$dur)
+[void][double]::TryParse($env:PS_DUR, $numStyle, $inv, [ref]$dur)
 [double]$sBps = 0
-[void][double]::TryParse($env:PS_SBPS, [ref]$sBps)
+[void][double]::TryParse($env:PS_SBPS, $numStyle, $inv, [ref]$sBps)
 [double]$fBps = 0
-[void][double]::TryParse($env:PS_FBPS, [ref]$fBps)
+[void][double]::TryParse($env:PS_FBPS, $numStyle, $inv, [ref]$fBps)
 if ($dur -le 0) {
     $bestBps = if ($fBps -gt $sBps) { $fBps } else { $sBps }
     if ($bestBps -gt 0) {
@@ -1634,7 +1636,7 @@ $mbPerMinByBps = ($realBps * 60.0 / 8.0) / 1048576.0
 $mbPerMin = if ($mbPerMinBySize -ge $mbPerMinByBps) { $mbPerMinBySize } else { $mbPerMinByBps }
 
 $cls = if ($mbPerMin -ge 30.0) { 'HOG' } elseif ($mbPerMin -ge 15.0) { 'MINIHOG' } else { 'OK' }
-$metricStr = "{0:0.1} MB/min" -f $mbPerMin
+$metricStr = [string]::Format($inv, "{0:0.0} MB/min", $mbPerMin)
 
 if ($fBps -gt 0 -and $fileBytes -gt 0) {
     $declared = ($fBps / 8.0) * $dur
@@ -1723,7 +1725,7 @@ if ($mbPerMin -lt 5.0 -and $dur -gt 60.0 -and $ffmpegExe -and (Test-Path -Litera
             $pSum = 0.0; $pN = 0
             foreach ($m in [regex]::Matches($r.Out, 'lavfi\.signalstats\.YAVG=([0-9]+(?:\.[0-9]+)?)')) {
                 $v = 0.0
-                if ([double]::TryParse($m.Groups[1].Value, [ref]$v)) {
+                if ([double]::TryParse($m.Groups[1].Value, $numStyle, $inv, [ref]$v)) {
                     $pSum += $v; $pN++
                 }
             }
