@@ -904,7 +904,7 @@ call :PrintProgress
 
 set "OUT_SIZE=!origSize!"
 
-:: Always exclude previously converted files BEFORE compression (even when Check toggle is OFF)
+:: Exclude previously converted files ONLY when they actually pass the non-hog/non-minihog check
 set "IS_ALREADY_CONV=0"
 if "!isVideo!"=="1" if "!SRC_CONVERTED!"=="1" set "IS_ALREADY_CONV=1"
 if "!isVideo!"=="0" (
@@ -913,9 +913,16 @@ if "!isVideo!"=="0" (
     if /I "!fnTail9!"==".webp.jpg" set "IS_ALREADY_CONV=1"
 )
 if "!IS_ALREADY_CONV!"=="1" (
-    echo   Skipped ^(already converted earlier^).
-    set /a ALREADY_COUNT+=1
-    goto :PQF_UpdateBytes
+    call :CheckMediaHog
+    if /I "!CHECK_VERDICT!"=="HOG" (
+        echo   Previously converted file is still HOG ^(!CHECK_DETAIL!^) - re-compressing...
+    ) else if /I "!CHECK_VERDICT!"=="MINIHOG" (
+        echo   Previously converted file is still MINIHOG ^(!CHECK_DETAIL!^) - re-compressing...
+    ) else (
+        echo   Skipped ^(already converted earlier - !CHECK_DETAIL!^).
+        set /a ALREADY_COUNT+=1
+        goto :PQF_UpdateBytes
+    )
 )
 
 :: Pre-conversion check (VideoHogDetector criteria; no size limit, includes camera videos & photos)
@@ -1038,8 +1045,11 @@ exit /b 0
 :PrintProgress
 set "SRC_CODEC="
 set "SRC_BPS="
+set "SRC_ABPS="
 set "SRC_FMT_BPS="
+set "SRC_WIDTH="
 set "SRC_HEIGHT="
+set "SRC_FPS="
 set "SRC_DUR="
 set "SRC_HAS_VIDEO=0"
 set "SRC_HAS_AUDIO=0"
@@ -1107,11 +1117,14 @@ exit /b 0
 if exist "%PROBE_FILE%" del /f /q "%PROBE_FILE%" >nul 2>&1
 if exist "%PROBE_ERR_FILE%" del /f /q "%PROBE_ERR_FILE%" >nul 2>&1
 if defined FFPROBE_EXE (
-    "!FFPROBE_EXE!" -v error -show_entries stream=codec_type,codec_name,bit_rate,height:format=duration,bit_rate:format_tags=sc_converted -of default=nw=0 "!file!" > "%PROBE_FILE%" 2> "%PROBE_ERR_FILE%"
+    "!FFPROBE_EXE!" -v error -show_entries stream=codec_type,codec_name,bit_rate,width,height,avg_frame_rate,r_frame_rate:format=duration,bit_rate:format_tags=sc_converted -of default=nw=0 "!file!" > "%PROBE_FILE%" 2> "%PROBE_ERR_FILE%"
     set "pSec="
     set "pType="
     set "pCodec="
+    set "pW="
     set "pH="
+    set "pFps="
+    set "pRFps="
     set "pBR="
     if exist "%PROBE_FILE%" (
         for /f "usebackq tokens=1,* delims==" %%A in ("%PROBE_FILE%") do (
@@ -1121,16 +1134,25 @@ if defined FFPROBE_EXE (
                 set "pSec=S"
                 set "pType="
                 set "pCodec="
+                set "pW="
                 set "pH="
+                set "pFps="
+                set "pRFps="
                 set "pBR="
             ) else if /I "!pk!"=="[/STREAM]" (
                 if /I "!pType!"=="video" (
                     set "SRC_HAS_VIDEO=1"
                     if not defined SRC_CODEC if defined pCodec if /I not "!pCodec!"=="N/A" set "SRC_CODEC=!pCodec!"
+                    if not defined SRC_WIDTH if defined pW if /I not "!pW!"=="N/A" set "SRC_WIDTH=!pW!"
                     if not defined SRC_HEIGHT if defined pH if /I not "!pH!"=="N/A" set "SRC_HEIGHT=!pH!"
+                    if not defined SRC_FPS if defined pFps if /I not "!pFps!"=="N/A" if not "!pFps!"=="0/0" set "SRC_FPS=!pFps!"
+                    if not defined SRC_FPS if defined pRFps if /I not "!pRFps!"=="N/A" if not "!pRFps!"=="0/0" set "SRC_FPS=!pRFps!"
                     if not defined SRC_BPS if defined pBR if /I not "!pBR!"=="N/A" set "SRC_BPS=!pBR!"
                 )
-                if /I "!pType!"=="audio" set "SRC_HAS_AUDIO=1"
+                if /I "!pType!"=="audio" (
+                    set "SRC_HAS_AUDIO=1"
+                    if not defined SRC_ABPS if defined pBR if /I not "!pBR!"=="N/A" set "SRC_ABPS=!pBR!"
+                )
                 set "pSec="
             ) else if /I "!pk!"=="[FORMAT]" (
                 set "pSec=F"
@@ -1139,7 +1161,10 @@ if defined FFPROBE_EXE (
             ) else if "!pSec!"=="S" (
                 if /I "!pk!"=="codec_type" set "pType=!pv!"
                 if /I "!pk!"=="codec_name" set "pCodec=!pv!"
+                if /I "!pk!"=="width" set "pW=!pv!"
                 if /I "!pk!"=="height" set "pH=!pv!"
+                if /I "!pk!"=="avg_frame_rate" set "pFps=!pv!"
+                if /I "!pk!"=="r_frame_rate" set "pRFps=!pv!"
                 if /I "!pk!"=="bit_rate" set "pBR=!pv!"
             ) else if "!pSec!"=="F" (
                 if /I "!pk!"=="duration" if not defined SRC_DUR if /I not "!pv!"=="N/A" set "SRC_DUR=!pv!"
@@ -1158,18 +1183,22 @@ if defined FFPROBE_EXE (
     if /I "!SRC_FMT_BPS!"=="N/A" set "SRC_FMT_BPS="
     if /I "!SRC_DUR!"=="N/A" set "SRC_DUR="
     if /I "!SRC_CODEC!"=="N/A" set "SRC_CODEC="
+    if /I "!SRC_WIDTH!"=="N/A" set "SRC_WIDTH="
     if /I "!SRC_HEIGHT!"=="N/A" set "SRC_HEIGHT="
+    if /I "!SRC_FPS!"=="N/A" set "SRC_FPS="
     goto :ProbeDone
 )
 
 :: Fallback only when ffprobe.exe is missing: parse ffmpeg -i output
 "!FFMPEG_EXE!" -hide_banner -i "!file!" > "%PROBE_FILE%" 2>&1
 set "PS_PROBE=%PROBE_FILE%"
-for /f "usebackq tokens=1,2,3,4 delims=|" %%A in (`powershell -NoProfile -Command "$txt=''; try{ $txt=Get-Content -LiteralPath $env:PS_PROBE -Raw -Encoding UTF8 }catch{}; $dur='-'; $bps='-'; $cod='-'; $ht='-'; if($txt -match 'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)'){ $s=[int]$matches[1]*3600 + [int]$matches[2]*60 + [double]$matches[3]; $dur='' + $s }; if($txt -match 'bitrate:\s*(\d+)\s*kb/s'){ $bps='' + ([int64]$matches[1]*1000) }; if($txt -match 'Video:\s*([a-zA-Z0-9_]+)'){ $cod=$matches[1].ToLower() }; if($txt -match 'Video:.*?(\d{2,5})x(\d{2,5})'){ $ht=$matches[2] }; '' + $dur + [char]124 + $bps + [char]124 + $cod + [char]124 + $ht" 2^>nul`) do (
+for /f "usebackq tokens=1,2,3,4,5,6 delims=|" %%A in (`powershell -NoProfile -Command "$txt=''; try{ $txt=Get-Content -LiteralPath $env:PS_PROBE -Raw -Encoding UTF8 }catch{}; $dur='-'; $bps='-'; $cod='-'; $wd='-'; $ht='-'; $fps='-'; if($txt -match 'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)'){ $s=[int]$matches[1]*3600 + [int]$matches[2]*60 + [double]$matches[3]; $dur='' + $s }; if($txt -match 'bitrate:\s*(\d+)\s*kb/s'){ $bps='' + ([int64]$matches[1]*1000) }; if($txt -match 'Video:\s*([a-zA-Z0-9_]+)'){ $cod=$matches[1].ToLower() }; if($txt -match 'Video:.*?(\d{2,5})x(\d{2,5})'){ $wd=$matches[1]; $ht=$matches[2] }; if($txt -match '(\d+(?:\.\d+)?)\s*fps'){ $fps=$matches[1] }; '' + $dur + [char]124 + $bps + [char]124 + $cod + [char]124 + $ht + [char]124 + $wd + [char]124 + $fps" 2^>nul`) do (
     if not "%%A"=="-" set "SRC_DUR=%%A"
     if not defined SRC_BPS if not "%%B"=="-" set "SRC_BPS=%%B"
     if not defined SRC_CODEC if not "%%C"=="-" set "SRC_CODEC=%%C"
     if not defined SRC_HEIGHT if not "%%D"=="-" set "SRC_HEIGHT=%%D"
+    if not defined SRC_WIDTH if not "%%E"=="-" set "SRC_WIDTH=%%E"
+    if not defined SRC_FPS if not "%%F"=="-" set "SRC_FPS=%%F"
     if not "%%C"=="-" set "SRC_HAS_VIDEO=1"
 )
 :ProbeDone
@@ -1182,24 +1211,66 @@ set "useEngine=!video_engine!"
 set "useSpeed=!engine_speed_args!"
 if defined PROG_LEN echo   ^(Compare "time=" below with video length: !PROG_LEN!^)
 
-:: Compute target bitrate with source-bitrate cap (reuses single ffprobe pass)
+:: Compute target bitrate with source-bitrate cap AND strict non-hog / non-minihog ceiling (< 15 MB/min total)
 set "targetKbps=!cfg_v_bitrate!"
-if defined SRC_BPS (
-    set "PS_SB=!SRC_BPS!"
-    set "PS_TB=!targetKbps!"
-    for /f "usebackq delims=" %%R in (`powershell -NoProfile -Command "$s=0; if([double]::TryParse($env:PS_SB,[ref]$s) -and $s -gt 0){ $t=[double]$env:PS_TB*1000; if($s -le $t){ $t=[math]::Max(350000,$s*0.75) }; [int][math]::Round($t/1000) } else { $env:PS_TB }" 2^>nul`) do set "targetKbps=%%R"
+set "maxKbps="
+set "bufKbps="
+set "WAS_BR_CAPPED=0"
+set "forceAac=0"
+if /I "!cfg_a_mode!"=="aac_128" set "forceAac=1"
+if "!SRC_HAS_AUDIO!"=="1" if /I "!cfg_a_mode!"=="copy" (
+    set "PS_AB=!SRC_ABPS!"
+    for /f "usebackq delims=" %%F in (`powershell -NoProfile -Command "$a=0; if(-not [double]::TryParse($env:PS_AB,[ref]$a) -or $a -le 0 -or $a -gt 192000){ '1' } else { '0' }" 2^>nul`) do set "forceAac=%%F"
 )
+set "PS_SB=!SRC_BPS!"
+set "PS_TB=!targetKbps!"
+set "PS_AB=!SRC_ABPS!"
+set "PS_HA=!SRC_HAS_AUDIO!"
+set "PS_FA=!forceAac!"
+for /f "usebackq tokens=1,2,3,4 delims=|" %%R in (`powershell -NoProfile -Command "$s=0; $t=[double]$env:PS_TB*1000; if([double]::TryParse($env:PS_SB,[ref]$s) -and $s -gt 0 -and $s -le $t){ $t=[math]::Max(350000,$s*0.75) }; $safe=[math]::Floor((14.0*1048576.0*8.0)/60.0); $aB=24000; if($env:PS_HA -eq '1'){ if($env:PS_FA -eq '1'){ $aB=144000 } else { $ab=0; [void][double]::TryParse($env:PS_AB,[ref]$ab); $aB=[math]::Min(192000,[math]::Max(0,$ab))+24000 } }; $maxV=[math]::Max(350000,$safe-$aB); $capped='0'; if($t -gt $maxV){ $t=$maxV; $capped='1' }; $tk=[int][math]::Round($t/1000); $mk=[int][math]::Max($tk+120,[math]::Round($tk*1.12)); $bk=[int][math]::Max($tk*2,$mk*2); ''+$tk+[char]124+$mk+[char]124+$bk+[char]124+$capped" 2^>nul`) do (
+    set "targetKbps=%%R"
+    set "maxKbps=%%S"
+    set "bufKbps=%%T"
+    set "WAS_BR_CAPPED=%%U"
+)
+if not defined maxKbps set /a "maxKbps=targetKbps+120"
+if not defined bufKbps set /a "bufKbps=targetKbps*2"
+if "!WAS_BR_CAPPED!"=="1" echo   Capping video bitrate to !targetKbps!k to stay below 15 MB/min.
+set "rateArgs=-b:v !targetKbps!k -maxrate !maxKbps!k -bufsize !bufKbps!k"
 
 set "FILE_START_EPOCH=0"
 for /f "usebackq delims=" %%T in (`powershell -NoProfile -Command "[int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()" 2^>nul`) do set "FILE_START_EPOCH=%%T"
 
-:: IMPORTANT: Never wrap scaleArg in if (...) because parentheses inside if(gte(...)) break cmd.exe parsing!
+:: IMPORTANT: Never wrap scaleArg/scale1080/scale720/scale480 in if (...) because parentheses inside if(gte(...)) break cmd.exe parsing!
+set scale1080=-vf "scale='if(gte(iw,ih),min(1920,iw),-2)':'if(lt(iw,ih),min(1920,ih),-2)'"
+set scale720=-vf "scale='if(gte(iw,ih),min(1280,iw),-2)':'if(lt(iw,ih),min(1280,ih),-2)'"
+set scale480=-vf "scale='if(gte(iw,ih),min(854,iw),-2)':'if(lt(iw,ih),min(854,ih),-2)'"
 set "scaleArg="
 if "!cfg_v_maxres!"=="0" goto :CV_AfterScale
 set scaleArg=-vf "scale='if(gte(iw,ih),min(!cfg_v_maxres!,iw),-2)':'if(lt(iw,ih),min(!cfg_v_maxres!,ih),-2)'"
 :CV_AfterScale
+:: Smart downscaling: never starve 4K/1080p pixels under a tight < 15 MB/min bitrate cap
+set "SMART_RES=!cfg_v_maxres!"
+set "PS_SW=!SRC_WIDTH!"
+set "PS_SH=!SRC_HEIGHT!"
+set "PS_SFPS=!SRC_FPS!"
+set "PS_SK=!targetKbps!"
+set "PS_CM=!cfg_v_maxres!"
+for /f "usebackq delims=" %%R in (`powershell -NoProfile -Command "$inv=[System.Globalization.CultureInfo]::InvariantCulture; $w=0; $h=0; $tk=1800; $cm=0; [void][int]::TryParse($env:PS_SW,[ref]$w); [void][int]::TryParse($env:PS_SH,[ref]$h); [void][int]::TryParse($env:PS_SK,[ref]$tk); [void][int]::TryParse($env:PS_CM,[ref]$cm); $fps=0.0; $fs=$env:PS_SFPS; if($fs -and $fs -match '^(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)$'){ $d=[double]$matches[2]; if($d -gt 0){ $fps=[double]$matches[1]/$d } } elseif($fs){ [void][double]::TryParse($fs,[System.Globalization.NumberStyles]::Float,$inv,[ref]$fps) }; $le=[math]::Max($w,$h); $sm=0; if($le -le 0){ if($tk -lt 750){ $sm=854 } elseif($tk -le 1600){ $sm=1280 } } elseif($tk -lt 750 -and $le -gt 854){ $sm=854 } elseif($le -gt 1280 -and ($tk -le 1600 -or ($fps -ge 50.0 -and $tk -le 1950))){ $sm=1280 } elseif($le -gt 1920 -and $tk -lt 4500){ $sm=1920 }; $out=$cm; if($sm -gt 0 -and ($cm -eq 0 -or $cm -gt $sm)){ $out=$sm }; '' + $out" 2^>nul`) do set "SMART_RES=%%R"
+if "!SMART_RES!"=="1920" if not "!cfg_v_maxres!"=="1920" (
+    set "scaleArg=!scale1080!"
+    echo   Smart downscale to 1080p for sharper quality under 15 MB/min.
+)
+if "!SMART_RES!"=="1280" if not "!cfg_v_maxres!"=="1280" (
+    set "scaleArg=!scale720!"
+    echo   Smart downscale to 720p for sharper quality under 15 MB/min.
+)
+if "!SMART_RES!"=="854" if not "!cfg_v_maxres!"=="854" (
+    set "scaleArg=!scale480!"
+    echo   Smart downscale to 480p for sharper quality under 15 MB/min.
+)
 
-if /I "!cfg_a_mode!"=="aac_128" (
+if "!forceAac!"=="1" (
     set "audioArg=-c:a aac -b:a 128k"
 ) else (
     set "audioArg=-c:a copy"
@@ -1208,22 +1279,22 @@ if /I "!cfg_a_mode!"=="aac_128" (
 set "metaArg=-movflags +use_metadata_tags -metadata sc_converted=1"
 if "!cfg_preserve_meta!"=="1" set "metaArg=-map_metadata 0 -map_chapters 0 -movflags +use_metadata_tags -metadata sc_converted=1"
 
-:: Pass 1: fastest mode (GPU decode + fastest GPU/CPU encode preset + full tags + sc_converted=1)
-"!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -hwaccel auto -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k !audioArg! "!tmpFile!"
+:: Pass 1: fastest mode (GPU decode + fastest GPU/CPU encode preset + constrained bitrate + full tags + sc_converted=1)
+"!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -hwaccel auto -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! !rateArgs! !audioArg! "!tmpFile!"
 set "FF_RC=!errorlevel!"
 
 :: Pass 2: retry without GPU decode if this file's format isn't supported by hwaccel
 if not "!FF_RC!"=="0" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k !audioArg! "!tmpFile!"
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! !rateArgs! !audioArg! "!tmpFile!"
     set "FF_RC=!errorlevel!"
 )
 
 :: Pass 3: audio compatibility retry if copying audio failed
-if not "!FF_RC!"=="0" if /I "!cfg_a_mode!"=="copy" (
+if not "!FF_RC!"=="0" if "!forceAac!"=="0" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
     echo   Trying compatible audio...
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! !rateArgs! -c:a aac -b:a 128k "!tmpFile!"
     set "FF_RC=!errorlevel!"
 )
 
@@ -1231,7 +1302,7 @@ if not "!FF_RC!"=="0" if /I "!cfg_a_mode!"=="copy" (
 if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
     echo   Trying simpler tag copy...
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! -map_metadata 0 -movflags +use_metadata_tags -metadata sc_converted=1 -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! -map_metadata 0 -movflags +use_metadata_tags -metadata sc_converted=1 -c:v !useEngine! !useSpeed! !rateArgs! -c:a aac -b:a 128k "!tmpFile!"
     set "FF_RC=!errorlevel!"
 )
 
@@ -1241,11 +1312,11 @@ if not "!FF_RC!"=="0" if /I not "!useEngine!"=="libx265" if /I not "!useEngine!"
     if /I "!cfg_v_codec!"=="h264" (set "useEngine=libx264") else (set "useEngine=libx265")
     set "useSpeed=-preset superfast -threads 0"
     echo   Trying backup speed mode...
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! !rateArgs! -c:a aac -b:a 128k "!tmpFile!"
     set "FF_RC=!errorlevel!"
     if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
         if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-        "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! -map_metadata 0 -movflags +use_metadata_tags -metadata sc_converted=1 -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+        "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! -map_metadata 0 -movflags +use_metadata_tags -metadata sc_converted=1 -c:v !useEngine! !useSpeed! !rateArgs! -c:a aac -b:a 128k "!tmpFile!"
         set "FF_RC=!errorlevel!"
     )
 )
@@ -1254,7 +1325,7 @@ if not "!FF_RC!"=="0" if /I not "!useEngine!"=="libx265" if /I not "!useEngine!"
 if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
     echo   Trying basic mode...
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! -movflags +use_metadata_tags -metadata sc_converted=1 -c:v !useEngine! !useSpeed! -b:v !targetKbps!k -c:a aac -b:a 128k "!tmpFile!"
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! -movflags +use_metadata_tags -metadata sc_converted=1 -c:v !useEngine! !useSpeed! !rateArgs! -c:a aac -b:a 128k "!tmpFile!"
     set "FF_RC=!errorlevel!"
 )
 
@@ -1262,6 +1333,47 @@ if not "!FF_RC!"=="0" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
     echo   Could not compress this file. Continuing with next file...
     >> "%ERR_LIST_FILE%" echo  - !fileName!: failed to convert
+    >> "%ERR_LIST_FILE%" echo      Path: !file!
+    set /a FAILED_COUNT+=1
+    exit /b 1
+)
+
+:: Strict post-encode HOG/MINIHOG check: retry with stepped-down bitrate CPU encode if output >= 15 MB/min
+call :CheckOutputHog
+if "!OUT_STILL_HOG!"=="1" (
+    echo   [RETRY] Output was still !OUT_MBMIN_TXT! MB/min ^(>= 15 MB/min^) - stepping down to !NEXT_KBPS!k...
+    if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+    set "targetKbps=!NEXT_KBPS!"
+    set /a "maxKbps=targetKbps+100"
+    set /a "bufKbps=targetKbps*2"
+    set "rateArgs=-b:v !targetKbps!k -maxrate !maxKbps!k -bufsize !bufKbps!k"
+    set "retryScale=!scale720!"
+    if !targetKbps! LSS 750 set "retryScale=!scale480!"
+    if /I "!cfg_v_codec!"=="h264" (set "useEngine=libx264") else (set "useEngine=libx265")
+    set "useSpeed=-preset superfast -threads 0"
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !retryScale! !metaArg! -c:v !useEngine! !useSpeed! !rateArgs! -c:a aac -b:a 128k "!tmpFile!"
+    set "FF_RC=!errorlevel!"
+    if "!FF_RC!"=="0" call :CheckOutputHog
+    if not "!FF_RC!"=="0" set "OUT_STILL_HOG=1"
+)
+if "!OUT_STILL_HOG!"=="1" (
+    echo   [RETRY] Trying 720p rescue encode to guarantee under 15 MB/min...
+    if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+    if !targetKbps! GTR 1400 set "targetKbps=1400"
+    set /a "maxKbps=targetKbps+100"
+    set /a "bufKbps=targetKbps*2"
+    set "rateArgs=-b:v !targetKbps!k -maxrate !maxKbps!k -bufsize !bufKbps!k"
+    set "rMeta=-movflags +use_metadata_tags -metadata sc_converted=1"
+    if "!cfg_preserve_meta!"=="1" set "rMeta=-map_metadata 0 -movflags +use_metadata_tags -metadata sc_converted=1"
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scale720! !rMeta! -c:v !useEngine! !useSpeed! !rateArgs! -c:a aac -b:a 128k "!tmpFile!"
+    set "FF_RC=!errorlevel!"
+    if "!FF_RC!"=="0" call :CheckOutputHog
+    if not "!FF_RC!"=="0" set "OUT_STILL_HOG=1"
+)
+if "!OUT_STILL_HOG!"=="1" (
+    if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+    echo   [WARNING] Rejected output ^(still !OUT_MBMIN_TXT! MB/min, >= 15 MB/min^). Original left untouched.
+    >> "%ERR_LIST_FILE%" echo  - !fileName!: STILL HOG/MINIHOG ^(!OUT_MBMIN_TXT! MB/min after retries, target !targetKbps!k^)
     >> "%ERR_LIST_FILE%" echo      Path: !file!
     set /a FAILED_COUNT+=1
     exit /b 1
@@ -1296,11 +1408,143 @@ if defined SRC_DUR (
     )
 )
 
+:: Quality assurance check: sampled SSIM (>= 0.85) without ever raising file size or >= 15 MB/min
+call :CheckOutputQuality
+if "!OUT_SSIM_OK!"=="0" (
+    echo   [QUALITY] Low quality detected ^(SSIM !OUT_SSIM_TXT! ^< 0.85^) - rescuing at 720p for best quality at same low size...
+    set "bestTmp=!outdir!\.tmp_best_!RANDOM!_!RANDOM!.mp4"
+    copy /Y "!tmpFile!" "!bestTmp!" >nul 2>&1
+    set "BEST_SSIM=!OUT_SSIM_VAL!"
+    set "BEST_SSIM_TXT=!OUT_SSIM_TXT!"
+    set "qEng=libx265"
+    if /I "!cfg_v_codec!"=="h264" set "qEng=libx264"
+    set "qMeta=-movflags +use_metadata_tags -metadata sc_converted=1"
+    if "!cfg_preserve_meta!"=="1" set "qMeta=-map_metadata 0 -movflags +use_metadata_tags -metadata sc_converted=1"
+    :: Rescue pass 1: 720p + CPU fast preset at the exact same capped bitrate
+    if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scale720! !qMeta! -c:v !qEng! -preset fast -threads 0 !rateArgs! -c:a aac -b:a 128k "!tmpFile!"
+    if "!errorlevel!"=="0" if exist "!tmpFile!" call :TryAcceptQualityCandidate
+    :: Rescue pass 2: 720p + CPU medium preset (best quality per bit) if still < 0.85
+    if "!OUT_SSIM_OK!"=="0" (
+        echo   [QUALITY] Retrying 720p medium preset for maximum quality per bit...
+        if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+        "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scale720! !qMeta! -c:v !qEng! -preset medium -threads 0 !rateArgs! -c:a aac -b:a 128k "!tmpFile!"
+        if "!errorlevel!"=="0" if exist "!tmpFile!" call :TryAcceptQualityCandidate
+    )
+    if "!OUT_SSIM_OK!"=="0" (
+        if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+        if exist "!bestTmp!" del /f /q "!bestTmp!" >nul 2>&1
+        echo   [WARNING] Rejected low-quality output ^(SSIM !BEST_SSIM_TXT! ^< 0.85 even at 720p^). Original left untouched.
+        >> "%ERR_LIST_FILE%" echo  - !fileName!: LOW QUALITY ^(SSIM !BEST_SSIM_TXT! ^< 0.85 even at 720p, target !targetKbps!k^) - original untouched
+        >> "%ERR_LIST_FILE%" echo      Path: !file!
+        set /a FAILED_COUNT+=1
+        exit /b 1
+    )
+    if exist "!bestTmp!" (
+        move /Y "!bestTmp!" "!tmpFile!" >nul 2>&1
+    )
+)
+
 set "ORIG_BASE=!nameOnly!"
 set "F_BASE=!nameOnly!"
 set "F_OUT_EXT=.mp4"
 set "SKIP_SIZE_GUARD=0"
 call :FinalizeOutput
+exit /b 0
+
+:: Evaluates tmpFile candidate for quality rescue (must be < origSize, < 15 MB/min, valid duration, and higher SSIM)
+:TryAcceptQualityCandidate
+call :CheckOutputHog
+if "!OUT_STILL_HOG!"=="1" exit /b 0
+set "candBytes=0"
+for %%S in ("!tmpFile!") do set "candBytes=%%~zS"
+set "sCand=00000000000000000000!candBytes!"
+set "sOrigQ=00000000000000000000!origSize!"
+set "sCand=!sCand:~-20!"
+set "sOrigQ=!sOrigQ:~-20!"
+if "!sCand!" GEQ "!sOrigQ!" exit /b 0
+if defined SRC_DUR (
+    call :CheckOutputDuration
+    if "!OUT_TRUNCATED!"=="1" exit /b 0
+)
+call :CheckOutputQuality
+if "!OUT_SSIM_VAL!"=="-1" (
+    set "OUT_SSIM_OK=0"
+    exit /b 0
+)
+set "PS_CS=!OUT_SSIM_VAL!"
+set "PS_BS=!BEST_SSIM!"
+set "IS_BETTER=0"
+for /f "usebackq delims=" %%B in (`powershell -NoProfile -Command "$inv=[System.Globalization.CultureInfo]::InvariantCulture; $c=-1; $b=-1; [void][double]::TryParse($env:PS_CS,[System.Globalization.NumberStyles]::Float,$inv,[ref]$c); [void][double]::TryParse($env:PS_BS,[System.Globalization.NumberStyles]::Float,$inv,[ref]$b); if($c -gt $b){ '1' } else { '0' }" 2^>nul`) do set "IS_BETTER=%%B"
+if "!IS_BETTER!"=="1" (
+    set "BEST_SSIM=!OUT_SSIM_VAL!"
+    set "BEST_SSIM_TXT=!OUT_SSIM_TXT!"
+    copy /Y "!tmpFile!" "!bestTmp!" >nul 2>&1
+)
+exit /b 0
+
+:: Fast sampled SSIM quality check (3x 2s clips scaled to output size; never rejects if unmeasurable)
+:CheckOutputQuality
+set "OUT_SSIM_OK=1"
+set "OUT_SSIM_VAL=-1"
+set "OUT_SSIM_TXT=n/a"
+if not exist "!tmpFile!" exit /b 0
+if not defined SRC_DUR exit /b 0
+set "OUT_W=0"
+set "OUT_H=0"
+if exist "%PROBE_FILE%" del /f /q "%PROBE_FILE%" >nul 2>&1
+if defined FFPROBE_EXE (
+    "!FFPROBE_EXE!" -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 "!tmpFile!" > "%PROBE_FILE%" 2>nul
+    if exist "%PROBE_FILE%" (
+        for /f "usebackq tokens=1,2 delims=," %%W in ("%PROBE_FILE%") do (
+            if "!OUT_W!"=="0" set "OUT_W=%%W"
+            if "!OUT_H!"=="0" set "OUT_H=%%X"
+        )
+    )
+) else (
+    "!FFMPEG_EXE!" -hide_banner -i "!tmpFile!" > "%PROBE_FILE%" 2>&1
+    set "PS_PROBE=%PROBE_FILE%"
+    for /f "usebackq tokens=1,2 delims=|" %%W in (`powershell -NoProfile -Command "$txt=''; try{ $txt=Get-Content -LiteralPath $env:PS_PROBE -Raw -Encoding UTF8 }catch{}; if($txt -match 'Video:.*?(\d{2,5})x(\d{2,5})'){ $matches[1] + [char]124 + $matches[2] } else { '0|0' }" 2^>nul`) do (
+        set "OUT_W=%%W"
+        set "OUT_H=%%X"
+    )
+)
+if not defined OUT_W exit /b 0
+if not defined OUT_H exit /b 0
+if "!OUT_W!"=="0" exit /b 0
+if "!OUT_H!"=="0" exit /b 0
+set "PS_QSRC=!file!"
+set "PS_QOUT=!tmpFile!"
+set "PS_QFF=!FFMPEG_EXE!"
+set "PS_QDUR=!SRC_DUR!"
+set "PS_QOW=!OUT_W!"
+set "PS_QOH=!OUT_H!"
+for /f "usebackq tokens=1,2,3 delims=|" %%Q in (`powershell -NoProfile -Command "$inv=[System.Globalization.CultureInfo]::InvariantCulture; $d=0; [void][double]::TryParse($env:PS_QDUR,[System.Globalization.NumberStyles]::Float,$inv,[ref]$d); if($d -lt 3.0){ '1|-1|n/a'; exit }; $clip=2.0; $offs=@(); if($d -lt 12.0){ $offs+=([math]::Max(0.2,($d-$clip)*0.5)) } else { $offs+=([math]::Max(0.2,$d*0.20)); $offs+=([math]::Max(0.2,$d*0.50)); $offs+=([math]::Max(0.2,[math]::Min($d-$clip-0.2,$d*0.80))) }; $flt='[0:v]scale=' + $env:PS_QOW + ':' + $env:PS_QOH + ':flags=bicubic,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[ref];[1:v]format=yuv420p,setsar=1,setpts=PTS-STARTPTS[dist];[ref][dist]ssim'; $sum=0.0; $cnt=0; foreach($o in $offs){ $ss=$o.ToString('0.00',$inv); $pInfo=New-Object System.Diagnostics.ProcessStartInfo; $pInfo.FileName=$env:PS_QFF; $pInfo.RedirectStandardError=$true; $pInfo.UseShellExecute=$false; $pInfo.CreateNoWindow=$true; $pInfo.Arguments='-hide_banner -loglevel info -ss ' + $ss + ' -t 2.0 -i ' + [char]34 + $env:PS_QSRC + [char]34 + ' -ss ' + $ss + ' -t 2.0 -i ' + [char]34 + $env:PS_QOUT + [char]34 + ' -lavfi ' + [char]34 + $flt + [char]34 + ' -f null -'; try{ $p=[System.Diagnostics.Process]::Start($pInfo); $err=$p.StandardError.ReadToEnd(); $p.WaitForExit(); $ms=[regex]::Matches($err,'All:([0-9]+(?:\.[0-9]+)?)'); if($ms.Count -gt 0){ $v=[double]::Parse($ms[$ms.Count-1].Groups[1].Value,$inv); if($v -ge 0 -and $v -le 1){ $sum+=$v; $cnt++ } } }catch{} }; if($cnt -le 0){ '1|-1|n/a' } else { $avg=$sum/$cnt; $ok=if($avg -ge 0.85){ '1' } else { '0' }; $ok + [char]124 + $avg.ToString('0.000',$inv) + [char]124 + $avg.ToString('0.00',$inv) }" 2^>nul`) do (
+    set "OUT_SSIM_OK=%%Q"
+    set "OUT_SSIM_VAL=%%R"
+    set "OUT_SSIM_TXT=%%S"
+)
+exit /b 0
+
+:: Checks whether tmpFile video output still exceeds 15.0 MB/min (HOG/MINIHOG)
+:CheckOutputHog
+set "OUT_STILL_HOG=0"
+set "OUT_MBMIN_TXT=0.0"
+set "NEXT_KBPS=1200"
+if not exist "!tmpFile!" (
+    set "OUT_STILL_HOG=1"
+    exit /b 0
+)
+set "tmpOutBytes=0"
+for %%S in ("!tmpFile!") do set "tmpOutBytes=%%~zS"
+set "PS_TB2=!tmpOutBytes!"
+set "PS_OD2=!SRC_DUR!"
+set "PS_TK2=!targetKbps!"
+for /f "usebackq tokens=1,2,3 delims=|" %%H in (`powershell -NoProfile -Command "$inv=[System.Globalization.CultureInfo]::InvariantCulture; $ns=[System.Globalization.NumberStyles]::Float; $b=0; $d=0; $tk=1500; [void][double]::TryParse($env:PS_TB2,$ns,$inv,[ref]$b); [void][double]::TryParse($env:PS_OD2,$ns,$inv,[ref]$d); [void][double]::TryParse($env:PS_TK2,$ns,$inv,[ref]$tk); if($b -le 0){ '1|0.0|1000'; exit }; if($d -le 0){ '0|0.0|' + [int]$tk; exit }; $mbmin=($b/1048576.0)/($d/60.0); $bad=if($mbmin -ge 15.0){ '1' } else { '0' }; $nxt=if($mbmin -ge 15.0){ [int][math]::Max(350,[math]::Min([math]::Round($tk*0.75),[math]::Round($tk*(12.0/$mbmin)))) } else { [int]$tk }; $bad + [char]124 + [string]::Format($inv,'{0:0.0}',$mbmin) + [char]124 + $nxt" 2^>nul`) do (
+    set "OUT_STILL_HOG=%%H"
+    set "OUT_MBMIN_TXT=%%I"
+    set "NEXT_KBPS=%%J"
+)
 exit /b 0
 
 :: Probes temp output video duration and rejects truncated outputs (never deletes original on short output)
@@ -1379,7 +1623,8 @@ if /I "!cfg_i_fmt!"=="png" (
     set "codecArgs=-c:v png"
 )
 
-:: IMPORTANT: Never wrap scaleArg in if (...) because parentheses inside if(gte(...)) break cmd.exe parsing!
+:: IMPORTANT: Never wrap scaleArg/rScale1920 in if (...) because parentheses inside if(gte(...)) break cmd.exe parsing!
+set rScale1920=-vf "scale='if(gte(iw,ih),min(1920,iw),-2)':'if(lt(iw,ih),min(1920,ih),-2)'"
 set "scaleArg="
 if "!cfg_i_maxres!"=="0" goto :CI_AfterScale
 set scaleArg=-vf "scale='if(gte(iw,ih),min(!cfg_i_maxres!,iw),-2)':'if(lt(iw,ih),min(!cfg_i_maxres!,ih),-2)'"
@@ -1406,6 +1651,73 @@ if not "!FF_RC!"=="0" (
     exit /b 1
 )
 
+:: Strict post-encode HOG/MINIHOG check for non-PNG images (>= 0.5 MB/MP)
+if /I not "!cfg_i_fmt!"=="png" (
+    call :CheckOutputImageHog
+    if "!IMG_STILL_HOG!"=="1" (
+        set "rQual=72"
+        if !cfg_i_quality! LSS 72 set "rQual=!cfg_i_quality!"
+        set "rCodec=-c:v libwebp -q:v !rQual! -compression_level 6"
+        if /I "!cfg_i_fmt!"=="jpg" (
+            set /a "rq=((100 - rQual) * 29 / 99) + 2"
+            if !rq! LSS 2 set "rq=2"
+            if !rq! GTR 31 set "rq=31"
+            set "rCodec=-c:v mjpeg -q:v !rq!"
+        )
+        set "rTmp=!outdir!\.tmp_img_r1_!RANDOM!_!RANDOM!!tmpExt!"
+        "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -i "!file!" !scaleArg! !metaArg! !rCodec! "!rTmp!"
+        if "!errorlevel!"=="0" if exist "!rTmp!" (
+            set "rBytes=0"
+            set "cBytes=0"
+            for %%S in ("!rTmp!") do set "rBytes=%%~zS"
+            for %%S in ("!tmpFile!") do set "cBytes=%%~zS"
+            set "sR=00000000000000000000!rBytes!"
+            set "sC=00000000000000000000!cBytes!"
+            set "sR=!sR:~-20!"
+            set "sC=!sC:~-20!"
+            if not "!rBytes!"=="0" if "!sR!" LSS "!sC!" (
+                move /Y "!rTmp!" "!tmpFile!" >nul 2>&1
+                call :CheckOutputImageHog
+            ) else (
+                del /f /q "!rTmp!" >nul 2>&1
+            )
+        ) else (
+            if exist "!rTmp!" del /f /q "!rTmp!" >nul 2>&1
+        )
+    )
+    if "!IMG_STILL_HOG!"=="1" (
+        set "rQual=56"
+        if !cfg_i_quality! LSS 56 set "rQual=!cfg_i_quality!"
+        set "rCodec=-c:v libwebp -q:v !rQual! -compression_level 6"
+        if /I "!cfg_i_fmt!"=="jpg" (
+            set /a "rq=((100 - rQual) * 29 / 99) + 2"
+            if !rq! LSS 2 set "rq=2"
+            if !rq! GTR 31 set "rq=31"
+            set "rCodec=-c:v mjpeg -q:v !rq!"
+        )
+        set "rTmp=!outdir!\.tmp_img_r2_!RANDOM!_!RANDOM!!tmpExt!"
+        "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -i "!file!" !rScale1920! !metaArg! !rCodec! "!rTmp!"
+        if "!errorlevel!"=="0" if exist "!rTmp!" (
+            set "rBytes=0"
+            set "cBytes=0"
+            for %%S in ("!rTmp!") do set "rBytes=%%~zS"
+            for %%S in ("!tmpFile!") do set "cBytes=%%~zS"
+            set "sR=00000000000000000000!rBytes!"
+            set "sC=00000000000000000000!cBytes!"
+            set "sR=!sR:~-20!"
+            set "sC=!sC:~-20!"
+            if not "!rBytes!"=="0" if "!sR!" LSS "!sC!" (
+                move /Y "!rTmp!" "!tmpFile!" >nul 2>&1
+                call :CheckOutputImageHog
+            ) else (
+                del /f /q "!rTmp!" >nul 2>&1
+            )
+        ) else (
+            if exist "!rTmp!" del /f /q "!rTmp!" >nul 2>&1
+        )
+    )
+)
+
 set "ORIG_BASE=!nameOnly!"
 set "cleanBase=!nameOnly!"
 set "isFakeWebp=0"
@@ -1427,6 +1739,23 @@ if "!cfg_preserve_meta!"=="1" if defined EXIFTOOL_EXE (
 )
 
 call :FinalizeOutput
+exit /b 0
+
+:: Checks whether tmpFile image output is still HOG/MINIHOG (>= 0.5 MB/MP)
+:CheckOutputImageHog
+set "IMG_STILL_HOG=0"
+if not exist "!tmpFile!" exit /b 0
+if not exist "%HOG_PS%" exit /b 0
+set "tmpImgBytes=0"
+for %%S in ("!tmpFile!") do set "tmpImgBytes=%%~zS"
+set "PS_FILE=!tmpFile!"
+set "PS_EXT=!tmpExt!"
+set "PS_ISVID=0"
+set "PS_FSIZE=!tmpImgBytes!"
+for /f "usebackq tokens=1,* delims=|" %%R in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%HOG_PS%" 2^>nul`) do (
+    if /I "%%R"=="HOG" set "IMG_STILL_HOG=1"
+    if /I "%%R"=="MINIHOG" set "IMG_STILL_HOG=1"
+)
 exit /b 0
 
 :: Runs inside enabledelayedexpansion; updates cleanBase and isFakeWebp
