@@ -9,6 +9,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.ProgressDialog;
 import android.content.ClipData;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -22,6 +23,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.media.ExifInterface;
+import android.media.MediaMetadataRetriever;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
@@ -83,6 +85,7 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Calendar;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -5282,6 +5285,12 @@ public class MainActivity extends Activity {
                     if (origLastModifiedMs <= 0 && probe != null && probe.creationTimeMs > 0) {
                         origLastModifiedMs = probe.creationTimeMs;
                     }
+                    if (origLastModifiedMs <= 0) {
+                        origLastModifiedMs = extractVideoMetadataDateMs(inputFile, appCtx, directSafVideoUri);
+                    }
+                    if (origLastModifiedMs <= 0) {
+                        origLastModifiedMs = extractDateFromFileNameMs(origName);
+                    }
                     // ALWAYS exclude previously converted videos (even if Check toggle is OFF)
                     boolean vidIsOutput = probe.hasConvertedTag || isAlreadyOutputFile(resolvedOrigPath, origName, originalSize, item.mediaType, saveBaseDir, convertedIndex);
                     ConvertedMatch vidMatch = vidIsOutput ? null : findConvertedOutputMatch(resolvedOrigPath, origUriStr, origName, originalSize, outDir, convertedIndex);
@@ -5304,6 +5313,9 @@ public class MainActivity extends Activity {
                 } else {
                     if (origLastModifiedMs <= 0 && inputFile != null) {
                         origLastModifiedMs = extractExifTimestampMs(inputFile);
+                    }
+                    if (origLastModifiedMs <= 0) {
+                        origLastModifiedMs = extractDateFromFileNameMs(origName);
                     }
                     boolean imgIsOutput = isAlreadyOutputFile(resolvedOrigPath, origName, originalSize, item.mediaType, saveBaseDir, convertedIndex);
                     ConvertedMatch imgMatch = imgIsOutput ? null : findConvertedOutputMatch(resolvedOrigPath, origUriStr, origName, originalSize, outDir, convertedIndex);
@@ -5403,6 +5415,7 @@ public class MainActivity extends Activity {
 
                 File outFile;
                 boolean[] outTruncated = new boolean[]{false};
+                boolean[] outKeptOriginal = new boolean[]{false};
                 long encodeStartMs = System.currentTimeMillis();
                 if (item.mediaType == MediaType.VIDEO) {
                     outFile = compressVideoWithGuard(
@@ -5422,6 +5435,7 @@ public class MainActivity extends Activity {
                             origLastModifiedMs,
                             probe,
                             outTruncated,
+                            outKeptOriginal,
                             fileReporter
                     );
                     long encodeElapsedSec = (System.currentTimeMillis() - encodeStartMs) / 1000L;
@@ -5467,10 +5481,16 @@ public class MainActivity extends Activity {
                     currentFileStageHolder[0] = "Kept original (converted video was shorter)";
                 } else if (outFile != null && outFile.exists() && outFile.length() > 0) {
                     if (preserveMeta && origLastModifiedMs > 0) {
-                        applyFileTimestamp(outFile, origLastModifiedMs);
+                        boolean tsOk = applyFileTimestamp(outFile, origLastModifiedMs);
+                        if (!tsOk) {
+                            appendErrorLog(saveBaseDir, logLabel, "Could not update file modified date (OS/FUSE kept current time).");
+                        }
                     }
-                    MediaScannerConnection.scanFile(appCtx, new String[]{outFile.getAbsolutePath()}, null, null);
+                    scanAndSyncTimestamp(appCtx, outFile, preserveMeta ? origLastModifiedMs : 0L);
                     long outputBytes = outFile.length();
+                    if (outKeptOriginal[0]) {
+                        errorItems.add(origName + " — kept original size (" + formatSizeMb(outputBytes) + ", no encoder made it smaller)" + (displayPath.isEmpty() ? "" : "\n   Path: " + displayPath));
+                    }
                     ProcessedRecord rec = new ProcessedRecord();
                     rec.itemId = batchId + "_" + createdRecords.size();
                     rec.origName = origName;
@@ -6867,6 +6887,7 @@ public class MainActivity extends Activity {
             long origLastModifiedMs,
             VideoProbeInfo preProbe,
             boolean[] outTruncated,
+            boolean[] outKeptOriginal,
             ProgressCallback reporter
     ) {
         if (inputFile == null && (safSourceUri == null || appCtx == null)) {
@@ -6884,8 +6905,13 @@ public class MainActivity extends Activity {
             targetBitrate = Math.max(MIN_VIDEO_BITRATE_BPS, (long) (sourceVideoBitrate * 0.75));
         }
 
+        long maxrateBps = Math.max(targetBitrate + 250_000L, Math.round(targetBitrate * 1.25));
+        long bufsizeBps = Math.max(targetBitrate * 2L, maxrateBps * 2L);
         String bitrateArg = (targetBitrate / 1000L) + "k";
+        String rateControlArgs = "-b:v " + bitrateArg + " -maxrate " + (maxrateBps / 1000L) + "k -bufsize " + (bufsizeBps / 1000L) + "k";
+        String cbrRateControlArgs = "-bitrate_mode cbr " + rateControlArgs;
         String primaryCodec = CODEC_H264.equals(preset.videoCodec) ? CODEC_H264 : CODEC_HEVC;
+        String backupHwCodec = CODEC_HEVC.equals(primaryCodec) ? CODEC_H264 : CODEC_HEVC;
         String scaleArg = buildScaleFilter(preset.videoMaxRes);
         String audioArg = AUDIO_AAC.equals(preset.audioMode) ? "-c:a aac -b:a 128k" : "-c:a copy";
         String fullMetaArg = preserveMeta
@@ -6920,98 +6946,144 @@ public class MainActivity extends Activity {
             return null;
         }
 
-        // Pass 1: primary hardware codec + full tags + requested audio
+        long lastSuccessBloatedBytes = 0L;
+        String lastCodecTried = primaryCodec;
+
+        // Pass 1: primary hardware codec + constrained bitrate + full tags + requested audio
         String basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pass1In + scaleArg;
-        FFmpegSession session = executeTrackedFfmpeg(basePrefix + fullMetaArg + " -c:v " + primaryCodec + " -b:v " + bitrateArg + " " + audioArg + " " + outQuoted, tempMp4);
+        FFmpegSession session = executeTrackedFfmpeg(basePrefix + fullMetaArg + " -c:v " + primaryCodec + " " + rateControlArgs + " " + audioArg + " " + outQuoted, tempMp4);
         if (isPaused || isStopRequested) {
             tempMp4.delete();
             FFmpegKitConfig.enableStatisticsCallback(null);
             return null;
         }
+        boolean ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+        boolean bloated = ok && originalSize > 0 && tempMp4.length() >= originalSize;
+        if (bloated) lastSuccessBloatedBytes = tempMp4.length();
 
         // Pass 2: audio compatibility retry if copy failed
-        if ((session == null || !ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) && AUDIO_COPY.equals(preset.audioMode)) {
+        if ((!ok) && AUDIO_COPY.equals(preset.audioMode)) {
             tempMp4.delete();
             maxVidFrac[0] = 0.02;
             String pIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
             if (pIn != null) {
                 basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pIn + scaleArg;
-                session = executeTrackedFfmpeg(basePrefix + fullMetaArg + " -c:v " + primaryCodec + " -b:v " + bitrateArg + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
+                session = executeTrackedFfmpeg(basePrefix + fullMetaArg + " -c:v " + primaryCodec + " " + rateControlArgs + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
                 if (isPaused || isStopRequested) {
                     tempMp4.delete();
                     FFmpegKitConfig.enableStatisticsCallback(null);
                     return null;
                 }
+                ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+                bloated = ok && originalSize > 0 && tempMp4.length() >= originalSize;
+                if (bloated) lastSuccessBloatedBytes = tempMp4.length();
             }
         }
 
-        // Pass 3: simpler tag copy retry (-map_metadata 0)
-        if ((session == null || !ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) && preserveMeta) {
+        // Pass 3: simpler tag copy retry (-map_metadata 0) when previous pass failed
+        if ((!ok) && preserveMeta) {
             tempMp4.delete();
             maxVidFrac[0] = 0.02;
             String pIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
             if (pIn != null) {
                 basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pIn + scaleArg;
-                session = executeTrackedFfmpeg(basePrefix + simpleMetaArg + " -c:v " + primaryCodec + " -b:v " + bitrateArg + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
+                session = executeTrackedFfmpeg(basePrefix + simpleMetaArg + " -c:v " + primaryCodec + " " + rateControlArgs + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
                 if (isPaused || isStopRequested) {
                     tempMp4.delete();
                     FFmpegKitConfig.enableStatisticsCallback(null);
                     return null;
                 }
+                ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+                bloated = ok && originalSize > 0 && tempMp4.length() >= originalSize;
+                if (bloated) lastSuccessBloatedBytes = tempMp4.length();
             }
         }
 
-        // Pass 4: backup hardware encoder (HEVC -> H.264) if primary hardware encoder failed
-        if ((session == null || !ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) && CODEC_HEVC.equals(primaryCodec)) {
+        // Pass 4: if primary hardware encoder ignored -b:v and bloated >= originalSize, retry with CBR bitrate_mode
+        if (bloated) {
             tempMp4.delete();
             maxVidFrac[0] = 0.02;
             if (reporter != null) {
-                reporter.onUpdate(0.02, "Trying backup H.264 hardware encoder...", false);
+                reporter.onUpdate(0.02, "Output too large — retrying strict CBR bitrate...", false);
             }
             String pIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
             if (pIn != null) {
                 basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pIn + scaleArg;
-                session = executeTrackedFfmpeg(basePrefix + (preserveMeta ? simpleMetaArg : minTagArg) + " -c:v " + CODEC_H264 + " -b:v " + bitrateArg + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
+                session = executeTrackedFfmpeg(basePrefix + (preserveMeta ? simpleMetaArg : minTagArg) + " -c:v " + primaryCodec + " " + cbrRateControlArgs + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
                 if (isPaused || isStopRequested) {
                     tempMp4.delete();
                     FFmpegKitConfig.enableStatisticsCallback(null);
                     return null;
                 }
+                ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+                bloated = ok && originalSize > 0 && tempMp4.length() >= originalSize;
+                if (bloated) lastSuccessBloatedBytes = tempMp4.length();
             }
         }
 
-        // Pass 5: backup software encoder (mpeg4) if hardware encoders failed
-        if (session == null || !ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) {
+        // Pass 5: backup hardware encoder (HEVC <-> H.264) if primary failed or bloated >= originalSize
+        if (!ok || bloated) {
             tempMp4.delete();
             maxVidFrac[0] = 0.02;
+            lastCodecTried = backupHwCodec;
+            if (reporter != null) {
+                reporter.onUpdate(0.02, "Trying backup " + (CODEC_H264.equals(backupHwCodec) ? "H.264" : "HEVC") + " hardware encoder...", false);
+            }
+            String pIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
+            if (pIn != null) {
+                basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pIn + scaleArg;
+                session = executeTrackedFfmpeg(basePrefix + (preserveMeta ? simpleMetaArg : minTagArg) + " -c:v " + backupHwCodec + " " + rateControlArgs + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
+                if (isPaused || isStopRequested) {
+                    tempMp4.delete();
+                    FFmpegKitConfig.enableStatisticsCallback(null);
+                    return null;
+                }
+                ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+                bloated = ok && originalSize > 0 && tempMp4.length() >= originalSize;
+                if (bloated) lastSuccessBloatedBytes = tempMp4.length();
+            }
+        }
+
+        // Pass 6: backup software encoder (mpeg4) with yuv420p + constrained rate control if hardware encoders failed or bloated
+        if (!ok || bloated) {
+            tempMp4.delete();
+            maxVidFrac[0] = 0.02;
+            lastCodecTried = CODEC_MPEG4_FALLBACK;
             if (reporter != null) {
                 reporter.onUpdate(0.02, "Trying backup software encoder...", false);
             }
             String pIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
             if (pIn != null) {
                 basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pIn + scaleArg;
-                session = executeTrackedFfmpeg(basePrefix + (preserveMeta ? simpleMetaArg : minTagArg) + " -c:v " + CODEC_MPEG4_FALLBACK + " -b:v " + bitrateArg + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
+                session = executeTrackedFfmpeg(basePrefix + (preserveMeta ? simpleMetaArg : minTagArg) + " -c:v " + CODEC_MPEG4_FALLBACK + " -pix_fmt yuv420p " + rateControlArgs + " -qmin 2 -qmax 31 -c:a aac -b:a 128k " + outQuoted, tempMp4);
                 if (isPaused || isStopRequested) {
                     tempMp4.delete();
                     FFmpegKitConfig.enableStatisticsCallback(null);
                     return null;
                 }
+                ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+                bloated = ok && originalSize > 0 && tempMp4.length() >= originalSize;
+                if (bloated) lastSuccessBloatedBytes = tempMp4.length();
             }
         }
 
-        // Pass 6: last resort without optional source metadata copy flags
-        if ((session == null || !ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) && preserveMeta) {
+        // Pass 7: last resort without optional source metadata copy flags if everything failed (not bloated)
+        if (!ok && preserveMeta) {
             tempMp4.delete();
             maxVidFrac[0] = 0.02;
+            lastCodecTried = primaryCodec;
             String pIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
             if (pIn != null) {
                 basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pIn + scaleArg;
-                session = executeTrackedFfmpeg(basePrefix + minTagArg + " -c:v " + primaryCodec + " -b:v " + bitrateArg + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
+                session = executeTrackedFfmpeg(basePrefix + minTagArg + " -c:v " + primaryCodec + " " + rateControlArgs + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
                 if (isPaused || isStopRequested) {
                     tempMp4.delete();
                     FFmpegKitConfig.enableStatisticsCallback(null);
                     return null;
                 }
+                ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+                bloated = ok && originalSize > 0 && tempMp4.length() >= originalSize;
+                if (bloated) lastSuccessBloatedBytes = tempMp4.length();
             }
         }
 
@@ -7021,14 +7093,14 @@ public class MainActivity extends Activity {
             tempMp4.delete();
             return null;
         }
-        if (session == null || !ReturnCode.isSuccess(session.getReturnCode()) || !tempMp4.exists() || tempMp4.length() == 0) {
+        if (!ok && lastSuccessBloatedBytes <= 0) {
             tempMp4.delete();
             appendErrorLog(logDir, origName, session != null ? session.getLogsAsString() : "Video compression failed");
             return null;
         }
 
         // Safety check: verify converted video duration before replacing/keeping output (tolerance: max 2s or 2%)
-        if (totalDurationMs > 0) {
+        if (ok && !bloated && totalDurationMs > 0) {
             VideoProbeInfo outProbe = probeVideo(tempMp4, tempMp4.length());
             long outDurMs = outProbe != null ? outProbe.durationMs : 0L;
             long maxLossMs = Math.max(2000L, Math.round(totalDurationMs * 0.02));
@@ -7044,8 +7116,14 @@ public class MainActivity extends Activity {
             }
         }
 
-        if (originalSize > 0 && tempMp4.length() >= originalSize) {
+        if (originalSize > 0 && ((!ok && lastSuccessBloatedBytes > 0) || (ok && tempMp4.length() >= originalSize))) {
+            long finalAttemptBytes = Math.max(tempMp4.length(), lastSuccessBloatedBytes);
             tempMp4.delete();
+            appendErrorLog(logDir, origName,
+                    "KEPT ORIGINAL (output " + formatSizeMb(finalAttemptBytes)
+                            + " >= original " + formatSizeMb(originalSize)
+                            + ", target " + bitrateArg
+                            + ", last codec " + lastCodecTried + ")");
             String keepExt = (origExt != null && !origExt.isEmpty()) ? origExt : ".mp4";
             File keepDest = getUniqueOutputFile(outDir, baseName, keepExt);
             boolean copiedOk = false;
@@ -7074,6 +7152,9 @@ public class MainActivity extends Activity {
                 if (preserveMeta && origLastModifiedMs > 0) {
                     applyFileTimestamp(keepDest, origLastModifiedMs);
                 }
+                if (outKeptOriginal != null && outKeptOriginal.length > 0) {
+                    outKeptOriginal[0] = true;
+                }
                 return keepDest;
             }
             return null;
@@ -7096,25 +7177,53 @@ public class MainActivity extends Activity {
         try {
             if (item.sourceFile != null && item.sourceFile.exists()) {
                 long t = item.sourceFile.lastModified();
-                if (t > 0) return t;
+                if (t > 946684800000L) return t;
             }
             if (resolvedOrigPath != null && !resolvedOrigPath.isEmpty()) {
                 File f = new File(resolvedOrigPath);
                 if (f.exists()) {
                     long t = f.lastModified();
-                    if (t > 0) return t;
+                    if (t > 946684800000L) return t;
                 }
             }
             if (item.uri != null && "content".equalsIgnoreCase(item.uri.getScheme())) {
                 // Query each column individually so one unsupported column never breaks the entire query
                 long t = queryUriTimestampColumnMs(item.uri, DocumentsContract.Document.COLUMN_LAST_MODIFIED, false);
-                if (t > 0) return t;
+                if (t > 946684800000L) return t;
                 t = queryUriTimestampColumnMs(item.uri, MediaStore.MediaColumns.DATE_MODIFIED, true);
-                if (t > 0) return t;
+                if (t > 946684800000L) return t;
                 t = queryUriTimestampColumnMs(item.uri, MediaStore.MediaColumns.DATE_TAKEN, false);
-                if (t > 0) return t;
+                if (t > 946684800000L) return t;
+            }
+            if (resolvedOrigPath != null && !resolvedOrigPath.isEmpty()) {
+                long t = queryMediaStoreTimestampByPath(resolvedOrigPath);
+                if (t > 946684800000L) return t;
             }
         } catch (Exception ignored) {
+        }
+        return 0L;
+    }
+
+    private long queryMediaStoreTimestampByPath(String absPath) {
+        if (absPath == null || absPath.isEmpty()) return 0L;
+        try {
+            Uri uri = MediaStore.Files.getContentUri("external");
+            String[] cols = new String[]{MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.DATE_TAKEN};
+            try (Cursor c = getContentResolver().query(uri, cols, MediaStore.MediaColumns.DATA + "=?", new String[]{absPath}, null)) {
+                if (c != null && c.moveToFirst()) {
+                    int modIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
+                    if (modIdx >= 0 && !c.isNull(modIdx)) {
+                        long v = c.getLong(modIdx);
+                        if (v > 0) return v < 10_000_000_000L ? v * 1000L : v;
+                    }
+                    int takenIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_TAKEN);
+                    if (takenIdx >= 0 && !c.isNull(takenIdx)) {
+                        long v = c.getLong(takenIdx);
+                        if (v > 946684800000L) return v;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
         }
         return 0L;
     }
@@ -7127,6 +7236,54 @@ public class MainActivity extends Activity {
                     long val = c.getLong(idx);
                     if (val > 0) {
                         return isSeconds && val < 10_000_000_000L ? val * 1000L : val;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0L;
+    }
+
+    private long extractVideoMetadataDateMs(File inputFile, Context appCtx, Uri safUri) {
+        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        try {
+            if (inputFile != null && inputFile.exists()) {
+                mmr.setDataSource(inputFile.getAbsolutePath());
+            } else if (safUri != null && appCtx != null) {
+                mmr.setDataSource(appCtx, safUri);
+            } else {
+                return 0L;
+            }
+            String dateStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE);
+            if (dateStr != null && !dateStr.trim().isEmpty()) {
+                return parseIsoTimestampMs(dateStr);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            try { mmr.release(); } catch (Throwable ignored) {}
+        }
+        return 0L;
+    }
+
+    private long extractDateFromFileNameMs(String fileName) {
+        if (fileName == null || fileName.isEmpty()) return 0L;
+        try {
+            Matcher m = Pattern.compile("(20\\d{2})[-_]?([01]\\d)[-_]?([0-3]\\d)[-_T ]?([0-2]\\d)[-_:]?([0-5]\\d)[-_:]?([0-5]\\d)").matcher(fileName);
+            if (m.find()) {
+                int year = Integer.parseInt(m.group(1));
+                int month = Integer.parseInt(m.group(2));
+                int day = Integer.parseInt(m.group(3));
+                int hour = Integer.parseInt(m.group(4));
+                int min = Integer.parseInt(m.group(5));
+                int sec = Integer.parseInt(m.group(6));
+                if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && hour <= 23 && min <= 59 && sec <= 59) {
+                    Calendar cal = Calendar.getInstance();
+                    cal.set(year, month - 1, day, hour, min, sec);
+                    cal.set(Calendar.MILLISECOND, 0);
+                    long t = cal.getTimeInMillis();
+                    long nowPlusDay = System.currentTimeMillis() + 86_400_000L;
+                    if (t > 1_104_537_600_000L && t <= nowPlusDay) {
+                        return t;
                     }
                 }
             }
@@ -7172,18 +7329,22 @@ public class MainActivity extends Activity {
         if (raw == null) return 0L;
         String clean = raw.trim();
         if (clean.isEmpty()) return 0L;
-        // Strip fractional seconds if present (e.g. 2024-05-01T12:34:56.000000Z)
+        // Strip fractional seconds if present (e.g. 2024-05-01T12:34:56.000000Z or 20240501T123456.000Z)
         String normalized = clean.replaceAll("\\.\\d+", "");
         String[] patterns = new String[]{
                 "yyyy-MM-dd'T'HH:mm:ss'Z'",
                 "yyyy-MM-dd'T'HH:mm:ssX",
                 "yyyy-MM-dd HH:mm:ss",
-                "yyyy-MM-dd'T'HH:mm:ss"
+                "yyyy-MM-dd'T'HH:mm:ss",
+                "yyyyMMdd'T'HHmmss'Z'",
+                "yyyyMMdd'T'HHmmssX",
+                "yyyyMMdd'T'HHmmss",
+                "yyyy:MM:dd HH:mm:ss"
         };
         for (String p : patterns) {
             try {
                 SimpleDateFormat sdf = new SimpleDateFormat(p, Locale.US);
-                if (p.contains("'Z'") || p.equals("yyyy-MM-dd'T'HH:mm:ss")) {
+                if (p.contains("'Z'") || p.equals("yyyy-MM-dd'T'HH:mm:ss") || p.equals("yyyyMMdd'T'HHmmss")) {
                     sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
                 }
                 Date d = sdf.parse(normalized);
@@ -7196,18 +7357,51 @@ public class MainActivity extends Activity {
         return 0L;
     }
 
-    private void applyFileTimestamp(File file, long lastModifiedMs) {
-        if (file == null || lastModifiedMs <= 0 || !file.exists()) return;
+    private boolean applyFileTimestamp(File file, long lastModifiedMs) {
+        if (file == null || lastModifiedMs <= 0 || !file.exists()) return false;
+        boolean ok = false;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
                 Files.setLastModifiedTime(file.toPath(), FileTime.fromMillis(lastModifiedMs));
+                ok = Math.abs(file.lastModified() - lastModifiedMs) < 5000L;
             } catch (Throwable ignored) {
             }
         }
-        try {
-            file.setLastModified(lastModifiedMs);
-        } catch (Throwable ignored) {
+        if (!ok) {
+            try {
+                file.setLastModified(lastModifiedMs);
+                ok = Math.abs(file.lastModified() - lastModifiedMs) < 5000L;
+            } catch (Throwable ignored) {
+            }
         }
+        return ok;
+    }
+
+    private void scanAndSyncTimestamp(Context ctx, File file, long lastModifiedMs) {
+        if (ctx == null || file == null || !file.exists()) return;
+        final Context appCtx = ctx.getApplicationContext();
+        if (lastModifiedMs > 0) {
+            applyFileTimestamp(file, lastModifiedMs);
+        }
+        MediaScannerConnection.scanFile(appCtx, new String[]{file.getAbsolutePath()}, null, (path, uri) -> {
+            if (lastModifiedMs <= 0) return;
+            try {
+                File f = new File(path != null ? path : file.getAbsolutePath());
+                if (f.exists() && Math.abs(f.lastModified() - lastModifiedMs) >= 5000L) {
+                    applyFileTimestamp(f, lastModifiedMs);
+                }
+            } catch (Throwable ignored) {
+            }
+            if (uri != null) {
+                try {
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.MediaColumns.DATE_MODIFIED, lastModifiedMs / 1000L);
+                    cv.put(MediaStore.MediaColumns.DATE_TAKEN, lastModifiedMs);
+                    appCtx.getContentResolver().update(uri, cv, null, null);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
     }
 
     private void copyExifTags(File src, File dst) {
@@ -7826,17 +8020,19 @@ public class MainActivity extends Activity {
                         continue;
                     }
 
-                    if (isPreserveMetadataEnabled() && preserveTime > 0) {
-                        applyFileTimestamp(finalDest, preserveTime);
+                    long tsToSync = isPreserveMetadataEnabled() ? preserveTime : 0L;
+                    if (tsToSync > 0) {
+                        applyFileTimestamp(finalDest, tsToSync);
                     }
 
                     newFile.delete();
                     MediaScannerConnection.scanFile(
                             this,
-                            new String[]{newFile.getAbsolutePath(), finalDest.getAbsolutePath()},
+                            new String[]{newFile.getAbsolutePath()},
                             null,
                             null
                     );
+                    scanAndSyncTimestamp(this, finalDest, tsToSync);
 
                     rec.newPath = finalDest.getAbsolutePath();
                     rec.newName = finalDest.getName();
