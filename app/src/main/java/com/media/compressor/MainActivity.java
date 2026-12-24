@@ -1115,7 +1115,8 @@ public class MainActivity extends Activity {
             header = "Installed Version: v" + currName + " (build " + currCode + ")";
         }
         String notes =
-                "• Media3 fallback/error reasons now stay visible continuously on screen during conversion and appear in the final summary.\n"
+                "• Fixed Media3 HEVC encoder rejection (clears mismatched avc1.* codec tag, rounds odd FPS, retries with standard SDR BT.709 color & native bitrate mode, and shows concise failure cause).\n"
+                + "• Media3 fallback/error reasons now stay visible continuously on screen during conversion and appear in the final summary.\n"
                 + "• Enhanced post-conversion summary showing method used, total time, speed in x, old → new file size, saved space, and per-file details.\n"
                 + "• Pause button is now yellow (Resume stays green) and Stop button is now red for instant visual clarity.\n"
                 + "• Media3 Transformer GPU engine (zero-copy hardware decode, resize & encode) with automatic FFmpeg fallback.\n"

@@ -1,6 +1,7 @@
 package com.media.compressor;
 
 import android.content.Context;
+import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
@@ -8,11 +9,14 @@ import android.os.Handler;
 import android.os.Looper;
 
 import androidx.annotation.OptIn;
+import androidx.media3.common.ColorInfo;
 import androidx.media3.common.Effect;
+import androidx.media3.common.Format;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.effect.Presentation;
+import androidx.media3.transformer.Codec;
 import androidx.media3.transformer.Composition;
 import androidx.media3.transformer.DefaultEncoderFactory;
 import androidx.media3.transformer.EditedMediaItem;
@@ -169,6 +173,153 @@ final class Media3VideoEngine {
             }
         }
 
+        // Attempt 1: sanitized format (clears mismatched codecs string like avc1.* on video/hevc & rounds odd FPS).
+        Result firstRes = runSingleAttempt(
+                appCtx, inputUri, outputFile, videoMime, safeBitrate, bitrateMode,
+                true, false, forceAac, videoEffects, progressListener, cancelCheck);
+        if (firstRes.ok || firstRes.cancelled) {
+            return firstRes;
+        }
+
+        // Attempt 2: let encoder pick its native bitrate mode and normalize mixed color tags to standard SDR BT.709.
+        if (cancelCheck != null && cancelCheck.isCancelled()) {
+            if (outputFile.exists()) outputFile.delete();
+            return new Result(false, true, "Cancelled");
+        }
+        if (outputFile.exists()) {
+            outputFile.delete();
+        }
+        Result secondRes = runSingleAttempt(
+                appCtx, inputUri, outputFile, videoMime, safeBitrate, bitrateMode,
+                false, true, forceAac, videoEffects, progressListener, cancelCheck);
+        if (secondRes.ok || secondRes.cancelled) {
+            return secondRes;
+        }
+        String combined = firstRes.error;
+        if (secondRes.error != null && !secondRes.error.isEmpty() && !secondRes.error.equals(firstRes.error)) {
+            combined = "1) " + firstRes.error + " | 2) " + secondRes.error;
+        }
+        return new Result(false, false, combined);
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
+    private static final class SanitizingEncoderFactory implements Codec.EncoderFactory {
+        private final Codec.EncoderFactory delegate;
+        private final boolean normalizeSdrColor;
+
+        SanitizingEncoderFactory(Codec.EncoderFactory delegate, boolean normalizeSdrColor) {
+            this.delegate = delegate;
+            this.normalizeSdrColor = normalizeSdrColor;
+        }
+
+        @Override
+        public Codec createForAudioEncoding(Format format) throws ExportException {
+            return delegate.createForAudioEncoding(format);
+        }
+
+        @Override
+        public Codec createForVideoEncoding(Format format) throws ExportException {
+            Format.Builder fb = format.buildUpon();
+            boolean changed = false;
+
+            // Prevent mismatched source codec string (e.g. avc1.640028) from being sent to a video/hevc encoder.
+            if (format.codecs != null && !format.codecs.isEmpty()) {
+                String cLow = format.codecs.toLowerCase(Locale.US);
+                boolean isHevcMime = MimeTypes.VIDEO_H265.equals(format.sampleMimeType);
+                boolean isAvcMime = MimeTypes.VIDEO_H264.equals(format.sampleMimeType);
+                if (isHevcMime && !cLow.startsWith("hvc1") && !cLow.startsWith("hev1")) {
+                    fb.setCodecs(null);
+                    changed = true;
+                } else if (isAvcMime && !cLow.startsWith("avc1") && !cLow.startsWith("avc3")) {
+                    fb.setCodecs(null);
+                    changed = true;
+                }
+            }
+
+            // Round unusual fractional frame rates (e.g. 29.946907 -> 30.0) for stricter hardware encoders.
+            if (format.frameRate != Format.NO_VALUE && format.frameRate > 0f) {
+                float rounded = Math.max(1f, Math.min(240f, (float) Math.round(format.frameRate)));
+                if (Math.abs(format.frameRate - rounded) > 0.01f) {
+                    fb.setFrameRate(rounded);
+                    changed = true;
+                }
+            }
+
+            if (normalizeSdrColor) {
+                fb.setColorInfo(ColorInfo.SDR_BT709_LIMITED);
+                changed = true;
+            }
+
+            return delegate.createForVideoEncoding(changed ? fb.build() : format);
+        }
+
+        @Override
+        public boolean audioNeedsEncoding() {
+            return delegate.audioNeedsEncoding();
+        }
+
+        @Override
+        public boolean videoNeedsEncoding() {
+            return delegate.videoNeedsEncoding();
+        }
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
+    private static String formatExportError(ExportException ex, String videoMime) {
+        if (ex == null) return "Media3 export error";
+        StringBuilder sb = new StringBuilder();
+        try {
+            sb.append(ex.getErrorCodeName());
+        } catch (Throwable ignored) {
+            sb.append("EXPORT_ERROR");
+        }
+        String codecLabel = MimeTypes.VIDEO_H265.equals(videoMime) ? "HEVC" : "H.264";
+        sb.append(" (").append(codecLabel).append(")");
+
+        Throwable cause = ex.getCause();
+        if (cause instanceof MediaCodec.CodecException) {
+            MediaCodec.CodecException ce = (MediaCodec.CodecException) cause;
+            sb.append(": CodecException err=").append(ce.getErrorCode());
+            String diag = ce.getDiagnosticInfo();
+            if (diag != null && !diag.trim().isEmpty()) {
+                sb.append(" ").append(diag.trim());
+            }
+        } else if (cause != null && cause.getMessage() != null && !cause.getMessage().trim().isEmpty()) {
+            sb.append(": ").append(cause.getMessage().trim());
+        } else if (ex.getMessage() != null && !ex.getMessage().trim().isEmpty()) {
+            String msg = ex.getMessage().trim();
+            // Condense verbose Format(...) dump so the real failure reason stays visible on screen.
+            int fmtIdx = msg.indexOf("Format(");
+            if (fmtIdx > 0) {
+                int endIdx = msg.indexOf("],", fmtIdx);
+                if (endIdx < 0) endIdx = msg.indexOf(")", fmtIdx);
+                if (endIdx > fmtIdx) {
+                    sb.append(": ").append(msg.substring(0, fmtIdx).trim());
+                } else {
+                    sb.append(": ").append(msg);
+                }
+            } else {
+                sb.append(": ").append(msg);
+            }
+        }
+        return sb.toString().replace('\r', ' ').replace('\n', ' ').trim();
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
+    private static Result runSingleAttempt(
+            Context appCtx,
+            Uri inputUri,
+            File outputFile,
+            String videoMime,
+            int safeBitrate,
+            int bitrateMode,
+            boolean forceBitrateMode,
+            boolean normalizeSdrColor,
+            boolean forceAac,
+            List<Effect> videoEffects,
+            ProgressListener progressListener,
+            CancelCheck cancelCheck
+    ) {
         final Handler mainHandler = new Handler(Looper.getMainLooper());
         final CountDownLatch latch = new CountDownLatch(1);
         final AtomicBoolean finished = new AtomicBoolean(false);
@@ -219,15 +370,19 @@ final class Media3VideoEngine {
                     return;
                 }
 
-                VideoEncoderSettings encoderSettings = new VideoEncoderSettings.Builder()
-                        .setBitrate(safeBitrate)
-                        .setBitrateMode(bitrateMode)
-                        .build();
+                VideoEncoderSettings.Builder esb = new VideoEncoderSettings.Builder()
+                        .setBitrate(safeBitrate);
+                if (forceBitrateMode) {
+                    esb.setBitrateMode(bitrateMode);
+                }
+                VideoEncoderSettings encoderSettings = esb.build();
 
-                DefaultEncoderFactory encoderFactory = new DefaultEncoderFactory.Builder(appCtx)
+                DefaultEncoderFactory baseEncoderFactory = new DefaultEncoderFactory.Builder(appCtx)
                         .setRequestedVideoEncoderSettings(encoderSettings)
                         .setEnableFallback(true)
                         .build();
+
+                Codec.EncoderFactory encoderFactory = new SanitizingEncoderFactory(baseEncoderFactory, normalizeSdrColor);
 
                 Transformer.Builder tb = new Transformer.Builder(appCtx)
                         .setEncoderFactory(encoderFactory)
@@ -250,10 +405,7 @@ final class Media3VideoEngine {
                     public void onError(Composition composition, ExportResult exportResult, ExportException exportException) {
                         if (finished.compareAndSet(false, true)) {
                             if (outputFile.exists()) outputFile.delete();
-                            String msg = exportException != null && exportException.getMessage() != null
-                                    ? exportException.getMessage()
-                                    : "Media3 export error";
-                            resultRef.set(new Result(false, false, msg));
+                            resultRef.set(new Result(false, false, formatExportError(exportException, videoMime)));
                             latch.countDown();
                         }
                     }

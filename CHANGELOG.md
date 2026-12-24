@@ -5,6 +5,7 @@ All notable changes to **Super Compressor** (Android & Windows) are documented h
 ## Unreleased / Latest Build (Media3 + Pre-Flight Speed Update)
 
 ### Android
+- **Fixed Media3 HEVC `CodecException` fallback** caused by H.264 source codec tags (`avc1.*`) leaking into `video/hevc` encoder config; added a `SanitizingEncoderFactory` (clears mismatched `codecs` tags, rounds odd fractional FPS), added a second Media3 retry using standard SDR BT.709 color & native bitrate mode, and shortened fallback errors to show the real cause first.
 - **Kept Media3 fallback/error reasons visible** in a persistent amber banner during conversion (no longer overwritten by progress updates) and repeated them in the post-conversion summary.
 - **Expanded post-conversion summary** with method used, total elapsed time, speed in `x`, old → new file size, saved space, and a per-file **Conversion Details** card.
 - **Updated progress controls:** **Pause** is now **yellow** (with high-contrast dark text), **Resume** remains **green**, and **Stop** is now **red**.
