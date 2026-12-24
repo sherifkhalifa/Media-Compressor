@@ -5,7 +5,7 @@ All notable changes to **Super Compressor** (Android & Windows) are documented h
 ## Unreleased / Latest Build (Media3 + Pre-Flight Speed Update)
 
 ### Android
-- **Upgraded AndroidX Media3 Transformer to `1.11.1`** with `compileSdk 35` (keeping `targetSdk 34` so the button layout stays unchanged) and AGP `8.7.3` / Gradle `8.9`.
+- **Upgraded AndroidX Media3 Transformer to `1.11.1`** with `compileSdk 36` (keeping `targetSdk 34` so the button layout stays unchanged) and AGP `8.10.1` / Gradle `8.11.1`.
 - **Unlocked GitHub Dependabot auto-updates** for the latest minor/patch FFmpegKit and Media3 releases by removing the `< 8.2.0` and `< 1.5.0` caps (`semver-major` jumps stay blocked; every PR still test-builds before auto-merging to trigger a new Obtainium release).
 - **Applied 4 safe video speedups:** reused Media3's finished video probe instead of probing twice, skipped audio re-encoding on Media3 when the source is already small AAC (`<= 192 kbps`), sped up the final SSIM check with `-hwaccel mediacodec` (CPU fallback) + `fps=5` sampling (keeping the same `0.85`/`0.80` guards), and added `-hwaccel mediacodec` (CPU fallback) + `fps=5` SSIM to the FFmpeg fallback pre-check.
 - **Skipped pre-flight clip test before Media3 GPU** so eligible videos encode straight away (pre-flight runs only on the FFmpeg fallback path); all mandatory post-encode duration, `< 15.0 MB/min`, and SSIM checks still run afterward.
@@ -24,6 +24,9 @@ All notable changes to **Super Compressor** (Android & Windows) are documented h
 - **Added Dependabot auto-update** for `dev.ffmpegkit-maintained:*` and `androidx.media3:*` (major jumps blocked in `dependabot-auto-merge.yml`).
 
 ### Windows (`windows/SuperCompressor.bat`)
+- **Added `[M]` Add to Send To option** creating a **`Media Compressor`** shortcut (skips if already added) using the matching Android icon (`windows/media-compressor.ico`, with a built-in generator fallback if the `.ico` file is missing).
+- **Applied Android speedups to `.bat`:** `fps=5` + `-hwaccel auto` (CPU fallback) on both pre-flight and final SSIM checks, `-hwaccel auto` (CPU fallback) in the pre-flight clip test, skipping audio re-encoding when the source is already small AAC (`<= 192 kbps`), and simplified live pre-test text to `"Testing..."`.
+- **Added clearer per-file & batch summary** showing method used, total time, encode time & speed (`x`), old → new size, saved space, and persistent fallback/method notes at the end.
 - **Added instant container remux (`-c:v copy`)** for non-MP4 videos already under `15.0 MB/min`.
 - **Added zero-copy GPU pipeline (`scale_cuda` / `scale_qsv`)** with automatic fallback to `-hwaccel auto` + fast CPU `fast_bilinear` scaling and then software decode.
 - **Added skip-scaling** when source video already fits the target resolution.

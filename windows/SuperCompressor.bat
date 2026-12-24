@@ -240,6 +240,7 @@ echo  [P] Toggle Parent Folder in output ^(default OFF^)
 echo  [T] Toggle Keep Original Dates ^& Tags
 echo  [F] Toggle Open Folder When Done
 echo  [S] Save as Default ^(SuperCompressor.ini^)
+echo  [M] Add to Send To       - Shortcut: "Media Compressor" ^(skip if added^)
 echo  [D] Reset Defaults ^(like Android^)
 if "!HAS_INPUTS!"=="1" (
     echo  [ENTER] Start Compression    [Q] Cancel
@@ -332,6 +333,12 @@ if /I "!OPT_KEY!"=="S" (
     call :SaveIni
     echo.
     echo Saved defaults to "%INI_FILE%".
+    timeout /t 2 >nul 2>&1
+    goto :OptionsMenu
+)
+if /I "!OPT_KEY!"=="M" (
+    call :AddToSendTo
+    echo.
     timeout /t 2 >nul 2>&1
     goto :OptionsMenu
 )
@@ -572,8 +579,19 @@ set "PS_O=!BATCH_ORIG_BYTES!"
 set "PS_N=!BATCH_NEW_BYTES!"
 if not defined PS_O set "PS_O=0"
 if not defined PS_N set "PS_N=0"
-for /f "usebackq delims=" %%S in (`powershell -NoProfile -Command "$o=[double]$env:PS_O; $n=[double]$env:PS_N; if($o -gt 0){ $pct=[math]::Round((($o-$n)*100.0)/$o,1); '{0:N2} MB to {1:N2} MB ({2}%% saved)' -f ($o/1MB), ($n/1MB), $pct } else { 'No size change' }" 2^>nul`) do echo  Size: %%S
+for /f "usebackq delims=" %%S in (`powershell -NoProfile -Command "$o=[double]$env:PS_O; $n=[double]$env:PS_N; if($o -gt 0){ $pct=[math]::Round((($o-$n)*100.0)/$o,1); '{0:N2} MB to {1:N2} MB (Saved {2:N2} MB, {3}%%)' -f ($o/1MB), ($n/1MB), (($o-$n)/1MB), $pct } else { 'No size change' }" 2^>nul`) do echo  Size: %%S
+set "PS_ET_SUM=!ENC_TOTAL_SEC!"
+set "PS_EE_SUM=!ENC_ELAPSED_SEC!"
+if not defined PS_ET_SUM set "PS_ET_SUM=0"
+if not defined PS_EE_SUM set "PS_EE_SUM=0"
+for /f "usebackq delims=" %%T in (`powershell -NoProfile -Command "$d=[double]$env:PS_ET_SUM; $e=[double]$env:PS_EE_SUM; if($e -gt 0){ $fmt=''; if($e -ge 3600){ $fmt=('{0}h {1:00}m' -f [int][math]::Floor($e/3600), [int][math]::Floor(($e%%3600)/60)) } elseif($e -ge 60){ $fmt=('{0}m {1:00}s' -f [int][math]::Floor($e/60), ([int]$e%%60)) } else { $fmt=('{0}s' -f [int]$e) }; $spd=if($d -gt 0){ ' • {0:N1}x avg encode speed' -f ($d/$e) } else { '' }; 'Encode Time: ' + $fmt + $spd }" 2^>nul`) do echo  %%T
 echo ========================================================
+if exist "%ERR_LIST_FILE%.notes" (
+    echo.
+    echo --- Method Notes / Fallbacks ---
+    type "%ERR_LIST_FILE%.notes"
+    echo --------------------------------
+)
 TITLE Windows Super Compressor - Done
 
 if exist "%ERR_LIST_FILE%" (
@@ -618,6 +636,7 @@ if exist "%PROBE_FILE%" del /f /q "%PROBE_FILE%" >nul 2>&1
 if exist "%PROBE_ERR_FILE%" del /f /q "%PROBE_ERR_FILE%" >nul 2>&1
 if exist "%HOG_PS%" del /f /q "%HOG_PS%" >nul 2>&1
 if exist "%ERR_LIST_FILE%" del /f /q "%ERR_LIST_FILE%" >nul 2>&1
+if exist "%ERR_LIST_FILE%.notes" del /f /q "%ERR_LIST_FILE%.notes" >nul 2>&1
 exit /b 0
 
 :OpenResultFolder
@@ -630,6 +649,40 @@ if !UNIQUE_OUT_COUNT! GTR 1 if exist "%FIRST_DIR_FILE%" (
 )
 if not defined TARGET_OPEN_DIR exit /b 0
 if exist "!TARGET_OPEN_DIR!\" start "" explorer "!TARGET_OPEN_DIR!"
+exit /b 0
+
+:: Adds "Media Compressor" shortcut to Windows Send To if not already present, with the same icon as Android
+:AddToSendTo
+set "SENDTO_DIR=%APPDATA%\Microsoft\Windows\SendTo"
+set "SENDTO_LNK=%SENDTO_DIR%\Media Compressor.lnk"
+if exist "!SENDTO_LNK!" (
+    echo.
+    echo   [SKIP] "Media Compressor" is already in Windows Send To.
+    exit /b 0
+)
+if not exist "!SENDTO_DIR!\" (
+    echo.
+    echo   [ERROR] Windows Send To folder not found.
+    exit /b 1
+)
+set "ICO_FILE=!SCRIPT_DIR!media-compressor.ico"
+set "PS_SELF=!SC_SELF!"
+set "PS_DIR=!SCRIPT_DIR!"
+set "PS_LNK=!SENDTO_LNK!"
+set "PS_ICO=!ICO_FILE!"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $ico=$env:PS_ICO; if(-not (Test-Path -LiteralPath $ico)){ try{ Add-Type -AssemblyName System.Drawing; $sz=256; $bmp=New-Object System.Drawing.Bitmap($sz,$sz); $g=[System.Drawing.Graphics]::FromImage($bmp); $g.SmoothingMode='AntiAlias'; $g.Clear([System.Drawing.Color]::Transparent); $s=$sz/108.0; function RR($x,$y,$w,$h,$r){ $p=New-Object System.Drawing.Drawing2D.GraphicsPath; $d=$r*2; $p.AddArc($x,$y,$d,$d,180,90); $p.AddArc($x+$w-$d,$y,$d,$d,270,90); $p.AddArc($x+$w-$d,$y+$h-$d,$d,$d,0,90); $p.AddArc($x,$y+$h-$d,$d,$d,90,90); $p.CloseFigure(); return $p }; $clip=RR (2*$s) (2*$s) (104*$s) (104*$s) (22*$s); $g.SetClip($clip); $g.Clear([System.Drawing.ColorTranslator]::FromHtml('#1565C0')); $tri=[System.Drawing.PointF[]]@((New-Object System.Drawing.PointF(0,(62*$s))),(New-Object System.Drawing.PointF((108*$s),(22*$s))),(New-Object System.Drawing.PointF((108*$s),(108*$s))),(New-Object System.Drawing.PointF(0,(108*$s)))); $bDiag=New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(115,13,71,161)); $g.FillPolygon($bDiag,$tri); $fr=RR (36*$s) (38*$s) (36*$s) (32*$s) (5*$s); $g.FillPath([System.Drawing.Brushes]::White,$fr); $pl=[System.Drawing.PointF[]]@((New-Object System.Drawing.PointF((50*$s),(47.5*$s))),(New-Object System.Drawing.PointF((50*$s),(60.5*$s))),(New-Object System.Drawing.PointF((61*$s),(54*$s)))); $bBg=New-Object System.Drawing.SolidBrush([System.Drawing.ColorTranslator]::FromHtml('#1565C0')); $g.FillPolygon($bBg,$pl); $pTB=New-Object System.Drawing.Pen([System.Drawing.ColorTranslator]::FromHtml('#90CAF9'),(4.2*$s)); $pTB.StartCap='Round'; $pTB.EndCap='Round'; $pTB.LineJoin='Round'; $g.DrawLines($pTB,[System.Drawing.PointF[]]@((New-Object System.Drawing.PointF((46*$s),(24*$s))),(New-Object System.Drawing.PointF((54*$s),(32*$s))),(New-Object System.Drawing.PointF((62*$s),(24*$s))))); $g.DrawLines($pTB,[System.Drawing.PointF[]]@((New-Object System.Drawing.PointF((46*$s),(84*$s))),(New-Object System.Drawing.PointF((54*$s),(76*$s))),(New-Object System.Drawing.PointF((62*$s),(84*$s))))); $pLR=New-Object System.Drawing.Pen([System.Drawing.ColorTranslator]::FromHtml('#E3F2FD'),(4.2*$s)); $pLR.StartCap='Round'; $pLR.EndCap='Round'; $pLR.LineJoin='Round'; $g.DrawLines($pLR,[System.Drawing.PointF[]]@((New-Object System.Drawing.PointF((21*$s),(46*$s))),(New-Object System.Drawing.PointF((29*$s),(54*$s))),(New-Object System.Drawing.PointF((21*$s),(62*$s))))); $g.DrawLines($pLR,[System.Drawing.PointF[]]@((New-Object System.Drawing.PointF((87*$s),(46*$s))),(New-Object System.Drawing.PointF((79*$s),(54*$s))),(New-Object System.Drawing.PointF((87*$s),(62*$s))))); $ms=New-Object System.IO.MemoryStream; $bmp.Save($ms,[System.Drawing.Imaging.ImageFormat]::Png); $png=$ms.ToArray(); $fs=[System.IO.File]::Create($ico); $bw=New-Object System.IO.BinaryWriter($fs); $bw.Write([uint16]0); $bw.Write([uint16]1); $bw.Write([uint16]1); $bw.Write([byte]0); $bw.Write([byte]0); $bw.Write([byte]0); $bw.Write([byte]0); $bw.Write([uint16]1); $bw.Write([uint16]32); $bw.Write([uint32]$png.Length); $bw.Write([uint32]22); $bw.Write($png); $bw.Dispose(); $fs.Dispose(); $g.Dispose(); $bmp.Dispose() }catch{} }; $ws=New-Object -ComObject WScript.Shell; $sc=$ws.CreateShortcut($env:PS_LNK); $sc.TargetPath=$env:PS_SELF; $sc.WorkingDirectory=$env:PS_DIR.TrimEnd('\'); $sc.Description='Media Compressor'; if(Test-Path -LiteralPath $ico){ $sc.IconLocation=$ico+',0' }; $sc.Save()" >nul 2>&1
+if exist "!SENDTO_LNK!" (
+    echo.
+    if exist "!ICO_FILE!" (
+        echo   Added "Media Compressor" to Windows Send To ^(with Android icon^).
+    ) else (
+        echo   Added "Media Compressor" to Windows Send To.
+        echo   ^(Place media-compressor.ico next to this .bat for the Android icon.^)
+    )
+) else (
+    echo.
+    echo   [ERROR] Could not create Windows Send To shortcut.
+)
 exit /b 0
 
 :: =======================================================================
@@ -1005,6 +1058,7 @@ if "!cfg_replace_orig!"=="0" (
         set "SAVED_H=!SRC_HEIGHT!"
         set "SAVED_FPS=!SRC_FPS!"
         set "SAVED_COD=!SRC_CODEC!"
+        set "SAVED_ACOD=!SRC_ACODEC!"
         set "SAVED_ABPS=!SRC_ABPS!"
         set "SAVED_CONV=!SRC_CONVERTED!"
         set "file=!EXIST_OUT!"
@@ -1022,6 +1076,7 @@ if "!cfg_replace_orig!"=="0" (
         set "SRC_HEIGHT="
         set "SRC_FPS="
         set "SRC_CODEC="
+        set "SRC_ACODEC="
         set "SRC_ABPS="
         set "SRC_CONVERTED=0"
         if "!isVideo!"=="1" call :ProbeVideoInfo
@@ -1041,6 +1096,7 @@ if "!cfg_replace_orig!"=="0" (
         set "SRC_HEIGHT=!SAVED_H!"
         set "SRC_FPS=!SAVED_FPS!"
         set "SRC_CODEC=!SAVED_COD!"
+        set "SRC_ACODEC=!SAVED_ACOD!"
         set "SRC_ABPS=!SAVED_ABPS!"
         set "SRC_CONVERTED=!SAVED_CONV!"
         if /I not "!EX_VERDICT!"=="HOG" if /I not "!EX_VERDICT!"=="MINIHOG" (
@@ -1119,6 +1175,7 @@ exit /b 0
 :: Runs inside enabledelayedexpansion; reads fileName, CUR_INDEX, TOTAL_FILES, DONE_BYTES, TOTAL_BYTES, START_EPOCH, isVideo, origSize
 :PrintProgress
 set "SRC_CODEC="
+set "SRC_ACODEC="
 set "SRC_BPS="
 set "SRC_ABPS="
 set "SRC_FMT_BPS="
@@ -1226,6 +1283,7 @@ if defined FFPROBE_EXE (
                 )
                 if /I "!pType!"=="audio" (
                     set "SRC_HAS_AUDIO=1"
+                    if not defined SRC_ACODEC if defined pCodec if /I not "!pCodec!"=="N/A" set "SRC_ACODEC=!pCodec!"
                     if not defined SRC_ABPS if defined pBR if /I not "!pBR!"=="N/A" set "SRC_ABPS=!pBR!"
                 )
                 set "pSec="
@@ -1258,6 +1316,7 @@ if defined FFPROBE_EXE (
     if /I "!SRC_FMT_BPS!"=="N/A" set "SRC_FMT_BPS="
     if /I "!SRC_DUR!"=="N/A" set "SRC_DUR="
     if /I "!SRC_CODEC!"=="N/A" set "SRC_CODEC="
+    if /I "!SRC_ACODEC!"=="N/A" set "SRC_ACODEC="
     if /I "!SRC_WIDTH!"=="N/A" set "SRC_WIDTH="
     if /I "!SRC_HEIGHT!"=="N/A" set "SRC_HEIGHT="
     if /I "!SRC_FPS!"=="N/A" set "SRC_FPS="
@@ -1292,10 +1351,25 @@ set "maxKbps="
 set "bufKbps="
 set "WAS_BR_CAPPED=0"
 set "forceAac=0"
-if /I "!cfg_a_mode!"=="aac_128" set "forceAac=1"
-if "!SRC_HAS_AUDIO!"=="1" if /I "!cfg_a_mode!"=="copy" (
+set "IS_SMALL_AAC=0"
+set "VID_NOTICE="
+set "VID_METHOD=!useEngine!"
+set "ENC_DONE_EPOCH=0"
+if "!SRC_HAS_AUDIO!"=="1" (
+    set "PS_AC=!SRC_ACODEC!"
     set "PS_AB=!SRC_ABPS!"
-    for /f "usebackq delims=" %%F in (`powershell -NoProfile -Command "$a=0; if(-not [double]::TryParse($env:PS_AB,[ref]$a) -or $a -le 0 -or $a -gt 192000){ '1' } else { '0' }" 2^>nul`) do set "forceAac=%%F"
+    for /f "usebackq delims=" %%F in (`powershell -NoProfile -Command "$ac=''; if($env:PS_AC){$ac=$env:PS_AC.ToLowerInvariant()}; $a=0; if($ac -like '*aac*' -and [double]::TryParse($env:PS_AB,[ref]$a) -and $a -gt 0 -and $a -le 192000){ '1' } else { '0' }" 2^>nul`) do set "IS_SMALL_AAC=%%F"
+)
+if /I "!cfg_a_mode!"=="aac_128" (
+    if "!IS_SMALL_AAC!"=="1" (set "forceAac=0") else (set "forceAac=1")
+)
+if "!SRC_HAS_AUDIO!"=="1" if /I "!cfg_a_mode!"=="copy" (
+    if "!IS_SMALL_AAC!"=="1" (
+        set "forceAac=0"
+    ) else (
+        set "PS_AB=!SRC_ABPS!"
+        for /f "usebackq delims=" %%F in (`powershell -NoProfile -Command "$a=0; if(-not [double]::TryParse($env:PS_AB,[ref]$a) -or $a -le 0 -or $a -gt 192000){ '1' } else { '0' }" 2^>nul`) do set "forceAac=%%F"
+    )
 )
 set "PS_SB=!SRC_BPS!"
 set "PS_TB=!targetKbps!"
@@ -1422,6 +1496,7 @@ if "!TRY_GPU_ZC!"=="1" (
 :: Pass 1b: fallback to -hwaccel auto + fast CPU resize if zero-copy GPU pipeline isn't supported for this file/driver
 if not "!FF_RC!"=="0" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+    if "!TRY_GPU_ZC!"=="1" set "VID_NOTICE=Zero-copy GPU -> hwaccel auto (!useEngine!)"
     "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -hwaccel auto -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! !rateArgs! !audioArg! "!tmpFile!"
     set "FF_RC=!errorlevel!"
 )
@@ -1429,6 +1504,7 @@ if not "!FF_RC!"=="0" (
 :: Pass 2: retry without GPU decode if this file's format isn't supported by hwaccel
 if not "!FF_RC!"=="0" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+    set "VID_NOTICE=hwaccel auto -> CPU decode (!useEngine!)"
     "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! !rateArgs! !audioArg! "!tmpFile!"
     set "FF_RC=!errorlevel!"
 )
@@ -1436,6 +1512,7 @@ if not "!FF_RC!"=="0" (
 :: Pass 3: audio compatibility retry if copying audio failed
 if not "!FF_RC!"=="0" if "!forceAac!"=="0" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+    set "VID_NOTICE=Audio copy -> AAC 128k (!useEngine!)"
     echo   Trying compatible audio...
     "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! !rateArgs! -c:a aac -b:a 128k "!tmpFile!"
     set "FF_RC=!errorlevel!"
@@ -1444,6 +1521,7 @@ if not "!FF_RC!"=="0" if "!forceAac!"=="0" (
 :: Pass 4: simpler metadata retry (still keeps all main tags, dates, and sc_converted=1)
 if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+    set "VID_NOTICE=Full tags -> simpler tags (!useEngine!)"
     echo   Trying simpler tag copy...
     "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! -map_metadata 0 -movflags +use_metadata_tags -metadata sc_converted=1 -c:v !useEngine! !useSpeed! !rateArgs! -c:a aac -b:a 128k "!tmpFile!"
     set "FF_RC=!errorlevel!"
@@ -1452,9 +1530,11 @@ if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
 :: Pass 5: backup CPU encoder (fast preset) if GPU encoder rejected the video
 if not "!FF_RC!"=="0" if /I not "!useEngine!"=="libx265" if /I not "!useEngine!"=="libx264" (
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+    set "PREV_ENG=!useEngine!"
     if /I "!cfg_v_codec!"=="h264" (set "useEngine=libx264") else (set "useEngine=libx265")
     set "useSpeed=-preset superfast -threads 0"
-    echo   Trying backup speed mode...
+    set "VID_NOTICE=!PREV_ENG! -> CPU !useEngine! (GPU rejected file)"
+    echo   [FALLBACK] !VID_NOTICE!
     "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scaleArg! !metaArg! -c:v !useEngine! !useSpeed! !rateArgs! -c:a aac -b:a 128k "!tmpFile!"
     set "FF_RC=!errorlevel!"
     if not "!FF_RC!"=="0" if "!cfg_preserve_meta!"=="1" (
@@ -1523,6 +1603,7 @@ if "!OUT_STILL_HOG!"=="1" (
 )
 
 :: Update measured encoding speed so future per-file ETAs reflect this PC
+set "VID_METHOD=!useEngine!"
 set "PS_FS=!FILE_START_EPOCH!"
 set "PS_DUR=!SRC_DUR!"
 set "PS_ET=!ENC_TOTAL_SEC!"
@@ -1530,10 +1611,14 @@ set "PS_EE=!ENC_ELAPSED_SEC!"
 if not defined PS_FS set "PS_FS=0"
 if not defined PS_ET set "PS_ET=0"
 if not defined PS_EE set "PS_EE=0"
-for /f "usebackq tokens=1,2,3 delims=|" %%T in (`powershell -NoProfile -Command "$now=[int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $fs=[int64]$env:PS_FS; $el=0; if($fs -gt 0){ $el=[math]::Max(1, $now - $fs) }; $d=0; [void][double]::TryParse($env:PS_DUR,[ref]$d); $dInt=[int64][math]::Round($d); $et=[int64]$env:PS_ET; $ee=[int64]$env:PS_EE; if($dInt -ge 15 -and $el -ge 2){ $et += $dInt; $ee += $el }; $fmt=''; if($el -ge 3600){ $fmt=('{0}h {1:00}m' -f [int][math]::Floor($el/3600), [int][math]::Floor(($el%%3600)/60)) } elseif($el -ge 60){ $fmt=('{0}m {1:00}s' -f [int][math]::Floor($el/60), ($el%%60)) } else { $fmt=('{0}s' -f $el) }; '' + $et + [char]124 + $ee + [char]124 + $fmt" 2^>nul`) do (
+set "VID_ENC_TXT="
+set "VID_SPD_TXT="
+for /f "usebackq tokens=1,2,3,4,5 delims=|" %%T in (`powershell -NoProfile -Command "$now=[int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $fs=[int64]$env:PS_FS; $el=0; if($fs -gt 0){ $el=[math]::Max(1, $now - $fs) }; $d=0; [void][double]::TryParse($env:PS_DUR,[ref]$d); $dInt=[int64][math]::Round($d); $et=[int64]$env:PS_ET; $ee=[int64]$env:PS_EE; if($dInt -ge 15 -and $el -ge 2){ $et += $dInt; $ee += $el }; $fmt=''; if($el -ge 3600){ $fmt=('{0}h {1:00}m' -f [int][math]::Floor($el/3600), [int][math]::Floor(($el%%3600)/60)) } elseif($el -ge 60){ $fmt=('{0}m {1:00}s' -f [int][math]::Floor($el/60), ($el%%60)) } else { $fmt=('{0}s' -f $el) }; $spd=if($d -gt 0 -and $el -gt 0){ ('{0:N1}x' -f ($d/$el)) } else { 'n/a' }; '' + $et + [char]124 + $ee + [char]124 + $fmt + [char]124 + $spd + [char]124 + $now" 2^>nul`) do (
     set "ENC_TOTAL_SEC=%%T"
     set "ENC_ELAPSED_SEC=%%U"
-    echo   Time taken for this file: %%V
+    set "VID_ENC_TXT=%%V"
+    set "VID_SPD_TXT=%%W"
+    set "ENC_DONE_EPOCH=%%X"
 )
 
 :: Safety check: verify converted video duration before replacing/keeping output (tolerance: max 2s or 2%)
@@ -1601,6 +1686,20 @@ set "F_BASE=!nameOnly!"
 set "F_OUT_EXT=.mp4"
 set "SKIP_SIZE_GUARD=0"
 call :FinalizeOutput
+set "PS_FS_TOT=!FILE_START_EPOCH!"
+set "PS_OSZ=!origSize!"
+set "PS_NSZ=!OUT_SIZE!"
+if not defined PS_FS_TOT set "PS_FS_TOT=0"
+if not defined PS_OSZ set "PS_OSZ=0"
+if not defined PS_NSZ set "PS_NSZ=0"
+for /f "usebackq tokens=1,2 delims=|" %%P in (`powershell -NoProfile -Command "$now=[int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); $fs=[int64]$env:PS_FS_TOT; $el=if($fs -gt 0){[math]::Max(1,$now-$fs)}else{0}; $tFmt=if($el -ge 3600){'{0}h {1:00}m' -f [int][math]::Floor($el/3600),[int][math]::Floor(($el%%3600)/60)}elseif($el -ge 60){'{0}m {1:00}s' -f [int][math]::Floor($el/60),($el%%60)}else{'{0}s' -f $el}; $o=[double]$env:PS_OSZ; $n=[double]$env:PS_NSZ; $sz=if($o -gt 0){'{0:N2} MB -> {1:N2} MB (Saved {2:N2} MB, {3}%%)' -f ($o/1MB),($n/1MB),(($o-$n)/1MB),[math]::Round((($o-$n)*100.0)/$o,1)}else{'n/a'}; $tFmt+[char]124+$sz" 2^>nul`) do (
+    echo   Summary: !VID_METHOD!  ^|  Total: %%P ^(encode !VID_ENC_TXT! • !VID_SPD_TXT!^)
+    echo   Size: %%Q
+)
+if defined VID_NOTICE (
+    echo   Note: !VID_NOTICE!
+    >> "%ERR_LIST_FILE%.notes" echo  - !fileName!: !VID_NOTICE!
+)
 exit /b 0
 
 :: Evaluates tmpFile candidate for quality rescue (must be < origSize, < 15 MB/min, valid duration, and higher SSIM)
@@ -1683,7 +1782,7 @@ set "PRE_ELIG=0"
 for /f "usebackq delims=" %%E in (`powershell -NoProfile -Command "$inv=[System.Globalization.CultureInfo]::InvariantCulture; $d=0; if([double]::TryParse($env:PS_PRE_DUR,[System.Globalization.NumberStyles]::Float,$inv,[ref]$d) -and $d -ge 45.0){ '1' } else { '0' }" 2^>nul`) do set "PRE_ELIG=%%E"
 if not "!PRE_ELIG!"=="1" exit /b 0
 
-echo   Testing 3 random 2s clips to pick best fast settings...
+echo   Testing...
 set "PS_PRE_SRC=!file!"
 set "PS_PRE_OUT=!outdir!"
 set "PS_PRE_FF=!FFMPEG_EXE!"
@@ -1708,7 +1807,7 @@ set "PICK_MK="
 set "PICK_BK="
 set "PICK_MSG="
 
-for /f "usebackq tokens=1,2,3,4,5,6,7 delims=|" %%A in (`powershell -NoProfile -Command "$inv=[System.Globalization.CultureInfo]::InvariantCulture; $ns=[System.Globalization.NumberStyles]::Float; $q=[char]34; $sq=[char]39; $bar=[char]124; $d=0.0; if(-not [double]::TryParse($env:PS_PRE_DUR,$ns,$inv,[ref]$d) -or $d -lt 45.0){ 'SKIP'; exit }; $sw=0; $sh=0; $res0=0; $tk0=1500; [void][int]::TryParse($env:PS_PRE_SW,[ref]$sw); [void][int]::TryParse($env:PS_PRE_SH,[ref]$sh); [void][int]::TryParse($env:PS_PRE_RES,[ref]$res0); [void][int]::TryParse($env:PS_PRE_TK,[ref]$tk0); if($tk0 -lt 350){ $tk0=350 }; $aB=24000.0; if($env:PS_PRE_HA -eq '1'){ if($env:PS_PRE_FA -eq '1'){ $aB=144000.0 } else { $ab=0.0; [void][double]::TryParse($env:PS_PRE_AB,$ns,$inv,[ref]$ab); $aB=[math]::Min(192000.0,[math]::Max(0.0,$ab))+24000.0 } }; $aMb=($aB*60.0/8.0)/1048576.0; $clip=2.0; $maxEnd=[math]::Max(0.5,$d-$clip-0.5); $rng=New-Object System.Random; $bnds=@(@($d*0.10,$d*0.35-$clip),@($d*0.40,$d*0.65-$clip),@($d*0.70,$d*0.90-$clip)); $offs=@(); foreach($b in $bnds){ $lo=[math]::Max(0.2,[math]::Min($maxEnd,$b[0])); $hi=[math]::Max($lo,[math]::Min($maxEnd,$b[1])); $offs+=($lo+$rng.NextDouble()*[math]::Max(0.0,$hi-$lo)) }; $cpuEng='libx265'; if($env:PS_PRE_CODEC -ieq 'h264'){ $cpuEng='libx264' }; $el=$env:PS_PRE_ENG.ToLowerInvariant(); $isNv=$el.EndsWith('_nvenc'); $isGpu=($isNv -or $el.EndsWith('_qsv') -or $el.EndsWith('_amf')); function GetDim($p){ if($env:PS_PRE_FP -and (Test-Path -LiteralPath $env:PS_PRE_FP)){ $si=New-Object System.Diagnostics.ProcessStartInfo; $si.FileName=$env:PS_PRE_FP; $si.RedirectStandardOutput=$true; $si.UseShellExecute=$false; $si.CreateNoWindow=$true; $si.Arguments='-v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 '+$q+$p+$q; try{ $pr=[System.Diagnostics.Process]::Start($si); $o=$pr.StandardOutput.ReadToEnd(); $pr.WaitForExit(); if($o -match '(\d{2,5}),(\d{2,5})'){ return @([int]$matches[1],[int]$matches[2]) } }catch{} }; $si=New-Object System.Diagnostics.ProcessStartInfo; $si.FileName=$env:PS_PRE_FF; $si.RedirectStandardError=$true; $si.UseShellExecute=$false; $si.CreateNoWindow=$true; $si.Arguments='-hide_banner -i '+$q+$p+$q; try{ $pr=[System.Diagnostics.Process]::Start($si); $o=$pr.StandardError.ReadToEnd(); $pr.WaitForExit(); if($o -match 'Video:.*?(\d{2,5})x(\d{2,5})'){ return @([int]$matches[1],[int]$matches[2]) } }catch{}; return @($sw,$sh) }; function EvalRec($eng,$spd,$res,$tk){ $mk=[int][math]::Max($tk+120,[math]::Round($tk*1.12)); $bk=[int][math]::Max($tk*2,$mk*2); $sc=''; $needSc=($res -gt 0 -and ($sw -le 0 -or $sh -le 0 -or [math]::Max($sw,$sh) -gt $res)); if($needSc){ $sc=' -vf '+$q+'scale='+$sq+'if(gte(iw,ih),min('+$res+',iw),-2)'+$sq+':'+$sq+'if(lt(iw,ih),min('+$res+',ih),-2)'+$sq+':flags=fast_bilinear'+$q }; $tot=0L; $cnt=0; $ssum=0.0; $scnt=0; $rw=0; $rh=0; for($i=0;$i -lt $offs.Count;$i++){ $ss=$offs[$i].ToString('0.00',$inv); $co=Join-Path $env:PS_PRE_OUT ('.tmp_pre_'+$env:PS_PRE_TAG+'_'+$i+'.mp4'); try{ $si=New-Object System.Diagnostics.ProcessStartInfo; $si.FileName=$env:PS_PRE_FF; $si.RedirectStandardError=$true; $si.UseShellExecute=$false; $si.CreateNoWindow=$true; $si.Arguments='-y -hide_banner -loglevel error -threads 0 -ss '+$ss+' -t 2.0 -i '+$q+$env:PS_PRE_SRC+$q+$sc+' -an -sn -c:v '+$eng+' '+$spd+' -b:v '+$tk+'k -maxrate '+$mk+'k -bufsize '+$bk+'k '+$q+$co+$q; $pr=[System.Diagnostics.Process]::Start($si); [void]$pr.StandardError.ReadToEnd(); $pr.WaitForExit(); if($pr.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $co)){ return @{ok=$false} }; $sz=(Get-Item -LiteralPath $co).Length; if($sz -le 0){ return @{ok=$false} }; $tot+=$sz; $cnt++; if($rw -le 0 -or $rh -le 0){ $dm=GetDim $co; $rw=[int]$dm[0]; $rh=[int]$dm[1] }; if($rw -gt 0 -and $rh -gt 0){ $flt='[0:v]scale='+$rw+':'+$rh+':flags=fast_bilinear,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[ref];[1:v]format=yuv420p,setsar=1,setpts=PTS-STARTPTS[dist];[ref][dist]ssim'; $s2=New-Object System.Diagnostics.ProcessStartInfo; $s2.FileName=$env:PS_PRE_FF; $s2.RedirectStandardError=$true; $s2.UseShellExecute=$false; $s2.CreateNoWindow=$true; $s2.Arguments='-hide_banner -loglevel info -threads 0 -ss '+$ss+' -t 2.0 -i '+$q+$env:PS_PRE_SRC+$q+' -i '+$q+$co+$q+' -an -sn -lavfi '+$q+$flt+$q+' -f null -'; $p2=[System.Diagnostics.Process]::Start($s2); $err=$p2.StandardError.ReadToEnd(); $p2.WaitForExit(); $ms=[regex]::Matches($err,'All:([0-9]+(?:\.[0-9]+)?)'); if($ms.Count -gt 0){ $v=[double]::Parse($ms[$ms.Count-1].Groups[1].Value,$inv); if($v -ge 0 -and $v -le 1){ $ssum+=$v; $scnt++ } } } }catch{ return @{ok=$false} }finally{ if(Test-Path -LiteralPath $co){ Remove-Item -LiteralPath $co -Force -ErrorAction SilentlyContinue } } }; if($cnt -le 0){ return @{ok=$false} }; $mb=(($tot/1048576.0)/(($cnt*$clip)/60.0))+$aMb; $av=-1.0; if($scnt -gt 0){ $av=$ssum/$scnt }; return @{ok=$true;eng=$eng;spd=$spd;res=$res;tk=$tk;mk=$mk;bk=$bk;mb=$mb;ssim=$av} }; function FmtOut($r){ $rl='Original'; if($r.res -gt 0){ if($r.res -le 854){ $rl='480p' } elseif($r.res -le 1280){ $rl='720p' } else { $rl='1080p' } }; $sl=''; if($r.ssim -ge 0){ $sl=', SSIM '+$r.ssim.ToString('0.00',$inv) }; $spO=$r.spd; if([string]::IsNullOrWhiteSpace($spO)){ $spO='NONE' }; $msg='Picked '+$rl+' '+$r.tk+'k (est. '+$r.mb.ToString('0.0',$inv)+' MB/min'+$sl+') - encoding once...'; $r.eng+$bar+$spO+$bar+$r.res+$bar+$r.tk+$bar+$r.mk+$bar+$r.bk+$bar+$msg }; $tested=@(); $r1=EvalRec $env:PS_PRE_ENG $env:PS_PRE_SPD $res0 $tk0; if($r1.ok -and $r1.mb -lt 15.0 -and ($r1.ssim -lt 0 -or $r1.ssim -ge 0.85)){ FmtOut $r1; exit }; if($r1.ok){ $tested+=$r1 }; $stepTk=$tk0; if($r1.ok -and $r1.mb -ge 15.0){ $stepTk=[int][math]::Max(350,[math]::Min([math]::Round($tk0*0.78),[math]::Round($tk0*(12.0/$r1.mb)))); $cap=1280; if($stepTk -lt 750){ $cap=854 }; $r2Res=$res0; if($res0 -eq 0 -or $res0 -gt $cap){ $r2Res=$cap }; $r2Eng=$cpuEng; $r2Spd='-preset superfast -threads 0'; if($isGpu){ $r2Eng=$env:PS_PRE_ENG; $r2Spd=$env:PS_PRE_SPD }; $r2=EvalRec $r2Eng $r2Spd $r2Res $stepTk; if($r2.ok){ if($r2.mb -lt 15.0 -and ($r2.ssim -lt 0 -or $r2.ssim -ge 0.85)){ FmtOut $r2; exit }; $tested+=$r2 } } elseif($r1.ok -and $r1.ssim -ge 0 -and $r1.ssim -lt 0.85){ $r3Res=$res0; if($res0 -eq 0 -or $res0 -gt 1280){ $r3Res=1280 }; $r3Spd=$env:PS_PRE_SPD; if($isNv -and $r3Spd -match '\bp1\b'){ $r3Spd='-preset p2' }; if($r3Res -ne $res0 -or $r3Spd -ne $env:PS_PRE_SPD){ $r3=EvalRec $env:PS_PRE_ENG $r3Spd $r3Res $tk0; if($r3.ok){ if($r3.mb -lt 15.0 -and ($r3.ssim -lt 0 -or $r3.ssim -ge 0.85)){ FmtOut $r3; exit }; $tested+=$r3 } } }; $altRes=$res0; if($res0 -eq 0 -or $res0 -gt 1280){ $altRes=1280 }; $r4=EvalRec $cpuEng '-preset fast -threads 0' $altRes $stepTk; if($r4.ok){ if($r4.mb -lt 15.0 -and ($r4.ssim -lt 0 -or $r4.ssim -ge 0.85)){ FmtOut $r4; exit }; $tested+=$r4 }; if($tested.Count -le 0){ 'SKIP'; exit }; $bestU=$null; $lowS=$tested[0]; foreach($c in $tested){ if($c.mb -lt $lowS.mb){ $lowS=$c }; if($c.mb -lt 15.0){ if($null -eq $bestU -or $c.ssim -gt $bestU.ssim){ $bestU=$c } } }; if($null -ne $bestU){ FmtOut $bestU } else { FmtOut $lowS }" 2^>nul`) do (
+for /f "usebackq tokens=1,2,3,4,5,6,7 delims=|" %%A in (`powershell -NoProfile -Command "$inv=[System.Globalization.CultureInfo]::InvariantCulture; $ns=[System.Globalization.NumberStyles]::Float; $q=[char]34; $sq=[char]39; $bar=[char]124; $d=0.0; if(-not [double]::TryParse($env:PS_PRE_DUR,$ns,$inv,[ref]$d) -or $d -lt 45.0){ 'SKIP'; exit }; $sw=0; $sh=0; $res0=0; $tk0=1500; [void][int]::TryParse($env:PS_PRE_SW,[ref]$sw); [void][int]::TryParse($env:PS_PRE_SH,[ref]$sh); [void][int]::TryParse($env:PS_PRE_RES,[ref]$res0); [void][int]::TryParse($env:PS_PRE_TK,[ref]$tk0); if($tk0 -lt 350){ $tk0=350 }; $aB=24000.0; if($env:PS_PRE_HA -eq '1'){ if($env:PS_PRE_FA -eq '1'){ $aB=144000.0 } else { $ab=0.0; [void][double]::TryParse($env:PS_PRE_AB,$ns,$inv,[ref]$ab); $aB=[math]::Min(192000.0,[math]::Max(0.0,$ab))+24000.0 } }; $aMb=($aB*60.0/8.0)/1048576.0; $clip=2.0; $maxEnd=[math]::Max(0.5,$d-$clip-0.5); $rng=New-Object System.Random; $bnds=@(@($d*0.10,$d*0.35-$clip),@($d*0.40,$d*0.65-$clip),@($d*0.70,$d*0.90-$clip)); $offs=@(); foreach($b in $bnds){ $lo=[math]::Max(0.2,[math]::Min($maxEnd,$b[0])); $hi=[math]::Max($lo,[math]::Min($maxEnd,$b[1])); $offs+=($lo+$rng.NextDouble()*[math]::Max(0.0,$hi-$lo)) }; $cpuEng='libx265'; if($env:PS_PRE_CODEC -ieq 'h264'){ $cpuEng='libx264' }; $el=$env:PS_PRE_ENG.ToLowerInvariant(); $isNv=$el.EndsWith('_nvenc'); $isGpu=($isNv -or $el.EndsWith('_qsv') -or $el.EndsWith('_amf')); function GetDim($p){ if($env:PS_PRE_FP -and (Test-Path -LiteralPath $env:PS_PRE_FP)){ $si=New-Object System.Diagnostics.ProcessStartInfo; $si.FileName=$env:PS_PRE_FP; $si.RedirectStandardOutput=$true; $si.UseShellExecute=$false; $si.CreateNoWindow=$true; $si.Arguments='-v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 '+$q+$p+$q; try{ $pr=[System.Diagnostics.Process]::Start($si); $o=$pr.StandardOutput.ReadToEnd(); $pr.WaitForExit(); if($o -match '(\d{2,5}),(\d{2,5})'){ return @([int]$matches[1],[int]$matches[2]) } }catch{} }; $si=New-Object System.Diagnostics.ProcessStartInfo; $si.FileName=$env:PS_PRE_FF; $si.RedirectStandardError=$true; $si.UseShellExecute=$false; $si.CreateNoWindow=$true; $si.Arguments='-hide_banner -i '+$q+$p+$q; try{ $pr=[System.Diagnostics.Process]::Start($si); $o=$pr.StandardError.ReadToEnd(); $pr.WaitForExit(); if($o -match 'Video:.*?(\d{2,5})x(\d{2,5})'){ return @([int]$matches[1],[int]$matches[2]) } }catch{}; return @($sw,$sh) }; function EvalRec($eng,$spd,$res,$tk){ $mk=[int][math]::Max($tk+120,[math]::Round($tk*1.12)); $bk=[int][math]::Max($tk*2,$mk*2); $sc=''; $needSc=($res -gt 0 -and ($sw -le 0 -or $sh -le 0 -or [math]::Max($sw,$sh) -gt $res)); if($needSc){ $sc=' -vf '+$q+'scale='+$sq+'if(gte(iw,ih),min('+$res+',iw),-2)'+$sq+':'+$sq+'if(lt(iw,ih),min('+$res+',ih),-2)'+$sq+':flags=fast_bilinear'+$q }; $tot=0L; $cnt=0; $ssum=0.0; $scnt=0; $rw=0; $rh=0; for($i=0;$i -lt $offs.Count;$i++){ $ss=$offs[$i].ToString('0.00',$inv); $co=Join-Path $env:PS_PRE_OUT ('.tmp_pre_'+$env:PS_PRE_TAG+'_'+$i+'.mp4'); try{ $okEnc=$false; foreach($hw in @('-hwaccel auto ','')){ $si=New-Object System.Diagnostics.ProcessStartInfo; $si.FileName=$env:PS_PRE_FF; $si.RedirectStandardError=$true; $si.UseShellExecute=$false; $si.CreateNoWindow=$true; $si.Arguments='-y -hide_banner -loglevel error -threads 0 '+$hw+'-ss '+$ss+' -t 2.0 -i '+$q+$env:PS_PRE_SRC+$q+$sc+' -an -sn -c:v '+$eng+' '+$spd+' -b:v '+$tk+'k -maxrate '+$mk+'k -bufsize '+$bk+'k '+$q+$co+$q; $pr=[System.Diagnostics.Process]::Start($si); [void]$pr.StandardError.ReadToEnd(); $pr.WaitForExit(); if($pr.ExitCode -eq 0 -and (Test-Path -LiteralPath $co) -and (Get-Item -LiteralPath $co).Length -gt 0){ $okEnc=$true; break } elseif(Test-Path -LiteralPath $co){ Remove-Item -LiteralPath $co -Force -ErrorAction SilentlyContinue } }; if(-not $okEnc){ return @{ok=$false} }; $sz=(Get-Item -LiteralPath $co).Length; $tot+=$sz; $cnt++; if($rw -le 0 -or $rh -le 0){ $dm=GetDim $co; $rw=[int]$dm[0]; $rh=[int]$dm[1] }; if($rw -gt 0 -and $rh -gt 0){ $flt='[0:v]fps=5,scale='+$rw+':'+$rh+':flags=fast_bilinear,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[ref];[1:v]fps=5,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[dist];[ref][dist]ssim'; $sv=-1.0; foreach($hw in @('-hwaccel auto ','')){ if($sv -ge 0){ break }; $s2=New-Object System.Diagnostics.ProcessStartInfo; $s2.FileName=$env:PS_PRE_FF; $s2.RedirectStandardError=$true; $s2.UseShellExecute=$false; $s2.CreateNoWindow=$true; $s2.Arguments='-hide_banner -loglevel info -threads 0 '+$hw+'-ss '+$ss+' -t 2.0 -i '+$q+$env:PS_PRE_SRC+$q+' '+$hw+'-i '+$q+$co+$q+' -an -sn -lavfi '+$q+$flt+$q+' -f null -'; $p2=[System.Diagnostics.Process]::Start($s2); $err=$p2.StandardError.ReadToEnd(); $p2.WaitForExit(); $ms=[regex]::Matches($err,'All:([0-9]+(?:\.[0-9]+)?)'); if($ms.Count -gt 0){ $v=[double]::Parse($ms[$ms.Count-1].Groups[1].Value,$inv); if($v -ge 0 -and $v -le 1){ $sv=$v } } }; if($sv -ge 0){ $ssum+=$sv; $scnt++ } } }catch{ return @{ok=$false} }finally{ if(Test-Path -LiteralPath $co){ Remove-Item -LiteralPath $co -Force -ErrorAction SilentlyContinue } } }; if($cnt -le 0){ return @{ok=$false} }; $mb=(($tot/1048576.0)/(($cnt*$clip)/60.0))+$aMb; $av=-1.0; if($scnt -gt 0){ $av=$ssum/$scnt }; return @{ok=$true;eng=$eng;spd=$spd;res=$res;tk=$tk;mk=$mk;bk=$bk;mb=$mb;ssim=$av} }; function FmtOut($r){ $rl='Original'; if($r.res -gt 0){ if($r.res -le 854){ $rl='480p' } elseif($r.res -le 1280){ $rl='720p' } else { $rl='1080p' } }; $sl=''; if($r.ssim -ge 0){ $sl=', SSIM '+$r.ssim.ToString('0.00',$inv) }; $spO=$r.spd; if([string]::IsNullOrWhiteSpace($spO)){ $spO='NONE' }; $msg='Picked '+$rl+' '+$r.tk+'k (est. '+$r.mb.ToString('0.0',$inv)+' MB/min'+$sl+') - encoding once...'; $r.eng+$bar+$spO+$bar+$r.res+$bar+$r.tk+$bar+$r.mk+$bar+$r.bk+$bar+$msg }; $tested=@(); $r1=EvalRec $env:PS_PRE_ENG $env:PS_PRE_SPD $res0 $tk0; if($r1.ok -and $r1.mb -lt 15.0 -and ($r1.ssim -lt 0 -or $r1.ssim -ge 0.85)){ FmtOut $r1; exit }; if($r1.ok){ $tested+=$r1 }; $stepTk=$tk0; if($r1.ok -and $r1.mb -ge 15.0){ $stepTk=[int][math]::Max(350,[math]::Min([math]::Round($tk0*0.78),[math]::Round($tk0*(12.0/$r1.mb)))); $cap=1280; if($stepTk -lt 750){ $cap=854 }; $r2Res=$res0; if($res0 -eq 0 -or $res0 -gt $cap){ $r2Res=$cap }; $r2Eng=$cpuEng; $r2Spd='-preset superfast -threads 0'; if($isGpu){ $r2Eng=$env:PS_PRE_ENG; $r2Spd=$env:PS_PRE_SPD }; $r2=EvalRec $r2Eng $r2Spd $r2Res $stepTk; if($r2.ok){ if($r2.mb -lt 15.0 -and ($r2.ssim -lt 0 -or $r2.ssim -ge 0.85)){ FmtOut $r2; exit }; $tested+=$r2 } } elseif($r1.ok -and $r1.ssim -ge 0 -and $r1.ssim -lt 0.85){ $r3Res=$res0; if($res0 -eq 0 -or $res0 -gt 1280){ $r3Res=1280 }; $r3Spd=$env:PS_PRE_SPD; if($isNv -and $r3Spd -match '\bp1\b'){ $r3Spd='-preset p2' }; if($r3Res -ne $res0 -or $r3Spd -ne $env:PS_PRE_SPD){ $r3=EvalRec $env:PS_PRE_ENG $r3Spd $r3Res $tk0; if($r3.ok){ if($r3.mb -lt 15.0 -and ($r3.ssim -lt 0 -or $r3.ssim -ge 0.85)){ FmtOut $r3; exit }; $tested+=$r3 } } }; $altRes=$res0; if($res0 -eq 0 -or $res0 -gt 1280){ $altRes=1280 }; $r4=EvalRec $cpuEng '-preset fast -threads 0' $altRes $stepTk; if($r4.ok){ if($r4.mb -lt 15.0 -and ($r4.ssim -lt 0 -or $r4.ssim -ge 0.85)){ FmtOut $r4; exit }; $tested+=$r4 }; if($tested.Count -le 0){ 'SKIP'; exit }; $bestU=$null; $lowS=$tested[0]; foreach($c in $tested){ if($c.mb -lt $lowS.mb){ $lowS=$c }; if($c.mb -lt 15.0){ if($null -eq $bestU -or $c.ssim -gt $bestU.ssim){ $bestU=$c } } }; if($null -ne $bestU){ FmtOut $bestU } else { FmtOut $lowS }" 2^>nul`) do (
     set "PICK_ENG=%%A"
     set "PICK_SPD=%%B"
     set "PICK_RES=%%C"
@@ -1771,7 +1870,7 @@ set "PS_QFF=!FFMPEG_EXE!"
 set "PS_QDUR=!SRC_DUR!"
 set "PS_QOW=!OUT_W!"
 set "PS_QOH=!OUT_H!"
-for /f "usebackq tokens=1,2,3 delims=|" %%Q in (`powershell -NoProfile -Command "$inv=[System.Globalization.CultureInfo]::InvariantCulture; $d=0; [void][double]::TryParse($env:PS_QDUR,[System.Globalization.NumberStyles]::Float,$inv,[ref]$d); if($d -lt 3.0){ 'GOOD|-1|n/a'; exit }; $clip=1.0; $offs=@(); if($d -lt 12.0){ $offs+=([math]::Max(0.2,($d-$clip)*0.5)) } else { $offs+=([math]::Max(0.2,($d-$clip)*0.50)); $offs+=([math]::Max(0.2,$d*0.25)) }; $flt='[0:v]scale=' + $env:PS_QOW + ':' + $env:PS_QOH + ':flags=fast_bilinear,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[ref];[1:v]format=yuv420p,setsar=1,setpts=PTS-STARTPTS[dist];[ref][dist]ssim'; $sum=0.0; $cnt=0; $idx=0; foreach($o in $offs){ $ss=$o.ToString('0.00',$inv); $pInfo=New-Object System.Diagnostics.ProcessStartInfo; $pInfo.FileName=$env:PS_QFF; $pInfo.RedirectStandardError=$true; $pInfo.UseShellExecute=$false; $pInfo.CreateNoWindow=$true; $pInfo.Arguments='-hide_banner -loglevel info -threads 0 -ss ' + $ss + ' -t 1.0 -i ' + [char]34 + $env:PS_QSRC + [char]34 + ' -ss ' + $ss + ' -t 1.0 -i ' + [char]34 + $env:PS_QOUT + [char]34 + ' -an -sn -lavfi ' + [char]34 + $flt + [char]34 + ' -f null -'; try{ $p=[System.Diagnostics.Process]::Start($pInfo); $err=$p.StandardError.ReadToEnd(); $p.WaitForExit(); $ms=[regex]::Matches($err,'All:([0-9]+(?:\.[0-9]+)?)'); if($ms.Count -gt 0){ $v=[double]::Parse($ms[$ms.Count-1].Groups[1].Value,$inv); if($v -ge 0 -and $v -le 1){ $sum+=$v; $cnt++; if($idx -eq 0 -and $v -ge 0.88){ break } } } }catch{}; $idx++ }; if($cnt -le 0){ 'GOOD|-1|n/a' } else { $avg=$sum/$cnt; $tier='LOW'; if($avg -ge 0.85){ $tier='GOOD' } elseif($avg -ge 0.80){ $tier='FALLBACK' }; $tier + [char]124 + $avg.ToString('0.000',$inv) + [char]124 + $avg.ToString('0.00',$inv) }" 2^>nul`) do (
+for /f "usebackq tokens=1,2,3 delims=|" %%Q in (`powershell -NoProfile -Command "$inv=[System.Globalization.CultureInfo]::InvariantCulture; $d=0; [void][double]::TryParse($env:PS_QDUR,[System.Globalization.NumberStyles]::Float,$inv,[ref]$d); if($d -lt 3.0){ 'GOOD|-1|n/a'; exit }; $clip=1.0; $offs=@(); if($d -lt 12.0){ $offs+=([math]::Max(0.2,($d-$clip)*0.5)) } else { $offs+=([math]::Max(0.2,($d-$clip)*0.50)); $offs+=([math]::Max(0.2,$d*0.25)) }; $flt='[0:v]fps=5,scale=' + $env:PS_QOW + ':' + $env:PS_QOH + ':flags=fast_bilinear,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[ref];[1:v]fps=5,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[dist];[ref][dist]ssim'; $sum=0.0; $cnt=0; $idx=0; foreach($o in $offs){ $ss=$o.ToString('0.00',$inv); $sv=-1.0; foreach($hw in @('-hwaccel auto ','')){ if($sv -ge 0){ break }; $pInfo=New-Object System.Diagnostics.ProcessStartInfo; $pInfo.FileName=$env:PS_QFF; $pInfo.RedirectStandardError=$true; $pInfo.UseShellExecute=$false; $pInfo.CreateNoWindow=$true; $pInfo.Arguments='-hide_banner -loglevel info -threads 0 ' + $hw + '-ss ' + $ss + ' -t 1.0 -i ' + [char]34 + $env:PS_QSRC + [char]34 + ' ' + $hw + '-ss ' + $ss + ' -t 1.0 -i ' + [char]34 + $env:PS_QOUT + [char]34 + ' -an -sn -lavfi ' + [char]34 + $flt + [char]34 + ' -f null -'; try{ $p=[System.Diagnostics.Process]::Start($pInfo); $err=$p.StandardError.ReadToEnd(); $p.WaitForExit(); $ms=[regex]::Matches($err,'All:([0-9]+(?:\.[0-9]+)?)'); if($ms.Count -gt 0){ $v=[double]::Parse($ms[$ms.Count-1].Groups[1].Value,$inv); if($v -ge 0 -and $v -le 1){ $sv=$v } } }catch{} }; if($sv -ge 0){ $sum+=$sv; $cnt++; if($idx -eq 0 -and $sv -ge 0.88){ break } }; $idx++ }; if($cnt -le 0){ 'GOOD|-1|n/a' } else { $avg=$sum/$cnt; $tier='LOW'; if($avg -ge 0.85){ $tier='GOOD' } elseif($avg -ge 0.80){ $tier='FALLBACK' }; $tier + [char]124 + $avg.ToString('0.000',$inv) + [char]124 + $avg.ToString('0.00',$inv) }" 2^>nul`) do (
     set "OUT_SSIM_TIER=%%Q"
     set "OUT_SSIM_VAL=%%R"
     set "OUT_SSIM_TXT=%%S"

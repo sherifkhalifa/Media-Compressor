@@ -1107,7 +1107,7 @@ public class MainActivity extends Activity {
             new ChangelogEntry(
                     5,
                     "Update 5 — Media3 1.11.1, Auto-Updates & 4 Safe Speedups",
-                    "• Upgraded AndroidX Media3 Transformer to 1.11.1 with compileSdk 35 (keeping targetSdk 34 so your button layout stays unchanged) and AGP 8.7.3 / Gradle 8.9.\n"
+                    "• Upgraded AndroidX Media3 Transformer to 1.11.1 with compileSdk 36 (keeping targetSdk 34 so your button layout stays unchanged) and AGP 8.10.1 / Gradle 8.11.1.\n"
                     + "• Unlocked GitHub Dependabot auto-updates for the latest minor/patch FFmpeg and Media3 releases (major jumps stay blocked; every PR still test-builds before merging for Obtainium).\n"
                     + "• Skipped duplicate probing of finished Media3 videos and skipped re-encoding audio that is already small AAC (<= 192 kbps).\n"
                     + "• Sped up the final SSIM quality check and FFmpeg fallback pre-check using hardware decoding and fps=5 sampling (same 0.85/0.80 quality guards)."

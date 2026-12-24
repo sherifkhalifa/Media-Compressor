@@ -93,6 +93,7 @@ Share 1 or more photos, videos, or `.ts` files to **Super Compressor** for a 1-t
 2. **Pass 1 (Zero-Copy GPU):** `scale_cuda` (`nvenc`) or `scale_qsv` (`qsv`) when supported; skips scaling completely when already small enough.
 3. **Pass 1b:** `-hwaccel auto` + fast CPU `fast_bilinear` scaling.
 4. **Pass 2+:** Software decode, compatible audio, simpler tags, strict bitrate cap, and CPU fallback (`libx265` / `libx264`).
+5. **Safe Speedups & Send To:** Skips re-encoding small AAC audio (`<= 192 kbps`), uses `-hwaccel auto` (CPU fallback) + `fps=5` on SSIM/pre-flight checks, prints per-file & batch summaries with encode/total time, speed (`x`), and fallback notes, and offers `[M] Add to Send To` (`Media Compressor` shortcut using `windows/media-compressor.ico`, skipped if already added).
 
 ---
 

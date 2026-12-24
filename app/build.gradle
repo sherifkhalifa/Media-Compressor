@@ -1,5 +1,5 @@
 plugins {
-    id 'com.android.application' version '8.7.3'
+    id 'com.android.application' version '8.10.1'
 }
 
 def ciVersionCode = System.getenv("VERSION_CODE")?.isInteger() ? System.getenv("VERSION_CODE").toInteger() : 1
@@ -9,7 +9,7 @@ def hasReleaseSigning = ciKeystorePassword != null && !ciKeystorePassword.isEmpt
 
 android {
     namespace 'com.media.compressor'
-    compileSdk 35
+    compileSdk 36
 
     defaultConfig {
         applicationId "com.media.compressor"
