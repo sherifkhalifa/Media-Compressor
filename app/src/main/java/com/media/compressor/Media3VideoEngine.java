@@ -37,7 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Zero-copy hardware video transcoding powered by AndroidX Media3 Transformer (1.4.x).
+ * Zero-copy hardware video transcoding powered by AndroidX Media3 Transformer (1.11.x).
  * Runs strictly one task at a time, blocking the calling worker thread while dispatching
  * Transformer operations on the main Looper thread as required by Media3.
  */

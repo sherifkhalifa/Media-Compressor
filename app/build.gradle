@@ -1,5 +1,5 @@
 plugins {
-    id 'com.android.application' version '8.1.2'
+    id 'com.android.application' version '8.7.3'
 }
 
 def ciVersionCode = System.getenv("VERSION_CODE")?.isInteger() ? System.getenv("VERSION_CODE").toInteger() : 1
@@ -9,7 +9,7 @@ def hasReleaseSigning = ciKeystorePassword != null && !ciKeystorePassword.isEmpt
 
 android {
     namespace 'com.media.compressor'
-    compileSdk 34
+    compileSdk 35
 
     defaultConfig {
         applicationId "com.media.compressor"
@@ -62,7 +62,7 @@ android {
 
 dependencies {
     implementation 'dev.ffmpegkit-maintained:ffmpeg-kit-video:8.1.9'
-    implementation 'androidx.media3:media3-transformer:1.4.1'
-    implementation 'androidx.media3:media3-effect:1.4.1'
-    implementation 'androidx.media3:media3-common:1.4.1'
+    implementation 'androidx.media3:media3-transformer:1.11.1'
+    implementation 'androidx.media3:media3-effect:1.11.1'
+    implementation 'androidx.media3:media3-common:1.11.1'
 }

@@ -5,6 +5,12 @@ All notable changes to **Super Compressor** (Android & Windows) are documented h
 ## Unreleased / Latest Build (Media3 + Pre-Flight Speed Update)
 
 ### Android
+- **Upgraded AndroidX Media3 Transformer to `1.11.1`** with `compileSdk 35` (keeping `targetSdk 34` so the button layout stays unchanged) and AGP `8.7.3` / Gradle `8.9`.
+- **Unlocked GitHub Dependabot auto-updates** for the latest minor/patch FFmpegKit and Media3 releases by removing the `< 8.2.0` and `< 1.5.0` caps (`semver-major` jumps stay blocked; every PR still test-builds before auto-merging to trigger a new Obtainium release).
+- **Applied 4 safe video speedups:** reused Media3's finished video probe instead of probing twice, skipped audio re-encoding on Media3 when the source is already small AAC (`<= 192 kbps`), sped up the final SSIM check with `-hwaccel mediacodec` (CPU fallback) + `fps=5` sampling (keeping the same `0.85`/`0.80` guards), and added `-hwaccel mediacodec` (CPU fallback) + `fps=5` SSIM to the FFmpeg fallback pre-check.
+- **Skipped pre-flight clip test before Media3 GPU** so eligible videos encode straight away (pre-flight runs only on the FFmpeg fallback path); all mandatory post-encode duration, `< 15.0 MB/min`, and SSIM checks still run afterward.
+- **Separated encode time & speed (`x`) from total time (with checks)** in both the top completion summary and per-file **Conversion Details** card.
+- **Simplified pre-test live status text** to `"Testing..."` while converting.
 - **Fixed Media3 HEVC `CodecException` fallback** caused by H.264 source codec tags (`avc1.*`) leaking into `video/hevc` encoder config; added a `SanitizingEncoderFactory` (clears mismatched `codecs` tags, rounds odd fractional FPS), added a second Media3 retry using standard SDR BT.709 color & native bitrate mode, and shortened fallback errors to show the real cause first.
 - **Kept Media3 fallback/error reasons visible** in a persistent amber banner during conversion (no longer overwritten by progress updates) and repeated them in the post-conversion summary.
 - **Expanded post-conversion summary** with method used, total elapsed time, speed in `x`, old → new file size, saved space, and a per-file **Conversion Details** card.
@@ -14,8 +20,8 @@ All notable changes to **Super Compressor** (Android & Windows) are documented h
 - **Added live engine & speed readout** during every encode (`Media3 GPU • 2.4x`, `FFmpeg HW HEVC • 1.9x`, `FFmpeg CPU dec`, `FFmpeg SW mpeg4`) plus error-log reason when Media3 falls back.
 - **Added instant container remux (`-c:v copy`)** for non-MP4 videos already under `15.0 MB/min`.
 - **Added 3× 2s stratified-random pre-flight check** (`>= 45s` videos) to pick the winning resolution/bitrate/codec before encoding once; mandatory post-encode checks always run afterward.
-- **Added What's New changelog popup** showing `Previous Version → New Version` on update, plus **Add to Obtainium** and **GitHub** buttons.
-- **Added Dependabot auto-update** for `androidx.media3:1.4.x` (pinned `< 1.5.0` for `compileSdk 34`).
+- **Upgraded What's New changelog popup** to compare previous vs. new updates and show all missed changes when skipping 2+ versions, added a **"Don't show automatically after updates"** checkbox, added a **What's New / Changelog** button and matching checkbox under **Settings → About**, and kept **Add to Obtainium** and **GitHub** buttons.
+- **Added Dependabot auto-update** for `dev.ffmpegkit-maintained:*` and `androidx.media3:*` (major jumps blocked in `dependabot-auto-merge.yml`).
 
 ### Windows (`windows/SuperCompressor.bat`)
 - **Added instant container remux (`-c:v copy`)** for non-MP4 videos already under `15.0 MB/min`.

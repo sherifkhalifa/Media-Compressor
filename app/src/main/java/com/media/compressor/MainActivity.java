@@ -124,6 +124,9 @@ public class MainActivity extends Activity {
     private static final String OBTAINIUM_ADD_URL = "obtainium://add/" + REPO_URL;
     private static final String KEY_LAST_SEEN_VERSION_CODE = "last_seen_version_code";
     private static final String KEY_LAST_SEEN_VERSION_NAME = "last_seen_version_name";
+    private static final String KEY_LAST_SEEN_CHANGELOG_REV = "last_seen_changelog_rev";
+    private static final String KEY_HIDE_CHANGELOG_POPUP = "hide_changelog_popup";
+    private static final int CURRENT_CHANGELOG_REV = 5;
     private static final String KEY_DEFAULT_PRESET = "default_preset_json";
     private static final String KEY_CUSTOM_PRESETS = "custom_presets_json";
     private static final String KEY_CUSTOM_SAVE_PATH = "custom_save_path";
@@ -369,8 +372,10 @@ public class MainActivity extends Activity {
         boolean movedToOriginal;
         String method;
         long elapsedMs;
+        long encodeElapsedMs;
         long durationMs;
         double speedX;
+        double encodeSpeedX;
         String fallbackNote;
 
         JSONObject toJson() {
@@ -388,8 +393,10 @@ public class MainActivity extends Activity {
                 obj.put("movedToOriginal", movedToOriginal);
                 if (method != null && !method.isEmpty()) obj.put("method", method);
                 if (elapsedMs > 0L) obj.put("elapsedMs", elapsedMs);
+                if (encodeElapsedMs > 0L) obj.put("encodeElapsedMs", encodeElapsedMs);
                 if (durationMs > 0L) obj.put("durationMs", durationMs);
                 if (speedX > 0.0) obj.put("speedX", speedX);
+                if (encodeSpeedX > 0.0) obj.put("encodeSpeedX", encodeSpeedX);
                 if (fallbackNote != null && !fallbackNote.isEmpty()) obj.put("fallbackNote", fallbackNote);
             } catch (Exception ignored) {
             }
@@ -411,8 +418,10 @@ public class MainActivity extends Activity {
             r.movedToOriginal = obj.optBoolean("movedToOriginal", false);
             r.method = obj.optString("method", "");
             r.elapsedMs = obj.optLong("elapsedMs", 0L);
+            r.encodeElapsedMs = obj.optLong("encodeElapsedMs", 0L);
             r.durationMs = obj.optLong("durationMs", 0L);
             r.speedX = obj.optDouble("speedX", 0.0);
+            r.encodeSpeedX = obj.optDouble("encodeSpeedX", 0.0);
             r.fallbackNote = obj.optString("fallbackNote", "");
             return r;
         }
@@ -524,6 +533,7 @@ public class MainActivity extends Activity {
         int height = 0;
         double fps = 0.0;
         String videoCodec = "";
+        String audioCodec = "";
         boolean hasVideo = false;
         boolean hasAudio = false;
         boolean hasConvertedTag = false;
@@ -1081,18 +1091,75 @@ public class MainActivity extends Activity {
         return "1.0";
     }
 
+    private static final class ChangelogEntry {
+        final int rev;
+        final String title;
+        final String notes;
+
+        ChangelogEntry(int rev, String title, String notes) {
+            this.rev = rev;
+            this.title = title;
+            this.notes = notes;
+        }
+    }
+
+    private static final ChangelogEntry[] CHANGELOG_ENTRIES = new ChangelogEntry[]{
+            new ChangelogEntry(
+                    5,
+                    "Update 5 — Media3 1.11.1, Auto-Updates & 4 Safe Speedups",
+                    "• Upgraded AndroidX Media3 Transformer to 1.11.1 with compileSdk 35 (keeping targetSdk 34 so your button layout stays unchanged) and AGP 8.7.3 / Gradle 8.9.\n"
+                    + "• Unlocked GitHub Dependabot auto-updates for the latest minor/patch FFmpeg and Media3 releases (major jumps stay blocked; every PR still test-builds before merging for Obtainium).\n"
+                    + "• Skipped duplicate probing of finished Media3 videos and skipped re-encoding audio that is already small AAC (<= 192 kbps).\n"
+                    + "• Sped up the final SSIM quality check and FFmpeg fallback pre-check using hardware decoding and fps=5 sampling (same 0.85/0.80 quality guards)."
+            ),
+            new ChangelogEntry(
+                    4,
+                    "Update 4 — Faster Media3 Flow & What's New Controls",
+                    "• Media3 GPU encodes directly without running the FFmpeg pre-flight test first; all mandatory post-encode duration, < 15 MB/min, and SSIM checks still run.\n"
+                    + "• Completion summary now separates encode time/speed (x) from total time (with checks).\n"
+                    + "• Simplified live test text to \"Testing...\".\n"
+                    + "• Upgraded What's New popup: compares skipped updates across multiple versions, adds a \"Don't show again\" checkbox, and adds a What's New button + toggle in Settings → About."
+            ),
+            new ChangelogEntry(
+                    3,
+                    "Update 3 — Media3 HEVC Fix & Clearer Progress UI",
+                    "• Fixed Media3 HEVC encoder rejection (clears mismatched avc1.*/hvc1.* codec tags, rounds odd fractional FPS, retries once with standard SDR BT.709 color & native bitrate mode, and shows concise failure cause).\n"
+                    + "• Kept Media3 fallback/error reasons continuously visible in an amber banner during conversion and repeated them in the final summary.\n"
+                    + "• Added detailed post-conversion summary showing method, time, speed (x), old → new size, saved space, and per-file details.\n"
+                    + "• Recolored Pause to yellow (Resume stays green) and Stop to red."
+            ),
+            new ChangelogEntry(
+                    2,
+                    "Update 2 — Media3 GPU Engine & FFmpeg Speedups",
+                    "• Added AndroidX Media3 Transformer (1.4.1) zero-copy hardware video engine with automatic FFmpeg fallback (-hwaccel mediacodec → CPU decode → backup codec → SW mpeg4).\n"
+                    + "• Added live engine & speed readout while converting (e.g., Media3 GPU • 2.4x, FFmpeg HW • 1.9x).\n"
+                    + "• Added instant container remux (-c:v copy) for non-MP4 videos already under 15 MB/min.\n"
+                    + "• Added Windows CUDA/QSV zero-copy scaling, instant remux, and smart GPU-first pre-check.\n"
+                    + "• Added Dependabot auto-updates for FFmpegKit and Media3 1.4.x, plus Add to Obtainium & GitHub links."
+            ),
+            new ChangelogEntry(
+                    1,
+                    "Update 1 — Core Quality Guards & Recycle Bin",
+                    "• Strict < 15.0 MB/min video and < 0.5 MB/MP photo guards with sampled SSIM protection (0.85 target / 0.80 floor).\n"
+                    + "• Skip already-converted & already-good files, 30-day Recycle Bin, Share Sheet support, metadata/timestamp preservation, custom presets, and JSON settings backup/restore."
+            )
+    };
+
     private void checkAndShowChangelogPopup() {
         SharedPreferences prefs = prefs();
         long currCode = getAppVersionCode();
         String currName = getAppVersionName();
         long prevCode = prefs.getLong(KEY_LAST_SEEN_VERSION_CODE, -1L);
         String prevName = prefs.getString(KEY_LAST_SEEN_VERSION_NAME, "");
+        int prevRev = prefs.getInt(KEY_LAST_SEEN_CHANGELOG_REV, -1);
+        boolean hidePopup = prefs.getBoolean(KEY_HIDE_CHANGELOG_POPUP, false);
         prefs.edit()
                 .putLong(KEY_LAST_SEEN_VERSION_CODE, currCode)
                 .putString(KEY_LAST_SEEN_VERSION_NAME, currName)
+                .putInt(KEY_LAST_SEEN_CHANGELOG_REV, CURRENT_CHANGELOG_REV)
                 .apply();
-        if (prevCode > 0L && currCode > prevCode) {
-            showChangelogDialog(prevName, prevCode, currName, currCode, true);
+        if (!hidePopup && prevCode > 0L && currCode > prevCode) {
+            showChangelogDialog(prevName, prevCode, prevRev, currName, currCode, true);
         }
     }
 
@@ -1102,30 +1169,33 @@ public class MainActivity extends Activity {
         String currName = getAppVersionName();
         long prevCode = prefs.getLong(KEY_LAST_SEEN_VERSION_CODE, -1L);
         String prevName = prefs.getString(KEY_LAST_SEEN_VERSION_NAME, "");
-        showChangelogDialog(prevName, prevCode, currName, currCode, false);
+        int prevRev = prefs.getInt(KEY_LAST_SEEN_CHANGELOG_REV, -1);
+        showChangelogDialog(prevName, prevCode, prevRev, currName, currCode, false);
     }
 
-    private void showChangelogDialog(String prevName, long prevCode, String currName, long currCode, boolean isUpgrade) {
+    private void showChangelogDialog(String prevName, long prevCode, int prevRev, String currName, long currCode, boolean isUpgrade) {
         if (isFinishing() || isDestroyed()) return;
         String header;
         if (isUpgrade && prevCode > 0L) {
             String pLabel = (prevName != null && !prevName.isEmpty()) ? ("v" + prevName) : ("build " + prevCode);
-            header = "Updated: " + pLabel + "  ->  v" + currName + " (build " + currCode + ")";
+            header = "Updated: " + pLabel + "  →  v" + currName + " (build " + currCode + ")";
         } else {
             header = "Installed Version: v" + currName + " (build " + currCode + ")";
         }
-        String notes =
-                "• Fixed Media3 HEVC encoder rejection (clears mismatched avc1.* codec tag, rounds odd FPS, retries with standard SDR BT.709 color & native bitrate mode, and shows concise failure cause).\n"
-                + "• Media3 fallback/error reasons now stay visible continuously on screen during conversion and appear in the final summary.\n"
-                + "• Enhanced post-conversion summary showing method used, total time, speed in x, old → new file size, saved space, and per-file details.\n"
-                + "• Pause button is now yellow (Resume stays green) and Stop button is now red for instant visual clarity.\n"
-                + "• Media3 Transformer GPU engine (zero-copy hardware decode, resize & encode) with automatic FFmpeg fallback.\n"
-                + "• FFmpeg fallback upgraded: tries hardware decode first (-hwaccel mediacodec), skips unneeded scaling, uses fast_bilinear, then retries CPU decode.\n"
-                + "• Live engine & speed readout while running (e.g., Media3 GPU • 2.4x, FFmpeg HW • 1.9x) plus Media3 fallback reason in error logs.\n"
-                + "• Instant container remux (-c:v copy) for non-MP4 videos already under 15 MB/min.\n"
-                + "• 3x 2s random clip pre-flight check (>= 45s videos) before encoding once; mandatory post-encode duration, < 15 MB/min, and SSIM (0.85 target / 0.80 floor) checks always run.\n"
-                + "• Windows script updated with CUDA/QSV GPU zero-copy scaling, instant remux, and smart GPU-first pre-check.\n"
-                + "• Dependabot auto-updates FFmpegKit and Media3 1.4.x releases.";
+
+        List<ChangelogEntry> toShow = new ArrayList<>();
+        if (isUpgrade && prevRev >= 0 && prevRev < CURRENT_CHANGELOG_REV) {
+            for (ChangelogEntry entry : CHANGELOG_ENTRIES) {
+                if (entry.rev > prevRev && entry.rev <= CURRENT_CHANGELOG_REV) {
+                    toShow.add(entry);
+                }
+            }
+        }
+        if (toShow.isEmpty()) {
+            for (ChangelogEntry entry : CHANGELOG_ENTRIES) {
+                toShow.add(entry);
+            }
+        }
 
         ScrollView scroll = new ScrollView(this);
         LinearLayout body = new LinearLayout(this);
@@ -1137,15 +1207,53 @@ public class MainActivity extends Activity {
         verTv.setTypeface(null, Typeface.BOLD);
         verTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         verTv.setTextColor(Color.parseColor("#1565C0"));
-        verTv.setPadding(0, 0, 0, dp(10));
+        verTv.setPadding(0, 0, 0, dp(4));
         body.addView(verTv);
 
-        TextView notesTv = new TextView(this);
-        notesTv.setText(notes);
-        notesTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        notesTv.setLineSpacing(dp(2), 1.15f);
-        notesTv.setPadding(0, 0, 0, dp(14));
-        body.addView(notesTv);
+        if (isUpgrade && toShow.size() > 1 && prevRev >= 0 && prevRev < CURRENT_CHANGELOG_REV) {
+            TextView jumpedTv = new TextView(this);
+            jumpedTv.setText("Showing all changes across " + toShow.size() + " updates since your previous version.");
+            jumpedTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            jumpedTv.setTextColor(Color.parseColor("#475569"));
+            jumpedTv.setPadding(0, 0, 0, dp(10));
+            body.addView(jumpedTv);
+        }
+
+        for (int i = 0; i < toShow.size(); i++) {
+            ChangelogEntry entry = toShow.get(i);
+            TextView titleTv = new TextView(this);
+            titleTv.setText(entry.title);
+            titleTv.setTypeface(null, Typeface.BOLD);
+            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            titleTv.setTextColor(Color.parseColor("#0F172A"));
+            titleTv.setPadding(0, i == 0 ? dp(6) : dp(12), 0, dp(4));
+            body.addView(titleTv);
+
+            TextView notesTv = new TextView(this);
+            notesTv.setText(entry.notes);
+            notesTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            notesTv.setLineSpacing(dp(2), 1.15f);
+            notesTv.setTextColor(Color.parseColor("#334155"));
+            notesTv.setSingleLine(false);
+            body.addView(notesTv);
+        }
+
+        final SharedPreferences prefs = prefs();
+        CheckBox dontShowCb = new CheckBox(this);
+        dontShowCb.setText("Don't show automatically after updates");
+        dontShowCb.setChecked(prefs.getBoolean(KEY_HIDE_CHANGELOG_POPUP, false));
+        dontShowCb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        dontShowCb.setPadding(0, dp(14), 0, dp(2));
+        dontShowCb.setOnCheckedChangeListener((btn, isChecked) ->
+                prefs.edit().putBoolean(KEY_HIDE_CHANGELOG_POPUP, isChecked).apply());
+        body.addView(dontShowCb);
+
+        TextView hintTv = new TextView(this);
+        hintTv.setText("You can reopen What's New or re-enable this popup anytime in Settings → About.");
+        hintTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        hintTv.setTextColor(Color.parseColor("#64748B"));
+        hintTv.setPadding(0, 0, 0, dp(12));
+        body.addView(hintTv);
 
         Button obtBtn = createStyledButton("Add to Obtainium", Color.parseColor("#6A1B9A"), Color.parseColor("#4A148C"), Color.WHITE);
         obtBtn.setOnClickListener(v -> openExternalUrl(OBTAINIUM_ADD_URL, REPO_RELEASES_URL, "Obtainium not found — opening GitHub Releases."));
@@ -3530,7 +3638,20 @@ public class MainActivity extends Activity {
         aboutTv.setSingleLine(false);
         aboutCard.addView(aboutTv, createMatchWrapParams(0));
 
-        content.addView(aboutCard, createMatchWrapParams(dp(14)));
+        content.addView(aboutCard, createMatchWrapParams(dp(10)));
+
+        Button settingsWhatsNewBtn = createStyledButton("What's New / Changelog", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
+        settingsWhatsNewBtn.setOnClickListener(v -> showChangelogDialogManual());
+        content.addView(settingsWhatsNewBtn, createButtonLayoutParams());
+
+        CheckBox hideChangelogCb = new CheckBox(this);
+        hideChangelogCb.setText("Don't show What's New automatically after updates");
+        hideChangelogCb.setChecked(prefs().getBoolean(KEY_HIDE_CHANGELOG_POPUP, false));
+        hideChangelogCb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        hideChangelogCb.setPadding(0, dp(4), 0, dp(12));
+        hideChangelogCb.setOnCheckedChangeListener((btn, isChecked) ->
+                prefs().edit().putBoolean(KEY_HIDE_CHANGELOG_POPUP, isChecked).apply());
+        content.addView(hideChangelogCb, createMatchWrapParams(dp(6)));
 
         setContentView(screen);
     }
@@ -5722,6 +5843,7 @@ public class MainActivity extends Activity {
                 boolean[] outKeptOriginal = new boolean[]{false};
                 String[] outMethod = new String[]{""};
                 String[] outNotice = new String[]{""};
+                long[] outEncodeMs = new long[]{0L};
                 final NoticeCallback noticeReporter = message -> {
                     if (message == null || message.trim().isEmpty()) return;
                     currentFileNoticeHolder[0] = message.trim();
@@ -5750,11 +5872,13 @@ public class MainActivity extends Activity {
                             outKeptOriginal,
                             outMethod,
                             outNotice,
+                            outEncodeMs,
                             fileReporter,
                             noticeReporter
                     );
                     fileElapsedMs = Math.max(1L, System.currentTimeMillis() - encodeStartMs);
-                    long encodeElapsedSec = fileElapsedMs / 1000L;
+                    long encMsForAvg = outEncodeMs[0] > 0L ? outEncodeMs[0] : fileElapsedMs;
+                    long encodeElapsedSec = encMsForAvg / 1000L;
                     if (!isPaused && !isStopRequested && outFile != null && probe != null && probe.durationMs >= 15000 && encodeElapsedSec >= 2) {
                         encTotalSec += (probe.durationMs / 1000.0);
                         encElapsedSec += encodeElapsedSec;
@@ -5822,8 +5946,10 @@ public class MainActivity extends Activity {
                     rec.movedToOriginal = false;
                     rec.method = (outMethod[0] != null && !outMethod[0].isEmpty()) ? outMethod[0] : (item.mediaType == MediaType.VIDEO ? "FFmpeg" : "Image compress");
                     rec.elapsedMs = fileElapsedMs;
+                    rec.encodeElapsedMs = (item.mediaType == MediaType.VIDEO && outEncodeMs[0] > 0L) ? Math.min(outEncodeMs[0], fileElapsedMs) : 0L;
                     rec.durationMs = (item.mediaType == MediaType.VIDEO && probe != null && probe.durationMs > 0L) ? probe.durationMs : 0L;
                     rec.speedX = (rec.durationMs > 0L && fileElapsedMs > 0L) ? (rec.durationMs / (double) fileElapsedMs) : 0.0;
+                    rec.encodeSpeedX = (rec.durationMs > 0L && rec.encodeElapsedMs > 0L) ? (rec.durationMs / (double) rec.encodeElapsedMs) : 0.0;
                     rec.fallbackNote = outNotice[0] != null ? outNotice[0] : "";
                     createdRecords.add(rec);
 
@@ -6282,6 +6408,8 @@ public class MainActivity extends Activity {
         long sumRecordElapsedMs = 0L;
         long totalVidDurMs = 0L;
         long totalVidElapsedMs = 0L;
+        long totalVidEncodeDurMs = 0L;
+        long totalVidEncodeMs = 0L;
         HashMap<String, Integer> methodCounts = new HashMap<>();
         ArrayList<String> methodOrder = new ArrayList<>();
         ArrayList<String> fallbackSummaries = new ArrayList<>();
@@ -6291,6 +6419,10 @@ public class MainActivity extends Activity {
             if (r.durationMs > 0L && r.elapsedMs > 0L) {
                 totalVidDurMs += r.durationMs;
                 totalVidElapsedMs += r.elapsedMs;
+            }
+            if (r.durationMs > 0L && r.encodeElapsedMs > 0L) {
+                totalVidEncodeDurMs += r.durationMs;
+                totalVidEncodeMs += r.encodeElapsedMs;
             }
             if (r.method != null && !r.method.isEmpty()) {
                 if (!methodCounts.containsKey(r.method)) {
@@ -6306,6 +6438,7 @@ public class MainActivity extends Activity {
         }
         long displayElapsedMs = totalElapsedMs > 0L ? totalElapsedMs : sumRecordElapsedMs;
         double avgSpeedX = (totalVidDurMs > 0L && totalVidElapsedMs > 0L) ? (totalVidDurMs / (double) totalVidElapsedMs) : 0.0;
+        double avgEncodeSpeedX = (totalVidEncodeDurMs > 0L && totalVidEncodeMs > 0L) ? (totalVidEncodeDurMs / (double) totalVidEncodeMs) : 0.0;
         StringBuilder methodLineSb = new StringBuilder();
         for (int mi = 0; mi < methodOrder.size(); mi++) {
             String m = methodOrder.get(mi);
@@ -6317,10 +6450,18 @@ public class MainActivity extends Activity {
             }
         }
         String methodSummaryLine = methodLineSb.length() > 0 ? ("\nMethod: " + methodLineSb.toString()) : "";
-        String timeSpeedLine = displayElapsedMs > 0L
-                ? ("\nTime: " + formatDurationShort(displayElapsedMs)
-                    + (avgSpeedX > 0.01 ? String.format(Locale.US, "  •  Speed: %.2fx", avgSpeedX) : ""))
-                : "";
+        String timeSpeedLine;
+        if (totalVidEncodeMs > 0L && displayElapsedMs > 0L) {
+            timeSpeedLine = "\nEncode: " + formatDurationShort(totalVidEncodeMs)
+                    + (avgEncodeSpeedX > 0.01 ? String.format(Locale.US, " (%.1fx)", avgEncodeSpeedX) : "")
+                    + "  •  Total (with checks): " + formatDurationShort(displayElapsedMs)
+                    + (avgSpeedX > 0.01 ? String.format(Locale.US, " (%.1fx)", avgSpeedX) : "");
+        } else if (displayElapsedMs > 0L) {
+            timeSpeedLine = "\nTime: " + formatDurationShort(displayElapsedMs)
+                    + (avgSpeedX > 0.01 ? String.format(Locale.US, "  •  Speed: %.2fx", avgSpeedX) : "");
+        } else {
+            timeSpeedLine = "";
+        }
 
         TextView summaryTv = new TextView(this);
         summaryTv.setText(String.format(
@@ -6411,13 +6552,24 @@ public class MainActivity extends Activity {
                 if (r.method != null && !r.method.isEmpty()) {
                     metaSb.append(r.method);
                 }
-                if (r.elapsedMs > 0L) {
+                if (r.encodeElapsedMs > 0L) {
                     if (metaSb.length() > 0) metaSb.append("  •  ");
-                    metaSb.append(formatDurationShort(r.elapsedMs));
-                }
-                if (r.speedX > 0.01) {
-                    if (metaSb.length() > 0) metaSb.append("  •  ");
-                    metaSb.append(String.format(Locale.US, r.speedX < 1.0 ? "%.2fx" : "%.1fx", r.speedX));
+                    metaSb.append("Encode ").append(formatDurationShort(r.encodeElapsedMs));
+                    if (r.encodeSpeedX > 0.01) {
+                        metaSb.append(String.format(Locale.US, r.encodeSpeedX < 1.0 ? " (%.2fx)" : " (%.1fx)", r.encodeSpeedX));
+                    }
+                    if (r.elapsedMs > 0L) {
+                        metaSb.append("  •  Total ").append(formatDurationShort(r.elapsedMs));
+                    }
+                } else {
+                    if (r.elapsedMs > 0L) {
+                        if (metaSb.length() > 0) metaSb.append("  •  ");
+                        metaSb.append(formatDurationShort(r.elapsedMs));
+                    }
+                    if (r.speedX > 0.01) {
+                        if (metaSb.length() > 0) metaSb.append("  •  ");
+                        metaSb.append(String.format(Locale.US, r.speedX < 1.0 ? "%.2fx" : "%.1fx", r.speedX));
+                    }
                 }
 
                 TextView rNameTv = new TextView(this);
@@ -7197,6 +7349,9 @@ public class MainActivity extends Activity {
                         }
                     } else if ("audio".equals(type)) {
                         info.hasAudio = true;
+                        if (info.audioCodec.isEmpty() && s.getCodec() != null) {
+                            info.audioCodec = s.getCodec().toLowerCase(Locale.US);
+                        }
                         if (info.audioBitrateBps <= 0 && s.getBitrate() != null) {
                             try {
                                 info.audioBitrateBps = Long.parseLong(s.getBitrate());
@@ -7295,46 +7450,51 @@ public class MainActivity extends Activity {
             };
         }
         String outQuoted = "\"" + escapeQuotes(outFile.getAbsolutePath()) + "\"";
-        String filter = "[0:v]scale=" + outW + ":" + outH + ":flags=fast_bilinear,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[ref];"
-                + "[1:v]format=yuv420p,setsar=1,setpts=PTS-STARTPTS[dist];"
+        String filter = "[0:v]fps=5,scale=" + outW + ":" + outH + ":flags=fast_bilinear,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[ref];"
+                + "[1:v]fps=5,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[dist];"
                 + "[ref][dist]ssim";
         double sum = 0.0;
         int count = 0;
         for (int oi = 0; oi < offsets.length; oi++) {
             double ss = offsets[oi];
             if (isPaused || isStopRequested) break;
-            String origIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
-            if (origIn == null) break;
             String ssStr = String.format(Locale.US, "%.2f", ss);
-            String cmd = "-hide_banner -loglevel info -threads 0 -ss " + ssStr + " -t " + String.format(Locale.US, "%.1f", clipSec)
-                    + " -i " + origIn
-                    + " -ss " + ssStr + " -t " + String.format(Locale.US, "%.1f", clipSec)
-                    + " -i " + outQuoted
-                    + " -an -sn -lavfi \"" + filter + "\" -f null -";
-            try {
-                FFmpegSession s = FFmpegKit.execute(cmd);
-                if (s != null) {
-                    String logs = s.getAllLogsAsString();
-                    if (logs != null && !logs.isEmpty()) {
-                        Matcher m = SSIM_PATTERN.matcher(logs);
-                        double last = -1.0;
-                        while (m.find()) {
-                            try {
-                                double v = Double.parseDouble(m.group(1));
-                                if (v >= 0.0 && v <= 1.0) last = v;
-                            } catch (Exception ignored) {
-                            }
-                        }
-                        if (last >= 0.0) {
-                            sum += last;
-                            count++;
-                            if (oi == 0 && last >= 0.88) {
-                                break;
+            String tStr = String.format(Locale.US, "%.1f", clipSec);
+            double last = -1.0;
+            for (int attempt = 0; attempt < 2 && last < 0.0; attempt++) {
+                if (isPaused || isStopRequested) break;
+                String origIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
+                if (origIn == null) break;
+                String hwDec = (attempt == 0) ? "-hwaccel mediacodec " : "";
+                String cmd = "-hide_banner -loglevel info -threads 0 " + hwDec + "-ss " + ssStr + " -t " + tStr
+                        + " -i " + origIn
+                        + " " + hwDec + "-ss " + ssStr + " -t " + tStr
+                        + " -i " + outQuoted
+                        + " -an -sn -lavfi \"" + filter + "\" -f null -";
+                try {
+                    FFmpegSession s = FFmpegKit.execute(cmd);
+                    if (s != null) {
+                        String logs = s.getAllLogsAsString();
+                        if (logs != null && !logs.isEmpty()) {
+                            Matcher m = SSIM_PATTERN.matcher(logs);
+                            while (m.find()) {
+                                try {
+                                    double v = Double.parseDouble(m.group(1));
+                                    if (v >= 0.0 && v <= 1.0) last = v;
+                                } catch (Exception ignored) {
+                                }
                             }
                         }
                     }
+                } catch (Exception ignored) {
                 }
-            } catch (Exception ignored) {
+            }
+            if (last >= 0.0) {
+                sum += last;
+                count++;
+                if (oi == 0 && last >= 0.88) {
+                    break;
+                }
             }
         }
         return count > 0 ? (sum / count) : -1.0;
@@ -7709,7 +7869,7 @@ public class MainActivity extends Activity {
             File clipOut = new File(outDir, ".tmp_pre_" + System.currentTimeMillis() + "_" + i + ".mp4");
             String ssStr = String.format(Locale.US, "%.2f", offsetsSec[i]);
             String tStr = String.format(Locale.US, "%.1f", clipSec);
-            String encCmd = "-y -hide_banner -loglevel error -threads 0 -ss " + ssStr + " -t " + tStr
+            String encCmd = "-y -hide_banner -loglevel error -threads 0 -hwaccel mediacodec -ss " + ssStr + " -t " + tStr
                     + " -i " + origIn + scaleArg
                     + " -an -sn -c:v " + recipe.codec + " " + brArgs
                     + " \"" + escapeQuotes(clipOut.getAbsolutePath()) + "\"";
@@ -7721,7 +7881,21 @@ public class MainActivity extends Activity {
                 }
                 if (es == null || !ReturnCode.isSuccess(es.getReturnCode()) || !clipOut.exists() || clipOut.length() <= 0) {
                     clipOut.delete();
-                    return;
+                    String swOrigIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
+                    if (swOrigIn == null) return;
+                    String swEncCmd = "-y -hide_banner -loglevel error -threads 0 -ss " + ssStr + " -t " + tStr
+                            + " -i " + swOrigIn + scaleArg
+                            + " -an -sn -c:v " + recipe.codec + " " + brArgs
+                            + " \"" + escapeQuotes(clipOut.getAbsolutePath()) + "\"";
+                    es = executeTrackedFfmpeg(swEncCmd, clipOut);
+                    if (isPaused || isStopRequested) {
+                        clipOut.delete();
+                        return;
+                    }
+                    if (es == null || !ReturnCode.isSuccess(es.getReturnCode()) || !clipOut.exists() || clipOut.length() <= 0) {
+                        clipOut.delete();
+                        return;
+                    }
                 }
                 totalBytes += clipOut.length();
                 encCount++;
@@ -7736,20 +7910,23 @@ public class MainActivity extends Activity {
                     }
                 }
                 if (refW > 0 && refH > 0) {
-                    String ssimIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
-                    if (ssimIn != null) {
-                        String flt = "[0:v]scale=" + refW + ":" + refH + ":flags=fast_bilinear,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[ref];"
-                                + "[1:v]format=yuv420p,setsar=1,setpts=PTS-STARTPTS[dist];[ref][dist]ssim";
-                        String ssimCmd = "-hide_banner -loglevel info -threads 0 -ss " + ssStr + " -t " + tStr
+                    String flt = "[0:v]fps=5,scale=" + refW + ":" + refH + ":flags=fast_bilinear,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[ref];"
+                            + "[1:v]fps=5,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[dist];[ref][dist]ssim";
+                    double last = -1.0;
+                    for (int attempt = 0; attempt < 2 && last < 0.0; attempt++) {
+                        if (isPaused || isStopRequested) break;
+                        String ssimIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
+                        if (ssimIn == null) break;
+                        String hwDec = (attempt == 0) ? "-hwaccel mediacodec " : "";
+                        String ssimCmd = "-hide_banner -loglevel info -threads 0 " + hwDec + "-ss " + ssStr + " -t " + tStr
                                 + " -i " + ssimIn
-                                + " -i \"" + escapeQuotes(clipOut.getAbsolutePath()) + "\""
+                                + " " + hwDec + "-i \"" + escapeQuotes(clipOut.getAbsolutePath()) + "\""
                                 + " -an -sn -lavfi \"" + flt + "\" -f null -";
                         FFmpegSession ss = FFmpegKit.execute(ssimCmd);
                         if (ss != null) {
                             String logs = ss.getAllLogsAsString();
                             if (logs != null && !logs.isEmpty()) {
                                 Matcher m = SSIM_PATTERN.matcher(logs);
-                                double last = -1.0;
                                 while (m.find()) {
                                     try {
                                         double v = Double.parseDouble(m.group(1));
@@ -7757,12 +7934,12 @@ public class MainActivity extends Activity {
                                     } catch (Exception ignored) {
                                     }
                                 }
-                                if (last >= 0.0) {
-                                    ssimSum += last;
-                                    ssimCount++;
-                                }
                             }
                         }
+                    }
+                    if (last >= 0.0) {
+                        ssimSum += last;
+                        ssimCount++;
                     }
                 }
             } catch (Exception ignored) {
@@ -7799,7 +7976,7 @@ public class MainActivity extends Activity {
         double durSec = totalDurationMs / 1000.0;
         if (durSec < 45.0) return null;
         if (reporter != null) {
-            reporter.onUpdate(0.02, "Testing 3 random 2s clips to pick best fast settings...", true);
+            reporter.onUpdate(0.02, "Testing...", true);
         }
         double clipSec = 2.0;
         double[] offsets = pickStratifiedRandomOffsetsSec(durSec, clipSec);
@@ -7995,6 +8172,7 @@ public class MainActivity extends Activity {
             boolean[] outKeptOriginal,
             String[] outMethod,
             String[] outNotice,
+            long[] outEncodeMs,
             ProgressCallback reporter,
             NoticeCallback noticeCallback
     ) {
@@ -8056,8 +8234,10 @@ public class MainActivity extends Activity {
         double origMbPerMinEarly = totalDurationMs > 0 ? computeVideoMbPerMin(originalSize, totalDurationMs, sourceVideoBitrate) : 0.0;
         if (totalDurationMs > 0 && origMbPerMinEarly > 0.0 && origMbPerMinEarly < VID_MINIHOG_MB_PER_MIN
                 && origExt != null && !origExt.isEmpty() && !".mp4".equalsIgnoreCase(origExt)) {
+            long remuxStartMs = System.currentTimeMillis();
             File remuxed = remuxVideoToMp4(inputFile, appCtx, safSourceUri, outDir, totalDurationMs,
                     fullMetaArg, simpleMetaArg, minTagArg, preserveMeta, reporter);
+            long remuxDurMs = Math.max(1L, System.currentTimeMillis() - remuxStartMs);
             if (isPaused || isStopRequested) {
                 if (remuxed != null) remuxed.delete();
                 return null;
@@ -8074,43 +8254,18 @@ public class MainActivity extends Activity {
                     if (outMethod != null && outMethod.length > 0) {
                         outMethod[0] = "Instant Remux (MP4)";
                     }
+                    if (outEncodeMs != null && outEncodeMs.length > 0) {
+                        outEncodeMs[0] = remuxDurMs;
+                    }
                     return finalRemux;
                 }
                 remuxed.delete();
             }
         }
 
-        // Pre-flight 3x 2s random clip check (videos >= 45s) to pick winning recipe BEFORE full encode; post-check ALWAYS runs after!
         boolean useCbrOnPass1 = false;
-        if (totalDurationMs >= 45_000L) {
-            VideoRecipe picked = selectBestRecipeViaPrecheck(
-                    inputFile, appCtx, safSourceUri, outDir, totalDurationMs, audioBudgetBps,
-                    srcW, srcH, primaryCodec, backupHwCodec, effectiveMaxRes, targetBitrate, reporter
-            );
-            if (isPaused || isStopRequested) {
-                return null;
-            }
-            if (picked != null && picked.ok) {
-                primaryCodec = picked.codec;
-                backupHwCodec = CODEC_HEVC.equals(primaryCodec) ? CODEC_H264 : CODEC_HEVC;
-                effectiveMaxRes = picked.maxRes;
-                scaleArg = buildScaleFilter(effectiveMaxRes, srcW, srcH);
-                targetBitrate = picked.bitrateBps;
-                maxrateBps = Math.max(targetBitrate + 100_000L, Math.round(targetBitrate * 1.12));
-                bufsizeBps = Math.max(targetBitrate * 2L, maxrateBps * 2L);
-                bitrateArg = (targetBitrate / 1000L) + "k";
-                rateControlArgs = "-b:v " + bitrateArg + " -maxrate " + (maxrateBps / 1000L) + "k -bufsize " + (bufsizeBps / 1000L) + "k";
-                cbrRateControlArgs = "-bitrate_mode cbr " + rateControlArgs;
-                useCbrOnPass1 = picked.useCbr;
-                if (reporter != null) {
-                    String resLbl = effectiveMaxRes <= 0 ? "Original" : (effectiveMaxRes <= 854 ? "480p" : (effectiveMaxRes <= 1280 ? "720p" : "1080p"));
-                    String ssimLbl = picked.avgSsim >= 0.0 ? String.format(Locale.US, ", SSIM %.2f", picked.avgSsim) : "";
-                    reporter.onUpdate(0.02, String.format(Locale.US,
-                            "Picked %s %s (est. %.1f MB/min%s) — encoding once...",
-                            resLbl, bitrateArg, picked.projectedMbPerMin, ssimLbl), false);
-                }
-            }
-        }
+        boolean m3BloatedRetry = false;
+        VideoProbeInfo m3CachedProbe = null;
 
         File tempMp4 = new File(outDir, ".tmp_vid_" + System.currentTimeMillis() + ".mp4");
         String outQuoted = "\"" + escapeQuotes(tempMp4.getAbsolutePath()) + "\"";
@@ -8125,20 +8280,26 @@ public class MainActivity extends Activity {
         final double[] maxVidFrac = new double[]{0.02};
         final String[] activeEngineLabel = new String[]{""};
         final long[] passTimerStartMs = new long[]{System.currentTimeMillis()};
+        long winningEncodeMs = 0L;
         final long finalDurationForSpeed = totalDurationMs;
-        final String codecShort = CODEC_H264.equals(primaryCodec) ? "H.264" : "HEVC";
-        final String backupShort = CODEC_H264.equals(backupHwCodec) ? "H.264" : "HEVC";
+        String codecShort = CODEC_H264.equals(primaryCodec) ? "H.264" : "HEVC";
+        String backupShort = CODEC_H264.equals(backupHwCodec) ? "H.264" : "HEVC";
 
-        // Primary fast path: AndroidX Media3 Transformer zero-copy hardware pipeline (single task, no parallel tasks)
+        // Primary fast path: run Media3 Transformer zero-copy hardware pipeline directly (skipping pre-flight test);
+        // mandatory post-encode duration, < 15 MB/min, and SSIM checks always run afterward.
         boolean tryMedia3 = Media3VideoEngine.isEligibleForMedia3(
                 origExt, probe != null ? probe.videoCodec : "", srcW, srcH, totalDurationMs);
         if (tryMedia3) {
             activeEngineLabel[0] = "Media3 GPU";
-            passTimerStartMs[0] = System.currentTimeMillis();
+            long m3StartMs = System.currentTimeMillis();
+            passTimerStartMs[0] = m3StartMs;
             if (reporter != null) {
                 reporter.onUpdate(0.02, "Compressing video " + currentFileNum + " of " + totalFiles + " (2%) • " + activeEngineLabel[0], false);
             }
-            boolean forceAacForM3 = forceAacForBudget || AUDIO_AAC.equals(preset.audioMode);
+            boolean isSmallAacSource = probe != null && probe.hasAudio
+                    && probe.audioCodec != null && probe.audioCodec.contains("aac")
+                    && probe.audioBitrateBps > 0 && probe.audioBitrateBps <= 192_000L;
+            boolean forceAacForM3 = !isSmallAacSource && (forceAacForBudget || AUDIO_AAC.equals(preset.audioMode));
             Media3VideoEngine.Result m3Res = Media3VideoEngine.transcode(
                     appCtx,
                     inputFile,
@@ -8161,6 +8322,7 @@ public class MainActivity extends Activity {
                     },
                     () -> isPaused || isStopRequested
             );
+            long m3EncodeDurMs = Math.max(1L, System.currentTimeMillis() - m3StartMs);
             if (m3Res.cancelled || isPaused || isStopRequested) {
                 tempMp4.delete();
                 return null;
@@ -8180,13 +8342,19 @@ public class MainActivity extends Activity {
                 boolean m3Bloated = (originalSize > 0 && tempMp4.length() >= originalSize) || (m3DurMs > 0 && m3MbPerMin >= VID_MINIHOG_MB_PER_MIN);
                 if (!m3Trunc && !m3Bloated) {
                     ok = true;
+                    m3CachedProbe = m3Probe;
                     outMbPerMin = m3MbPerMin;
                     bloated = false;
                     lastCodecTried = primaryCodec;
+                    winningEncodeMs = m3EncodeDurMs;
                     if (outMethod != null && outMethod.length > 0) {
                         outMethod[0] = "Media3 GPU";
                     }
+                    if (outEncodeMs != null && outEncodeMs.length > 0) {
+                        outEncodeMs[0] = winningEncodeMs;
+                    }
                 } else {
+                    m3BloatedRetry = m3Bloated;
                     if (m3Bloated) {
                         lastBadBytes = tempMp4.length();
                         lastBadMbPerMin = m3MbPerMin;
@@ -8246,6 +8414,41 @@ public class MainActivity extends Activity {
 
         final long finalDuration = totalDurationMs;
         if (!ok) {
+            m3CachedProbe = null;
+            // Only run pre-flight testing on the FFmpeg path (skipped before Media3 GPU for maximum speed).
+            if (totalDurationMs >= 45_000L && !m3BloatedRetry) {
+                VideoRecipe picked = selectBestRecipeViaPrecheck(
+                        inputFile, appCtx, safSourceUri, outDir, totalDurationMs, audioBudgetBps,
+                        srcW, srcH, primaryCodec, backupHwCodec, effectiveMaxRes, targetBitrate, reporter
+                );
+                if (isPaused || isStopRequested) {
+                    return null;
+                }
+                if (picked != null && picked.ok) {
+                    primaryCodec = picked.codec;
+                    backupHwCodec = CODEC_HEVC.equals(primaryCodec) ? CODEC_H264 : CODEC_HEVC;
+                    lastCodecTried = primaryCodec;
+                    effectiveMaxRes = picked.maxRes;
+                    scaleArg = buildScaleFilter(effectiveMaxRes, srcW, srcH);
+                    targetBitrate = picked.bitrateBps;
+                    maxrateBps = Math.max(targetBitrate + 100_000L, Math.round(targetBitrate * 1.12));
+                    bufsizeBps = Math.max(targetBitrate * 2L, maxrateBps * 2L);
+                    bitrateArg = (targetBitrate / 1000L) + "k";
+                    rateControlArgs = "-b:v " + bitrateArg + " -maxrate " + (maxrateBps / 1000L) + "k -bufsize " + (bufsizeBps / 1000L) + "k";
+                    cbrRateControlArgs = "-bitrate_mode cbr " + rateControlArgs;
+                    useCbrOnPass1 = picked.useCbr;
+                    if (reporter != null) {
+                        String resLbl = effectiveMaxRes <= 0 ? "Original" : (effectiveMaxRes <= 854 ? "480p" : (effectiveMaxRes <= 1280 ? "720p" : "1080p"));
+                        String ssimLbl = picked.avgSsim >= 0.0 ? String.format(Locale.US, ", SSIM %.2f", picked.avgSsim) : "";
+                        reporter.onUpdate(0.02, String.format(Locale.US,
+                                "Picked %s %s (est. %.1f MB/min%s) — encoding once...",
+                                resLbl, bitrateArg, picked.projectedMbPerMin, ssimLbl), false);
+                    }
+                }
+            }
+            codecShort = CODEC_H264.equals(primaryCodec) ? "H.264" : "HEVC";
+            backupShort = CODEC_H264.equals(backupHwCodec) ? "H.264" : "HEVC";
+
             FFmpegKitConfig.enableStatisticsCallback(statistics -> {
                 if (reporter == null) return;
                 String eng = activeEngineLabel[0].isEmpty() ? "FFmpeg" : activeEngineLabel[0];
@@ -8281,6 +8484,9 @@ public class MainActivity extends Activity {
                 return null;
             }
             ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+            if (ok) {
+                winningEncodeMs = Math.max(1L, System.currentTimeMillis() - passTimerStartMs[0]);
+            }
 
             // Pass 1b: retry with software decode if hardware decode didn't support this file
             if (!ok) {
@@ -8298,6 +8504,9 @@ public class MainActivity extends Activity {
                         return null;
                     }
                     ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+                    if (ok) {
+                        winningEncodeMs = Math.max(1L, System.currentTimeMillis() - passTimerStartMs[0]);
+                    }
                 }
             }
 
@@ -8339,6 +8548,9 @@ public class MainActivity extends Activity {
                     return null;
                 }
                 ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+                if (ok) {
+                    winningEncodeMs = Math.max(1L, System.currentTimeMillis() - passTimerStartMs[0]);
+                }
                 outMbPerMin = ok && totalDurationMs > 0 ? computeVideoMbPerMin(tempMp4.length(), totalDurationMs, 0L) : 0.0;
                 bloated = ok && ((originalSize > 0 && tempMp4.length() >= originalSize) || (totalDurationMs > 0 && outMbPerMin >= VID_MINIHOG_MB_PER_MIN));
                 if (bloated) {
@@ -8354,6 +8566,7 @@ public class MainActivity extends Activity {
             maxVidFrac[0] = 0.02;
             String pIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
             if (pIn != null) {
+                passTimerStartMs[0] = System.currentTimeMillis();
                 basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pIn + scaleArg;
                 session = executeTrackedFfmpeg(basePrefix + simpleMetaArg + " -c:v " + primaryCodec + " " + rateControlArgs + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
                 if (isPaused || isStopRequested) {
@@ -8362,6 +8575,9 @@ public class MainActivity extends Activity {
                     return null;
                 }
                 ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+                if (ok) {
+                    winningEncodeMs = Math.max(1L, System.currentTimeMillis() - passTimerStartMs[0]);
+                }
                 outMbPerMin = ok && totalDurationMs > 0 ? computeVideoMbPerMin(tempMp4.length(), totalDurationMs, 0L) : 0.0;
                 bloated = ok && ((originalSize > 0 && tempMp4.length() >= originalSize) || (totalDurationMs > 0 && outMbPerMin >= VID_MINIHOG_MB_PER_MIN));
                 if (bloated) {
@@ -8390,6 +8606,9 @@ public class MainActivity extends Activity {
                     return null;
                 }
                 ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+                if (ok) {
+                    winningEncodeMs = Math.max(1L, System.currentTimeMillis() - passTimerStartMs[0]);
+                }
                 outMbPerMin = ok && totalDurationMs > 0 ? computeVideoMbPerMin(tempMp4.length(), totalDurationMs, 0L) : 0.0;
                 bloated = ok && ((originalSize > 0 && tempMp4.length() >= originalSize) || (totalDurationMs > 0 && outMbPerMin >= VID_MINIHOG_MB_PER_MIN));
                 if (bloated) {
@@ -8419,6 +8638,9 @@ public class MainActivity extends Activity {
                     return null;
                 }
                 ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+                if (ok) {
+                    winningEncodeMs = Math.max(1L, System.currentTimeMillis() - passTimerStartMs[0]);
+                }
                 outMbPerMin = ok && totalDurationMs > 0 ? computeVideoMbPerMin(tempMp4.length(), totalDurationMs, 0L) : 0.0;
                 bloated = ok && ((originalSize > 0 && tempMp4.length() >= originalSize) || (totalDurationMs > 0 && outMbPerMin >= VID_MINIHOG_MB_PER_MIN));
                 if (bloated) {
@@ -8451,6 +8673,9 @@ public class MainActivity extends Activity {
                     return null;
                 }
                 ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+                if (ok) {
+                    winningEncodeMs = Math.max(1L, System.currentTimeMillis() - passTimerStartMs[0]);
+                }
                 outMbPerMin = ok && totalDurationMs > 0 ? computeVideoMbPerMin(tempMp4.length(), totalDurationMs, 0L) : 0.0;
                 bloated = ok && ((originalSize > 0 && tempMp4.length() >= originalSize) || (totalDurationMs > 0 && outMbPerMin >= VID_MINIHOG_MB_PER_MIN));
                 if (bloated) {
@@ -8467,6 +8692,7 @@ public class MainActivity extends Activity {
             lastCodecTried = primaryCodec;
             String pIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
             if (pIn != null) {
+                passTimerStartMs[0] = System.currentTimeMillis();
                 basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pIn + scaleArg;
                 session = executeTrackedFfmpeg(basePrefix + minTagArg + " -c:v " + primaryCodec + " " + rateControlArgs + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
                 if (isPaused || isStopRequested) {
@@ -8475,6 +8701,9 @@ public class MainActivity extends Activity {
                     return null;
                 }
                 ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+                if (ok) {
+                    winningEncodeMs = Math.max(1L, System.currentTimeMillis() - passTimerStartMs[0]);
+                }
                 outMbPerMin = ok && totalDurationMs > 0 ? computeVideoMbPerMin(tempMp4.length(), totalDurationMs, 0L) : 0.0;
                 bloated = ok && ((originalSize > 0 && tempMp4.length() >= originalSize) || (totalDurationMs > 0 && outMbPerMin >= VID_MINIHOG_MB_PER_MIN));
                 if (bloated) {
@@ -8485,6 +8714,9 @@ public class MainActivity extends Activity {
         }
 
         FFmpegKitConfig.enableStatisticsCallback(null);
+        if (winningEncodeMs > 0L && outEncodeMs != null && outEncodeMs.length > 0) {
+            outEncodeMs[0] = winningEncodeMs;
+        }
 
         if (isPaused || isStopRequested) {
             tempMp4.delete();
@@ -8498,7 +8730,7 @@ public class MainActivity extends Activity {
 
         // Safety check: verify converted video duration, strict non-hog threshold, AND sampled SSIM quality before accepting output
         if (ok && !bloated && totalDurationMs > 0) {
-            VideoProbeInfo outProbe = probeVideo(tempMp4, tempMp4.length());
+            VideoProbeInfo outProbe = (m3CachedProbe != null) ? m3CachedProbe : probeVideo(tempMp4, tempMp4.length());
             long outDurMs = outProbe != null ? outProbe.durationMs : 0L;
             long maxLossMs = Math.max(2000L, Math.round(totalDurationMs * 0.02));
             if (outDurMs <= 0 || (totalDurationMs - outDurMs) > maxLossMs) {

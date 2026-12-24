@@ -82,7 +82,7 @@ Share 1 or more photos, videos, or `.ts` files to **Super Compressor** for a 1-t
 
 ### Android (Sequential — One Task at a Time)
 1. **Instant Remux (`-c:v copy`):** Non-MP4 videos already under `15 MB/min` copy straight into `.mp4` in seconds.
-2. **Primary Engine — AndroidX Media3 Transformer (`1.4.1`):** Zero-copy hardware decode → GPU resize (skipped if already small enough) → hardware encode. Keeps CPU cool and avoids copying thousands of frames through RAM.
+2. **Primary Engine — AndroidX Media3 Transformer (`1.11.1`):** Zero-copy hardware decode → GPU resize (skipped if already small enough) → hardware encode. Keeps CPU cool and avoids copying thousands of frames through RAM.
 3. **Fallback Engine — FFmpegKit (`8.1.9`):**
    - **Pass 1:** `-hwaccel mediacodec` (hardware decode + hardware encode), skips `-vf scale` when already `<= maxRes`, uses `fast_bilinear` when shrinking.
    - **Pass 1b:** CPU software decode with hardware encode if hardware decode rejects the file.
@@ -140,9 +140,9 @@ Share 1 or more photos, videos, or `.ts` files to **Super Compressor** for a 1-t
 
 ## 10. In-App Changelog Popup & Auto-Updates
 
-- Android automatically tracks `last_seen_version_code` and `last_seen_version_name`.
-- Whenever you install a newer release, a **What's New** popup appears automatically showing **`Previous Version → New Version`** and the written changelog, with buttons for **Add to Obtainium** and **GitHub**.
-- Dependencies (`dev.ffmpegkit-maintained:*` and `androidx.media3:1.4.x`) are auto-updated via GitHub **Dependabot** + auto-merge (`>= 1.5.0` held for `compileSdk 34` compatibility).
+- Android automatically tracks `last_seen_version_code`, `last_seen_version_name`, and `last_seen_changelog_rev`.
+- Whenever you install a newer release, a **What's New** popup appears automatically showing **`Previous Version → New Version`** and all missed updates across skipped versions, with a **"Don't show automatically after updates"** checkbox (also available under **Settings → About** alongside a **What's New / Changelog** button), plus **Add to Obtainium** and **GitHub** buttons.
+- Dependencies (`dev.ffmpegkit-maintained:*` and `androidx.media3:*`) are auto-updated via GitHub **Dependabot** + auto-merge (`semver-major` jumps stay blocked; every PR test-builds on GitHub before merging to publish a new Obtainium release).
 
 ---
 
