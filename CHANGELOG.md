@@ -1,0 +1,30 @@
+# Changelog
+
+All notable changes to **Super Compressor** (Android & Windows) are documented here. Android release tags use `Android APK v1.0.x` (**Latest** for Obtainium) and Windows releases use `windows-v1.0.x`.
+
+## Unreleased / Latest Build (Media3 + Pre-Flight Speed Update)
+
+### Android
+- **Added Media3 Transformer (`1.4.1`)** as the primary zero-copy hardware video engine (one task at a time, GPU resize only when needed, Pause/Stop polling, automatic metadata tag splice).
+- **Added automatic FFmpeg fallback** with Option 1 speedups: `-hwaccel mediacodec` hardware decode first, skip CPU scaling when already within target resolution, `fast_bilinear` scaling when shrinking, plus CPU decode / CBR / backup codec / software `mpeg4` fallbacks.
+- **Added live engine & speed readout** during every encode (`Media3 GPU • 2.4x`, `FFmpeg HW HEVC • 1.9x`, `FFmpeg CPU dec`, `FFmpeg SW mpeg4`) plus error-log reason when Media3 falls back.
+- **Added instant container remux (`-c:v copy`)** for non-MP4 videos already under `15.0 MB/min`.
+- **Added 3× 2s stratified-random pre-flight check** (`>= 45s` videos) to pick the winning resolution/bitrate/codec before encoding once; mandatory post-encode checks always run afterward.
+- **Added What's New changelog popup** showing `Previous Version → New Version` on update, plus **Add to Obtainium** and **GitHub** buttons.
+- **Added Dependabot auto-update** for `androidx.media3:1.4.x` (pinned `< 1.5.0` for `compileSdk 34`).
+
+### Windows (`windows/SuperCompressor.bat`)
+- **Added instant container remux (`-c:v copy`)** for non-MP4 videos already under `15.0 MB/min`.
+- **Added zero-copy GPU pipeline (`scale_cuda` / `scale_qsv`)** with automatic fallback to `-hwaccel auto` + fast CPU `fast_bilinear` scaling and then software decode.
+- **Added skip-scaling** when source video already fits the target resolution.
+- **Improved 3× 2s pre-flight check** to keep the fast GPU encoder first (including trying NVIDIA `p2` when `p1` SSIM is low) before ever dropping to CPU.
+
+### Docs & Repository
+- Rewrote `README.md` with single-line pitch, vector hero banner (`docs/hero-banner.svg`), large Obtainium & GitHub badges, 1-line install, 3-line first run, and GitHub search topics.
+- Added dedicated `MANUAL.md`, `CHANGELOG.md`, and `PROMOTION_TEMPLATES.md`.
+
+## Previous Milestones
+- **Quality & Strict Size Guards:** Enforced `< 15.0 MB/min` video limit (`14.0 MB/min` safe target), `< 0.5 MB/MP` image limit, audio bitrate budget (`AAC 128k` when unknown or `> 192 kbps`), smart downscaling, and sampled SSIM (`0.85` target / `0.80` fallback floor).
+- **Skip Already-Converted & Good Files:** Disk + history + metadata tag checks (including SAF videos), avoiding duplicate probes and re-compressing previously bloated outputs.
+- **UI & Recycle Bin Polish:** Fixed ETA retry spikes, updated Pause (blue) / Stop (dark slate) / Resume (green) colors, and stripped `bin_` / `.trashed-` prefixes when sharing from Recycle Bin.
+- **Core App:** Adaptive icons, Share Sheet trampoline, foreground compression service with wake lock, preserved timestamps/metadata, multi-folder browser, presets, and JSON backup/restore.

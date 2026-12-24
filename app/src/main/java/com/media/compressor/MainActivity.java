@@ -13,6 +13,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.ColorStateList;
@@ -118,6 +119,11 @@ public class MainActivity extends Activity {
     private static final String CHANNEL_ID = "CompressorChannel";
 
     private static final String PREFS_NAME = "super_compressor_prefs";
+    private static final String REPO_URL = "https://github.com/sherifkhalifa/Media-Compressor";
+    private static final String REPO_RELEASES_URL = "https://github.com/sherifkhalifa/Media-Compressor/releases/latest";
+    private static final String OBTAINIUM_ADD_URL = "obtainium://add/" + REPO_URL;
+    private static final String KEY_LAST_SEEN_VERSION_CODE = "last_seen_version_code";
+    private static final String KEY_LAST_SEEN_VERSION_NAME = "last_seen_version_name";
     private static final String KEY_DEFAULT_PRESET = "default_preset_json";
     private static final String KEY_CUSTOM_PRESETS = "custom_presets_json";
     private static final String KEY_CUSTOM_SAVE_PATH = "custom_save_path";
@@ -611,6 +617,7 @@ public class MainActivity extends Activity {
         }
 
         buildLauncherMenu();
+        checkAndShowChangelogPopup();
     }
 
     @Override
@@ -988,6 +995,32 @@ public class MainActivity extends Activity {
         settingsBtn.setOnClickListener(v -> showSettingsScreen());
         root.addView(settingsBtn, createButtonLayoutParams());
 
+        Button changelogBtn = createStyledButton("What's New / Changelog", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
+        changelogBtn.setOnClickListener(v -> showChangelogDialogManual());
+        root.addView(changelogBtn, createButtonLayoutParams());
+
+        LinearLayout linksRow = new LinearLayout(this);
+        linksRow.setOrientation(LinearLayout.HORIZONTAL);
+        linksRow.setWeightSum(2f);
+        LinearLayout.LayoutParams linksRowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        linksRowLp.topMargin = dp(4);
+        linksRowLp.bottomMargin = dp(4);
+
+        Button obtainiumBtn = createStyledButton("Add to Obtainium", Color.parseColor("#6A1B9A"), Color.parseColor("#4A148C"), Color.WHITE);
+        LinearLayout.LayoutParams obtLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        obtLp.rightMargin = dp(4);
+        obtainiumBtn.setOnClickListener(v -> openExternalUrl(OBTAINIUM_ADD_URL, REPO_RELEASES_URL, "Obtainium not found — opening GitHub Releases."));
+        linksRow.addView(obtainiumBtn, obtLp);
+
+        Button githubBtn = createStyledButton("GitHub Releases", Color.parseColor("#181717"), Color.parseColor("#333333"), Color.WHITE);
+        LinearLayout.LayoutParams ghLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        ghLp.leftMargin = dp(4);
+        githubBtn.setOnClickListener(v -> openExternalUrl(REPO_RELEASES_URL, REPO_URL, "Could not open browser."));
+        linksRow.addView(githubBtn, ghLp);
+
+        root.addView(linksRow, linksRowLp);
+
         statusText = new TextView(this);
         statusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         statusText.setGravity(Gravity.CENTER);
@@ -999,6 +1032,130 @@ public class MainActivity extends Activity {
 
         scroll.addView(root);
         setContentView(scroll);
+    }
+
+    private long getAppVersionCode() {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (Build.VERSION.SDK_INT >= 28) {
+                return info.getLongVersionCode();
+            }
+            return info.versionCode;
+        } catch (Exception ignored) {
+            return 1L;
+        }
+    }
+
+    private String getAppVersionName() {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (info.versionName != null && !info.versionName.isEmpty()) {
+                return info.versionName;
+            }
+        } catch (Exception ignored) {
+        }
+        return "1.0";
+    }
+
+    private void checkAndShowChangelogPopup() {
+        SharedPreferences prefs = prefs();
+        long currCode = getAppVersionCode();
+        String currName = getAppVersionName();
+        long prevCode = prefs.getLong(KEY_LAST_SEEN_VERSION_CODE, -1L);
+        String prevName = prefs.getString(KEY_LAST_SEEN_VERSION_NAME, "");
+        prefs.edit()
+                .putLong(KEY_LAST_SEEN_VERSION_CODE, currCode)
+                .putString(KEY_LAST_SEEN_VERSION_NAME, currName)
+                .apply();
+        if (prevCode > 0L && currCode > prevCode) {
+            showChangelogDialog(prevName, prevCode, currName, currCode, true);
+        }
+    }
+
+    private void showChangelogDialogManual() {
+        SharedPreferences prefs = prefs();
+        long currCode = getAppVersionCode();
+        String currName = getAppVersionName();
+        long prevCode = prefs.getLong(KEY_LAST_SEEN_VERSION_CODE, -1L);
+        String prevName = prefs.getString(KEY_LAST_SEEN_VERSION_NAME, "");
+        showChangelogDialog(prevName, prevCode, currName, currCode, false);
+    }
+
+    private void showChangelogDialog(String prevName, long prevCode, String currName, long currCode, boolean isUpgrade) {
+        if (isFinishing() || isDestroyed()) return;
+        String header;
+        if (isUpgrade && prevCode > 0L) {
+            String pLabel = (prevName != null && !prevName.isEmpty()) ? ("v" + prevName) : ("build " + prevCode);
+            header = "Updated: " + pLabel + "  ->  v" + currName + " (build " + currCode + ")";
+        } else {
+            header = "Installed Version: v" + currName + " (build " + currCode + ")";
+        }
+        String notes =
+                "• Media3 Transformer GPU engine (zero-copy hardware decode, resize & encode) with automatic FFmpeg fallback.\n"
+                + "• FFmpeg fallback upgraded: tries hardware decode first (-hwaccel mediacodec), skips unneeded scaling, uses fast_bilinear, then retries CPU decode.\n"
+                + "• Live engine & speed readout while running (e.g., Media3 GPU • 2.4x, FFmpeg HW • 1.9x) plus Media3 fallback reason in error logs.\n"
+                + "• Instant container remux (-c:v copy) for non-MP4 videos already under 15 MB/min.\n"
+                + "• 3x 2s random clip pre-flight check (>= 45s videos) before encoding once; mandatory post-encode duration, < 15 MB/min, and SSIM (0.85 target / 0.80 floor) checks always run.\n"
+                + "• Windows script updated with CUDA/QSV GPU zero-copy scaling, instant remux, and smart GPU-first pre-check.\n"
+                + "• Dependabot auto-updates FFmpegKit and Media3 1.4.x releases.\n"
+                + "• Updated README.md, MANUAL.md, CHANGELOG.md, and Obtainium / GitHub buttons.";
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(20), dp(14), dp(20), dp(10));
+
+        TextView verTv = new TextView(this);
+        verTv.setText(header);
+        verTv.setTypeface(null, Typeface.BOLD);
+        verTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        verTv.setTextColor(Color.parseColor("#1565C0"));
+        verTv.setPadding(0, 0, 0, dp(10));
+        body.addView(verTv);
+
+        TextView notesTv = new TextView(this);
+        notesTv.setText(notes);
+        notesTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        notesTv.setLineSpacing(dp(2), 1.15f);
+        notesTv.setPadding(0, 0, 0, dp(14));
+        body.addView(notesTv);
+
+        Button obtBtn = createStyledButton("Add to Obtainium", Color.parseColor("#6A1B9A"), Color.parseColor("#4A148C"), Color.WHITE);
+        obtBtn.setOnClickListener(v -> openExternalUrl(OBTAINIUM_ADD_URL, REPO_RELEASES_URL, "Obtainium not found — opening GitHub Releases."));
+        body.addView(obtBtn, createButtonLayoutParams());
+
+        Button ghBtn = createStyledButton("Open GitHub Releases", Color.parseColor("#181717"), Color.parseColor("#333333"), Color.WHITE);
+        ghBtn.setOnClickListener(v -> openExternalUrl(REPO_RELEASES_URL, REPO_URL, "Could not open browser."));
+        body.addView(ghBtn, createButtonLayoutParams());
+
+        scroll.addView(body);
+
+        new AlertDialog.Builder(this)
+                .setTitle(isUpgrade ? "What's New in Super Compressor" : "Changelog & Updates")
+                .setView(scroll)
+                .setPositiveButton("Got it", null)
+                .show();
+    }
+
+    private void openExternalUrl(String primaryUrl, String fallbackUrl, String fallbackToast) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(primaryUrl));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Exception ignored) {
+            if (fallbackUrl != null && !fallbackUrl.isEmpty() && !fallbackUrl.equals(primaryUrl)) {
+                try {
+                    Toast.makeText(this, fallbackToast, Toast.LENGTH_SHORT).show();
+                    Intent fb = new Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl));
+                    fb.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(fb);
+                } catch (Exception ignored2) {
+                    Toast.makeText(this, "Could not open link.", Toast.LENGTH_SHORT).show();
+                }
+            } else {
+                Toast.makeText(this, fallbackToast, Toast.LENGTH_SHORT).show();
+            }
+        }
     }
 
     private void updateMainConfigSummary() {

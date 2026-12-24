@@ -1,47 +1,71 @@
-# Super Compressor
+**Super Compressor shrinks videos and photos offline on Android and Windows for anyone tired of bloated phone storage — faster and safer than basic converters with a 3-clip pre-check, zero-copy GPU encoding, strict `< 15 MB/min` size guard, and SSIM quality protection.**
 
-Lightweight media compressor for **Android** and **Windows** using FFmpeg.
+![Super Compressor Preview](docs/hero-banner.svg)
 
-## Features
+<p align="center">
+  <a href="obtainium://add/https://github.com/sherifkhalifa/Media-Compressor">
+    <img src="https://img.shields.io/badge/ADD_TO-OBTAINIUM-6A1B9A?style=for-the-badge&logo=android&logoColor=white" alt="Add to Obtainium" height="52" />
+  </a>
+  &nbsp;&nbsp;
+  <a href="https://github.com/sherifkhalifa/Media-Compressor/releases/latest">
+    <img src="https://img.shields.io/badge/DOWNLOAD_ON-GITHUB-181717?style=for-the-badge&logo=github&logoColor=white" alt="Download on GitHub" height="52" />
+  </a>
+</p>
 
-- **All Media & `.ts` Support:** Compresses videos (`.ts`, `.m2ts`, `.mts`, `.mp4`, `.mkv`, `.mov`, `.avi`, `.webm`, `.m4v`, `.flv`, `.3gp`, `.wmv`, `.rmvb`) and photos (`.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, `.heic`, `.heif`, `.tif`, `.tiff`).
-- **HEVC Video + Don't-Grow-Bigger Guard:** Encodes videos using hardware HEVC acceleration (Android `hevc_mediacodec`, Windows `hevc_nvenc` / `hevc_amf` / `hevc_qsv` / `libx265`) and prevents saving outputs larger than the original file.
-- **High-Efficiency WebP Photos:** Compresses images with `libwebp` (`-q:v 84 -compression_level 6`) and renames outputs to `<originalName>_webp.jpg`.
-- **Organized & Collision-Safe:** Preserves `<ParentFolder>` structure inside the output folder and auto-renames duplicates (`_1`, `_2`, ...) instead of overwriting.
-
----
-
-## Android App
-
-### Releases & Obtainium Updates
-- Signed `arm64-v8a` release APKs (`app-arm64-v8a-release.apk`) are published automatically under **Releases** (`Android APK v1.0.x`).
-- Windows script releases use a separate tag (`windows-v1.0.x`) with **Latest** reserved strictly for Android APK releases so **Obtainium** updates cleanly without version conflicts.
-
-### Usage
-- **Share Sheet:** Share 1 or more photos, videos, or `.ts` files to **Super Compressor** for a 1-tap **Compress** confirmation (with options to **Change Preset**, **Change Save**, or enable **Auto-start on Share**).
-- **Launcher Menu:** Open **Super Compressor** directly to:
-  - **Pick Files (Multi-Select)**
-  - **Pick Folder(s) (Multi-Select)** (in-app folder browser with checkboxes; scans subfolders recursively while skipping output folders)
-  - **Pick 1 Folder (System Picker)** (native Android folder picker)
-  - **Open Save Folder**
-  - **Presets (Basic / Advanced)** — switch between HEVC / H.264, bitrates, resolution caps, audio options, and image formats (`_webp.jpg`, `.webp`, `.jpg`, `.png`), plus Save Preset, Save as Default, and Reset to Default
-  - **Change Save Location** — defaults to `/storage/emulated/0/DCIM/Compressed/` (internal storage writes directly at full speed; external SD/SAF folders are slower due to cache copying)
-  - **Compression History** — view saved MB/% per batch and tap to open the output folder
-  - **Backup / Restore Settings** — export/import all presets and preferences as JSON
+<p align="center">
+  <a href="MANUAL.md"><strong>Full Manual &amp; Index</strong></a> &nbsp;•&nbsp;
+  <a href="CHANGELOG.md"><strong>Changelog</strong></a> &nbsp;•&nbsp;
+  <a href="PROMOTION_TEMPLATES.md"><strong>Post Templates</strong></a> &nbsp;•&nbsp;
+  <a href="https://github.com/sherifkhalifa/Media-Compressor/releases"><strong>All Releases</strong></a>
+</p>
 
 ---
 
-## Windows Script (`windows/SuperCompressor.bat`)
+## One-Line Install
 
-### FFmpeg Setup
-1. **SuperCompressor.bat** uses `ffmpeg` from your default Windows `PATH` automatically.
-2. If `ffmpeg` is not in `PATH`, it reads `SuperCompressor.ini` next to the `.bat` file, or prompts you for the path and saves it to `SuperCompressor.ini`.
-3. Download FFmpeg here if needed:
-   - **URL:** https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases
-   - Download the **latest release version** (not `master`)
-   - Pick the **smallest** Windows zip build
-   - Extract and copy the `.exe` and `.dll` files (or add their folder to your Windows `PATH`)
+- **Android (Obtainium / APK):** Tap **ADD TO OBTAINIUM** above, or install `app-arm64-v8a-release.apk` from [GitHub Releases](https://github.com/sherifkhalifa/Media-Compressor/releases/latest).
+- **Windows:** Download `SuperCompressor.bat` from the latest Windows release (`windows-v1.0.x`) and make sure `ffmpeg` is in `PATH` (or let the script save its path in `SuperCompressor.ini`).
 
-### Usage
-- Drag and drop files or folders onto `windows/SuperCompressor.bat`, or add a shortcut to `shell:sendto` to compress via right-click **Send to**.
-- Outputs are saved into `compressed-bat\<ParentFolder>\` and opened automatically in File Explorer when finished.
+## First Run (3 Lines)
+
+1. **Android:** Open **Super Compressor**, tap **Pick Files** or **Pick Folder(s)** (or share directly from Gallery).
+2. Leave **Check before convert** ON to skip already-small files and instant-remux non-MP4 clips under `15 MB/min`.
+3. Tap **Start** — watch live engine & speed (`Media3 GPU • 2.6x`), with outputs saved safely in `DCIM/Compressed/`.
+
+*(Windows: drag & drop files or folders onto `SuperCompressor.bat` — outputs go to `compressed-bat\` and open automatically when done.)*
+
+---
+
+## What Makes It Better
+
+- **Smart 3× 2s Pre-Flight Check (Android & Windows):** On videos `>= 45s`, tests 3 stratified random 2-second clips *before* the full encode to pick the winning resolution, bitrate, and encoder — avoiding slow full-length re-encodes.
+- **Zero-Copy Hardware Speed:** Android uses **Media3 Transformer** (zero-copy GPU pipeline) with automatic fallback to **FFmpeg** (`-hwaccel mediacodec` → CPU decode → software fallback); Windows uses **`scale_cuda` / `scale_qsv`** zero-copy GPU scaling with automatic fallback.
+- **Instant Container Remux:** Non-MP4 videos (`.mkv`, `.mov`, `.ts`, `.avi`, `.m4v`, `.webm`, etc.) already under `15 MB/min` are copied into `.mp4` in seconds with zero quality loss.
+- **Strict Quality & Size Guards:** Always verifies duration (never truncates), `< 15.0 MB/min` for videos, `< 0.5 MB/MP` for photos, smaller-than-original output, and sampled **SSIM** (`0.85` target / `0.80` fallback floor).
+- **Safe & Private:** 100% offline, zero ads, zero telemetry, preserves dates/tags, supports a **30-day Recycle Bin**, **Pause/Resume/Stop**, and **What's New** in-app changelog popup on updates.
+
+---
+
+## Documentation Index
+
+| Document | Contents |
+|---|---|
+| [MANUAL.md](MANUAL.md) | Complete index and user manual for Android & Windows, engines, limits, Recycle Bin, Share Sheet, troubleshooting, and FAQ |
+| [CHANGELOG.md](CHANGELOG.md) | Numbered version history (`v1.0.x`) mirrored inside the app's **What's New** popup |
+| [PROMOTION_TEMPLATES.md](PROMOTION_TEMPLATES.md) | Ready-to-post templates for **r/androidapps**, **XDA**, **F-Droid**, and **Product Hunt** |
+
+---
+
+## GitHub Search Topics (Recommended)
+
+Add these in **GitHub Repo → Settings / About → Topics** so users find the project easily in search:
+
+`android` `ffmpeg` `media3` `video-compressor` `image-compressor` `hevc` `webp` `batch-processing` `windows` `obtainium` `offline` `privacy-first`
+
+---
+
+## Repository Hygiene
+
+- Only source code, documentation, and vector branding (`docs/hero-banner.svg`) are stored in this repository.
+- Personal screenshots and chat attachments are **never** uploaded or committed here.
+- Signed Android releases use `Android APK v1.0.x` (**Latest**, reserved for Obtainium); Windows releases use `windows-v1.0.x`.
