@@ -149,9 +149,11 @@ final class Media3VideoEngine {
                 ? MimeTypes.VIDEO_H264
                 : MimeTypes.VIDEO_H265;
         final int safeBitrate = (int) Math.max(350_000L, Math.min(Integer.MAX_VALUE, bitrateBps));
-        final int bitrateMode = useCbr
-                ? MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-                : MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR;
+        // Give hardware encoders safe headroom below the strict 15.0 MB/min cap so short/high-motion clips don't overshoot.
+        final int cbrBitrate = safeBitrate > 1_200_000
+                ? (int) Math.max(350_000L, Math.round(safeBitrate * 0.90))
+                : safeBitrate;
+        final int vbrBitrate = (int) Math.max(350_000L, Math.round(safeBitrate * 0.80));
 
         // Compute display dimensions accounting for rotation metadata so portrait videos scale accurately.
         int dispW = srcWidth;
@@ -174,15 +176,16 @@ final class Media3VideoEngine {
             }
         }
 
-        // Attempt 1: sanitized format (clears mismatched codecs string like avc1.* on video/hevc & rounds odd FPS).
+        // Attempt 1: CBR mode with sanitized format (keeps hardware encoders tightly under 15 MB/min).
         Result firstRes = runSingleAttempt(
-                appCtx, inputUri, outputFile, videoMime, safeBitrate, bitrateMode,
+                appCtx, inputUri, outputFile, videoMime, cbrBitrate,
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
                 true, false, forceAac, videoEffects, progressListener, cancelCheck);
         if (firstRes.ok || firstRes.cancelled) {
             return firstRes;
         }
 
-        // Attempt 2: let encoder pick its native bitrate mode and normalize mixed color tags to standard SDR BT.709.
+        // Attempt 2: VBR at tighter 0.80x bitrate + SDR BT.709 color normalization (if chipset rejects CBR or source tags).
         if (cancelCheck != null && cancelCheck.isCancelled()) {
             if (outputFile.exists()) outputFile.delete();
             return new Result(false, true, "Cancelled");
@@ -191,14 +194,32 @@ final class Media3VideoEngine {
             outputFile.delete();
         }
         Result secondRes = runSingleAttempt(
-                appCtx, inputUri, outputFile, videoMime, safeBitrate, bitrateMode,
-                false, true, forceAac, videoEffects, progressListener, cancelCheck);
+                appCtx, inputUri, outputFile, videoMime, vbrBitrate,
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                true, true, forceAac, videoEffects, progressListener, cancelCheck);
         if (secondRes.ok || secondRes.cancelled) {
             return secondRes;
         }
+
+        // Attempt 3: let encoder pick its native bitrate mode at tighter 0.75x bitrate + SDR BT.709.
+        if (cancelCheck != null && cancelCheck.isCancelled()) {
+            if (outputFile.exists()) outputFile.delete();
+            return new Result(false, true, "Cancelled");
+        }
+        if (outputFile.exists()) {
+            outputFile.delete();
+        }
+        final int nativeBitrate = (int) Math.max(350_000L, Math.round(safeBitrate * 0.75));
+        Result thirdRes = runSingleAttempt(
+                appCtx, inputUri, outputFile, videoMime, nativeBitrate,
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                false, true, forceAac, videoEffects, progressListener, cancelCheck);
+        if (thirdRes.ok || thirdRes.cancelled) {
+            return thirdRes;
+        }
         String combined = firstRes.error;
-        if (secondRes.error != null && !secondRes.error.isEmpty() && !secondRes.error.equals(firstRes.error)) {
-            combined = "1) " + firstRes.error + " | 2) " + secondRes.error;
+        if (thirdRes.error != null && !thirdRes.error.isEmpty() && !thirdRes.error.equals(firstRes.error)) {
+            combined = "1) " + firstRes.error + " | 3) " + thirdRes.error;
         }
         return new Result(false, false, combined);
     }
@@ -207,10 +228,12 @@ final class Media3VideoEngine {
     private static final class SanitizingEncoderFactory implements Codec.EncoderFactory {
         private final Codec.EncoderFactory delegate;
         private final boolean normalizeSdrColor;
+        private final int targetBitrateBps;
 
-        SanitizingEncoderFactory(Codec.EncoderFactory delegate, boolean normalizeSdrColor) {
+        SanitizingEncoderFactory(Codec.EncoderFactory delegate, boolean normalizeSdrColor, int targetBitrateBps) {
             this.delegate = delegate;
             this.normalizeSdrColor = normalizeSdrColor;
+            this.targetBitrateBps = targetBitrateBps;
         }
 
         @Override
@@ -222,6 +245,12 @@ final class Media3VideoEngine {
         public Codec createForVideoEncoding(Format format, LogSessionId logSessionId) throws ExportException {
             Format.Builder fb = format.buildUpon();
             boolean changed = false;
+
+            // Ensure target average bitrate is explicitly applied on chipsets that otherwise retain source bitrate.
+            if (targetBitrateBps > 0 && format.averageBitrate != targetBitrateBps) {
+                fb.setAverageBitrate(targetBitrateBps);
+                changed = true;
+            }
 
             // Prevent mismatched source codec string (e.g. avc1.640028) from being sent to a video/hevc encoder.
             if (format.codecs != null && !format.codecs.isEmpty()) {
@@ -383,7 +412,7 @@ final class Media3VideoEngine {
                         .setEnableFallback(true)
                         .build();
 
-                Codec.EncoderFactory encoderFactory = new SanitizingEncoderFactory(baseEncoderFactory, normalizeSdrColor);
+                Codec.EncoderFactory encoderFactory = new SanitizingEncoderFactory(baseEncoderFactory, normalizeSdrColor, safeBitrate);
 
                 Transformer.Builder tb = new Transformer.Builder(appCtx)
                         .setEncoderFactory(encoderFactory)

@@ -8355,6 +8355,9 @@ public class MainActivity extends Activity {
                     }
                 } else {
                     m3BloatedRetry = m3Bloated;
+                    long m3ReqKbps = targetBitrate / 1000L;
+                    double m3BySize = m3DurMs > 0 ? (tempMp4.length() / 1048576.0) / ((m3DurMs / 1000.0) / 60.0) : 0.0;
+                    double m3ByHdr = (m3Probe != null && m3Probe.streamBitrateBps > 0) ? ((m3Probe.streamBitrateBps * 60.0 / 8.0) / 1048576.0) : 0.0;
                     if (m3Bloated) {
                         lastBadBytes = tempMp4.length();
                         lastBadMbPerMin = m3MbPerMin;
@@ -8375,7 +8378,8 @@ public class MainActivity extends Activity {
                     }
                     String m3Reason = m3Trunc
                             ? "Media3 → FFmpeg: output was truncated (missing frames/duration)"
-                            : String.format(Locale.US, "Media3 → FFmpeg: output was %.1f MB/min (too large) — retrying tighter cap", m3MbPerMin);
+                            : String.format(Locale.US, "Media3 → FFmpeg: %.1f MB/min (file %.2f MB, size %.1f / hdr %.1f, req %dk) — retrying tighter cap",
+                                    m3MbPerMin, tempMp4.length() / 1048576.0, m3BySize, m3ByHdr, m3ReqKbps);
                     appendErrorLog(logDir, origName, m3Reason);
                     if (outNotice != null && outNotice.length > 0) {
                         outNotice[0] = m3Reason;
