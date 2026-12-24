@@ -201,6 +201,9 @@ public class MainActivity extends Activity {
     private static final int BTN_SLATE_PRESSED = 0xFF263238;
     private static final int BTN_WARNING_ORANGE = 0xFFE65100;
     private static final int BTN_WARNING_ORANGE_PRESSED = 0xFFBF360C;
+    private static final int BTN_PAUSE_YELLOW = 0xFFFBC02D;
+    private static final int BTN_PAUSE_YELLOW_PRESSED = 0xFFF9A825;
+    private static final int BTN_PAUSE_YELLOW_TEXT = 0xFF1E293B;
     private static final int BTN_DANGER_RED = 0xFFC62828;
     private static final int BTN_DANGER_RED_PRESSED = 0xFF8E0000;
     private static final int BTN_CARD_BG = 0xFFE8F0FE;
@@ -364,6 +367,11 @@ public class MainActivity extends Activity {
         String newPath;
         long newSize;
         boolean movedToOriginal;
+        String method;
+        long elapsedMs;
+        long durationMs;
+        double speedX;
+        String fallbackNote;
 
         JSONObject toJson() {
             JSONObject obj = new JSONObject();
@@ -378,6 +386,11 @@ public class MainActivity extends Activity {
                 obj.put("newPath", newPath != null ? newPath : "");
                 obj.put("newSize", newSize);
                 obj.put("movedToOriginal", movedToOriginal);
+                if (method != null && !method.isEmpty()) obj.put("method", method);
+                if (elapsedMs > 0L) obj.put("elapsedMs", elapsedMs);
+                if (durationMs > 0L) obj.put("durationMs", durationMs);
+                if (speedX > 0.0) obj.put("speedX", speedX);
+                if (fallbackNote != null && !fallbackNote.isEmpty()) obj.put("fallbackNote", fallbackNote);
             } catch (Exception ignored) {
             }
             return obj;
@@ -396,6 +409,11 @@ public class MainActivity extends Activity {
             r.newPath = obj.optString("newPath", "");
             r.newSize = obj.optLong("newSize", 0);
             r.movedToOriginal = obj.optBoolean("movedToOriginal", false);
+            r.method = obj.optString("method", "");
+            r.elapsedMs = obj.optLong("elapsedMs", 0L);
+            r.durationMs = obj.optLong("durationMs", 0L);
+            r.speedX = obj.optDouble("speedX", 0.0);
+            r.fallbackNote = obj.optString("fallbackNote", "");
             return r;
         }
     }
@@ -447,6 +465,10 @@ public class MainActivity extends Activity {
 
     private interface ProgressCallback {
         void onUpdate(double fileFraction, String stage, boolean fileIndeterminate);
+    }
+
+    private interface NoticeCallback {
+        void onNotice(String message);
     }
 
     private static class IndexedFolder {
@@ -528,6 +550,7 @@ public class MainActivity extends Activity {
     private TextView progressFileInfoView;
     private TextView progressFileEtaView;
     private TextView progressFileStageView;
+    private TextView progressFileNoticeView;
     private TextView progressTotalLabelView;
     private TextView progressEtaView;
     private TextView progressQueueView;
@@ -564,6 +587,7 @@ public class MainActivity extends Activity {
     private static volatile String activeFileInfo = "";
     private static volatile String activeFileEta = "";
     private static volatile String activeFileStage = "Starting...";
+    private static volatile String activeFileNotice = "";
     private static volatile int activeFilePermille = 0;
     private static volatile boolean activeFileIndet = false;
     private static volatile int activeTotalPermille = 0;
@@ -1091,14 +1115,16 @@ public class MainActivity extends Activity {
             header = "Installed Version: v" + currName + " (build " + currCode + ")";
         }
         String notes =
-                "• Media3 Transformer GPU engine (zero-copy hardware decode, resize & encode) with automatic FFmpeg fallback.\n"
+                "• Media3 fallback/error reasons now stay visible continuously on screen during conversion and appear in the final summary.\n"
+                + "• Enhanced post-conversion summary showing method used, total time, speed in x, old → new file size, saved space, and per-file details.\n"
+                + "• Pause button is now yellow (Resume stays green) and Stop button is now red for instant visual clarity.\n"
+                + "• Media3 Transformer GPU engine (zero-copy hardware decode, resize & encode) with automatic FFmpeg fallback.\n"
                 + "• FFmpeg fallback upgraded: tries hardware decode first (-hwaccel mediacodec), skips unneeded scaling, uses fast_bilinear, then retries CPU decode.\n"
                 + "• Live engine & speed readout while running (e.g., Media3 GPU • 2.4x, FFmpeg HW • 1.9x) plus Media3 fallback reason in error logs.\n"
                 + "• Instant container remux (-c:v copy) for non-MP4 videos already under 15 MB/min.\n"
                 + "• 3x 2s random clip pre-flight check (>= 45s videos) before encoding once; mandatory post-encode duration, < 15 MB/min, and SSIM (0.85 target / 0.80 floor) checks always run.\n"
                 + "• Windows script updated with CUDA/QSV GPU zero-copy scaling, instant remux, and smart GPU-first pre-check.\n"
-                + "• Dependabot auto-updates FFmpegKit and Media3 1.4.x releases.\n"
-                + "• Updated README.md, MANUAL.md, CHANGELOG.md, and Obtainium / GitHub buttons.";
+                + "• Dependabot auto-updates FFmpegKit and Media3 1.4.x releases.";
 
         ScrollView scroll = new ScrollView(this);
         LinearLayout body = new LinearLayout(this);
@@ -3822,6 +3848,10 @@ public class MainActivity extends Activity {
         if (progressFileStageView != null) {
             progressFileStageView.setText(activeFileStage);
         }
+        if (progressFileNoticeView != null) {
+            progressFileNoticeView.setText(activeFileNotice);
+            progressFileNoticeView.setVisibility(activeFileNotice.isEmpty() ? View.GONE : View.VISIBLE);
+        }
         if (progressFileBar != null) {
             progressFileBar.setIndeterminate(activeFileIndet);
             if (!activeFileIndet) {
@@ -3861,12 +3891,12 @@ public class MainActivity extends Activity {
                 progressPauseBtn.setBackground(st);
             } else {
                 progressPauseBtn.setText("Pause");
-                progressPauseBtn.setTextColor(Color.WHITE);
+                progressPauseBtn.setTextColor(BTN_PAUSE_YELLOW_TEXT);
                 GradientDrawable bg = new GradientDrawable();
-                bg.setColor(BTN_PRIMARY_BLUE);
+                bg.setColor(BTN_PAUSE_YELLOW);
                 bg.setCornerRadius(dp(12));
                 GradientDrawable pr = new GradientDrawable();
-                pr.setColor(BTN_PRIMARY_BLUE_PRESSED);
+                pr.setColor(BTN_PAUSE_YELLOW_PRESSED);
                 pr.setCornerRadius(dp(12));
                 StateListDrawable st = new StateListDrawable();
                 st.addState(new int[]{android.R.attr.state_pressed}, pr);
@@ -3877,6 +3907,17 @@ public class MainActivity extends Activity {
         if (progressStopBtn != null) {
             progressStopBtn.setEnabled(!isStopRequested);
             progressStopBtn.setText(isStopRequested ? "Stopping..." : "Stop");
+            progressStopBtn.setTextColor(Color.WHITE);
+            GradientDrawable sBg = new GradientDrawable();
+            sBg.setColor(BTN_DANGER_RED);
+            sBg.setCornerRadius(dp(12));
+            GradientDrawable sPr = new GradientDrawable();
+            sPr.setColor(BTN_DANGER_RED_PRESSED);
+            sPr.setCornerRadius(dp(12));
+            StateListDrawable sSt = new StateListDrawable();
+            sSt.addState(new int[]{android.R.attr.state_pressed}, sPr);
+            sSt.addState(new int[]{}, sBg);
+            progressStopBtn.setBackground(sSt);
         }
     }
 
@@ -4792,6 +4833,22 @@ public class MainActivity extends Activity {
         progressFileStageView.setPadding(0, dp(6), 0, dp(8));
         fileCard.addView(progressFileStageView);
 
+        progressFileNoticeView = new TextView(this);
+        GradientDrawable nBg = new GradientDrawable();
+        nBg.setCornerRadius(dp(8));
+        nBg.setColor(0xFFFFFBEB);
+        nBg.setStroke(dp(1), 0xFFF59E0B);
+        progressFileNoticeView.setBackground(nBg);
+        progressFileNoticeView.setPadding(dp(10), dp(8), dp(10), dp(8));
+        progressFileNoticeView.setTextColor(0xFF92400E);
+        progressFileNoticeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        progressFileNoticeView.setTypeface(Typeface.DEFAULT_BOLD);
+        progressFileNoticeView.setSingleLine(false);
+        progressFileNoticeView.setText("");
+        progressFileNoticeView.setVisibility(View.GONE);
+        LinearLayout.LayoutParams noticeLp = createMatchWrapParams(dp(8));
+        fileCard.addView(progressFileNoticeView, noticeLp);
+
         progressFileBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressFileBar.setMax(1000);
         progressFileBar.setProgress(0);
@@ -4839,13 +4896,18 @@ public class MainActivity extends Activity {
         LinearLayout ctrlRow = new LinearLayout(this);
         ctrlRow.setOrientation(LinearLayout.HORIZONTAL);
 
-        progressPauseBtn = createStyledButton(isPaused ? "Resume" : "Pause", isPaused ? BTN_SUCCESS_GREEN : BTN_PRIMARY_BLUE, isPaused ? BTN_SUCCESS_GREEN_PRESSED : BTN_PRIMARY_BLUE_PRESSED, Color.WHITE);
+        progressPauseBtn = createStyledButton(
+                isPaused ? "Resume" : "Pause",
+                isPaused ? BTN_SUCCESS_GREEN : BTN_PAUSE_YELLOW,
+                isPaused ? BTN_SUCCESS_GREEN_PRESSED : BTN_PAUSE_YELLOW_PRESSED,
+                isPaused ? Color.WHITE : BTN_PAUSE_YELLOW_TEXT
+        );
         progressPauseBtn.setOnClickListener(v -> togglePauseCompression());
         LinearLayout.LayoutParams pLeftLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
         pLeftLp.rightMargin = dp(6);
         ctrlRow.addView(progressPauseBtn, pLeftLp);
 
-        progressStopBtn = createStyledButton("Stop", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
+        progressStopBtn = createStyledButton("Stop", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
         progressStopBtn.setOnClickListener(v -> confirmStopCompression());
         LinearLayout.LayoutParams pRightLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
         pRightLp.leftMargin = dp(6);
@@ -5125,6 +5187,7 @@ public class MainActivity extends Activity {
         activeFileInfo = "";
         activeFileEta = "";
         activeFileStage = "Starting...";
+        activeFileNotice = "";
         activeFilePermille = 0;
         activeFileIndet = false;
         activeTotalPermille = 0;
@@ -5152,6 +5215,7 @@ public class MainActivity extends Activity {
         final String[] currentFileInfoHolder = new String[]{""};
         final String[] currentFileEtaHolder = new String[]{""};
         final String[] currentFileStageHolder = new String[]{"Starting..."};
+        final String[] currentFileNoticeHolder = new String[]{""};
         final long[] currentFileStartMsHolder = new long[]{0L};
         final long[] currentFilePassStartMsHolder = new long[]{0L};
         final long[] currentFileDurMsHolder = new long[]{0L};
@@ -5207,6 +5271,7 @@ public class MainActivity extends Activity {
             activeFileInfo = currentFileInfoHolder[0];
             activeFileEta = fileEtaDisplay;
             activeFileStage = currentFileStageHolder[0];
+            activeFileNotice = currentFileNoticeHolder[0];
             activeFilePermille = filePermille;
             activeFileIndet = currentFileIndetHolder[0];
             activeTotalPermille = totalPermille;
@@ -5228,6 +5293,10 @@ public class MainActivity extends Activity {
                 }
                 if (ui.progressFileStageView != null) {
                     ui.progressFileStageView.setText(currentFileStageHolder[0]);
+                }
+                if (ui.progressFileNoticeView != null) {
+                    ui.progressFileNoticeView.setText(currentFileNoticeHolder[0]);
+                    ui.progressFileNoticeView.setVisibility(currentFileNoticeHolder[0].isEmpty() ? View.GONE : View.VISIBLE);
                 }
                 if (ui.progressFileBar != null) {
                     ui.progressFileBar.setIndeterminate(currentFileIndetHolder[0]);
@@ -5358,6 +5427,7 @@ public class MainActivity extends Activity {
                 currentFileFracHolder[0] = 0.0;
                 currentFileIndetHolder[0] = false;
                 currentFileStageHolder[0] = "Checking file...";
+                currentFileNoticeHolder[0] = "";
                 uiHandler.post(pushUiSnapshot);
 
                 File inputFile = null;
@@ -5649,7 +5719,15 @@ public class MainActivity extends Activity {
                 File outFile;
                 boolean[] outTruncated = new boolean[]{false};
                 boolean[] outKeptOriginal = new boolean[]{false};
+                String[] outMethod = new String[]{""};
+                String[] outNotice = new String[]{""};
+                final NoticeCallback noticeReporter = message -> {
+                    if (message == null || message.trim().isEmpty()) return;
+                    currentFileNoticeHolder[0] = message.trim();
+                    uiHandler.post(pushUiSnapshot);
+                };
                 long encodeStartMs = System.currentTimeMillis();
+                long fileElapsedMs;
                 if (item.mediaType == MediaType.VIDEO) {
                     outFile = compressVideoWithGuard(
                             inputFile,
@@ -5669,14 +5747,19 @@ public class MainActivity extends Activity {
                             probe,
                             outTruncated,
                             outKeptOriginal,
-                            fileReporter
+                            outMethod,
+                            outNotice,
+                            fileReporter,
+                            noticeReporter
                     );
-                    long encodeElapsedSec = (System.currentTimeMillis() - encodeStartMs) / 1000L;
+                    fileElapsedMs = Math.max(1L, System.currentTimeMillis() - encodeStartMs);
+                    long encodeElapsedSec = fileElapsedMs / 1000L;
                     if (!isPaused && !isStopRequested && outFile != null && probe != null && probe.durationMs >= 15000 && encodeElapsedSec >= 2) {
                         encTotalSec += (probe.durationMs / 1000.0);
                         encElapsedSec += encodeElapsedSec;
                     }
                 } else {
+                    outMethod[0] = "Image compress";
                     outFile = compressImageWithPreset(
                             inputFile,
                             originalSize,
@@ -5692,6 +5775,7 @@ public class MainActivity extends Activity {
                             origLastModifiedMs,
                             fileReporter
                     );
+                    fileElapsedMs = Math.max(1L, System.currentTimeMillis() - encodeStartMs);
                 }
 
                 if (isStopRequested) {
@@ -5735,6 +5819,11 @@ public class MainActivity extends Activity {
                     rec.newPath = outFile.getAbsolutePath();
                     rec.newSize = outputBytes;
                     rec.movedToOriginal = false;
+                    rec.method = (outMethod[0] != null && !outMethod[0].isEmpty()) ? outMethod[0] : (item.mediaType == MediaType.VIDEO ? "FFmpeg" : "Image compress");
+                    rec.elapsedMs = fileElapsedMs;
+                    rec.durationMs = (item.mediaType == MediaType.VIDEO && probe != null && probe.durationMs > 0L) ? probe.durationMs : 0L;
+                    rec.speedX = (rec.durationMs > 0L && fileElapsedMs > 0L) ? (rec.durationMs / (double) fileElapsedMs) : 0.0;
+                    rec.fallbackNote = outNotice[0] != null ? outNotice[0] : "";
                     createdRecords.add(rec);
 
                     destinationPaths.add(outDir.getAbsolutePath());
@@ -5851,6 +5940,7 @@ public class MainActivity extends Activity {
             final int finalBroken = brokenCount;
             final int finalSuspect = suspectCount;
             final int finalTruncated = truncatedCount;
+            final long finalBatchElapsedMs = Math.max(0L, System.currentTimeMillis() - batchStartMs);
 
             uiHandler.post(() -> {
                 uiHandler.removeCallbacks(etaTicker);
@@ -5966,7 +6056,8 @@ public class MainActivity extends Activity {
                         allSessionErrors,
                         allAlreadyConverted,
                         wasStopped,
-                        allSkippedOriginals
+                        allSkippedOriginals,
+                        finalBatchElapsedMs
                 );
 
                 // If Android 11+ MediaStore URIs needed system Trash confirmation, launch it automatically now
@@ -6074,6 +6165,35 @@ public class MainActivity extends Activity {
             boolean wasStopped,
             List<ProcessedRecord> skippedOriginalRecords
     ) {
+        showCompletionScreen(
+                records, totalAttempted, totalOrigBytes, totalOutBytes, targetOpenDir,
+                hadError, finishOnDone, autoTrashedCount, alreadyConvertedCount, okSkippedCount,
+                brokenCount, suspectCount, truncatedCount, sessionBatchesCount, errorItems,
+                alreadyConvertedNames, wasStopped, skippedOriginalRecords, 0L
+        );
+    }
+
+    private void showCompletionScreen(
+            List<ProcessedRecord> records,
+            int totalAttempted,
+            long totalOrigBytes,
+            long totalOutBytes,
+            File targetOpenDir,
+            boolean hadError,
+            boolean finishOnDone,
+            int autoTrashedCount,
+            int alreadyConvertedCount,
+            int okSkippedCount,
+            int brokenCount,
+            int suspectCount,
+            int truncatedCount,
+            int sessionBatchesCount,
+            List<String> errorItems,
+            List<String> alreadyConvertedNames,
+            boolean wasStopped,
+            List<ProcessedRecord> skippedOriginalRecords,
+            long totalElapsedMs
+    ) {
         Runnable onDone = finishOnDone ? this::finish : this::buildLauncherMenu;
         String screenHeading = wasStopped
                 ? "Compression Stopped"
@@ -6158,13 +6278,58 @@ public class MainActivity extends Activity {
         summaryCard.setBackground(sBg);
         summaryCard.setPadding(dp(14), dp(14), dp(14), dp(14));
 
+        long sumRecordElapsedMs = 0L;
+        long totalVidDurMs = 0L;
+        long totalVidElapsedMs = 0L;
+        HashMap<String, Integer> methodCounts = new HashMap<>();
+        ArrayList<String> methodOrder = new ArrayList<>();
+        ArrayList<String> fallbackSummaries = new ArrayList<>();
+        for (ProcessedRecord r : records) {
+            if (r == null) continue;
+            if (r.elapsedMs > 0L) sumRecordElapsedMs += r.elapsedMs;
+            if (r.durationMs > 0L && r.elapsedMs > 0L) {
+                totalVidDurMs += r.durationMs;
+                totalVidElapsedMs += r.elapsedMs;
+            }
+            if (r.method != null && !r.method.isEmpty()) {
+                if (!methodCounts.containsKey(r.method)) {
+                    methodOrder.add(r.method);
+                    methodCounts.put(r.method, 1);
+                } else {
+                    methodCounts.put(r.method, methodCounts.get(r.method) + 1);
+                }
+            }
+            if (r.fallbackNote != null && !r.fallbackNote.isEmpty()) {
+                fallbackSummaries.add((r.origName != null ? r.origName : "video") + ": " + r.fallbackNote);
+            }
+        }
+        long displayElapsedMs = totalElapsedMs > 0L ? totalElapsedMs : sumRecordElapsedMs;
+        double avgSpeedX = (totalVidDurMs > 0L && totalVidElapsedMs > 0L) ? (totalVidDurMs / (double) totalVidElapsedMs) : 0.0;
+        StringBuilder methodLineSb = new StringBuilder();
+        for (int mi = 0; mi < methodOrder.size(); mi++) {
+            String m = methodOrder.get(mi);
+            int c = methodCounts.get(m);
+            if (mi > 0) methodLineSb.append(", ");
+            methodLineSb.append(m);
+            if (records.size() > 1) {
+                methodLineSb.append(" (").append(c).append(")");
+            }
+        }
+        String methodSummaryLine = methodLineSb.length() > 0 ? ("\nMethod: " + methodLineSb.toString()) : "";
+        String timeSpeedLine = displayElapsedMs > 0L
+                ? ("\nTime: " + formatDurationShort(displayElapsedMs)
+                    + (avgSpeedX > 0.01 ? String.format(Locale.US, "  •  Speed: %.2fx", avgSpeedX) : ""))
+                : "";
+
         TextView summaryTv = new TextView(this);
         summaryTv.setText(String.format(
                 Locale.getDefault(),
-                "%s\nCompressed: %d of %d file(s)\nSize: %s → %s\n%s%s%s\nSaved to: %s",
+                "%s\nCompressed: %d of %d file(s)%s%s\nOld → New: %s → %s\n%s%s%s\nSaved to: %s",
                 statusHeadline,
                 records.size(),
                 totalAttempted,
+                methodSummaryLine,
+                timeSpeedLine,
                 formatSizeMb(totalOrigBytes),
                 formatSizeMb(totalOutBytes),
                 savedLine,
@@ -6176,13 +6341,120 @@ public class MainActivity extends Activity {
         summaryTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         summaryTv.setSingleLine(false);
         summaryCard.addView(summaryTv);
-        content.addView(summaryCard, createMatchWrapParams(dp(16)));
+        content.addView(summaryCard, createMatchWrapParams(dp(12)));
+
+        if (!fallbackSummaries.isEmpty()) {
+            LinearLayout fbCard = new LinearLayout(this);
+            fbCard.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable fbBg = new GradientDrawable();
+            fbBg.setCornerRadius(dp(12));
+            fbBg.setColor(0xFFFFFBEB);
+            fbBg.setStroke(dp(1), 0xFFF59E0B);
+            fbCard.setBackground(fbBg);
+            fbCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+            TextView fbTitle = new TextView(this);
+            fbTitle.setText("Engine Fallback / Notes (" + fallbackSummaries.size() + ")");
+            fbTitle.setTextColor(0xFF92400E);
+            fbTitle.setTypeface(null, Typeface.BOLD);
+            fbTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            fbCard.addView(fbTitle);
+
+            StringBuilder fbSb = new StringBuilder();
+            for (int fi = 0; fi < fallbackSummaries.size(); fi++) {
+                if (fi > 0) fbSb.append("\n");
+                fbSb.append("• ").append(fallbackSummaries.get(fi));
+            }
+            TextView fbBody = new TextView(this);
+            fbBody.setText(fbSb.toString());
+            fbBody.setTextColor(0xFF78350F);
+            fbBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            fbBody.setSingleLine(false);
+            fbBody.setPadding(0, dp(4), 0, 0);
+            fbCard.addView(fbBody);
+            content.addView(fbCard, createMatchWrapParams(dp(12)));
+        }
+
+        if (!records.isEmpty()) {
+            LinearLayout detailsCard = new LinearLayout(this);
+            detailsCard.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable dBg = new GradientDrawable();
+            dBg.setCornerRadius(dp(12));
+            dBg.setColor(0xFFF8FAFC);
+            dBg.setStroke(dp(1), 0xFFCBD5E1);
+            detailsCard.setBackground(dBg);
+            detailsCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+            TextView dTitle = new TextView(this);
+            dTitle.setText("Conversion Details (" + records.size() + ")");
+            dTitle.setTextColor(0xFF0F172A);
+            dTitle.setTypeface(null, Typeface.BOLD);
+            dTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            dTitle.setPadding(0, 0, 0, dp(6));
+            detailsCard.addView(dTitle);
+
+            for (int ri = 0; ri < records.size(); ri++) {
+                ProcessedRecord r = records.get(ri);
+                if (r == null) continue;
+                String nameHeader = (r.newName != null && !r.newName.isEmpty() && !r.newName.equals(r.origName))
+                        ? (r.origName + "  →  " + r.newName)
+                        : (r.origName != null ? r.origName : "file");
+                long rSaved = r.origSize - r.newSize;
+                int rPct = r.origSize > 0 ? (int) Math.round((rSaved * 100.0) / r.origSize) : 0;
+                String rSavedTxt = r.origSize > 0
+                        ? (rSaved >= 0
+                            ? ("Saved " + formatSizeMb(rSaved) + " (" + rPct + "%)")
+                            : ("+" + formatSizeMb(-rSaved) + " (" + Math.abs(rPct) + "% larger)"))
+                        : "";
+                StringBuilder metaSb = new StringBuilder();
+                if (r.method != null && !r.method.isEmpty()) {
+                    metaSb.append(r.method);
+                }
+                if (r.elapsedMs > 0L) {
+                    if (metaSb.length() > 0) metaSb.append("  •  ");
+                    metaSb.append(formatDurationShort(r.elapsedMs));
+                }
+                if (r.speedX > 0.01) {
+                    if (metaSb.length() > 0) metaSb.append("  •  ");
+                    metaSb.append(String.format(Locale.US, r.speedX < 1.0 ? "%.2fx" : "%.1fx", r.speedX));
+                }
+
+                TextView rNameTv = new TextView(this);
+                rNameTv.setText(nameHeader);
+                rNameTv.setTextColor(0xFF0F172A);
+                rNameTv.setTypeface(null, Typeface.BOLD);
+                rNameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                rNameTv.setSingleLine(false);
+                if (ri > 0) rNameTv.setPadding(0, dp(8), 0, 0);
+                detailsCard.addView(rNameTv);
+
+                TextView rMetaTv = new TextView(this);
+                String sizeLine = formatSizeMb(r.origSize) + " → " + formatSizeMb(r.newSize)
+                        + (rSavedTxt.isEmpty() ? "" : "  •  " + rSavedTxt);
+                rMetaTv.setText(metaSb.length() > 0 ? (metaSb.toString() + "\n" + sizeLine) : sizeLine);
+                rMetaTv.setTextColor(0xFF334155);
+                rMetaTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                rMetaTv.setSingleLine(false);
+                detailsCard.addView(rMetaTv);
+
+                if (r.fallbackNote != null && !r.fallbackNote.isEmpty()) {
+                    TextView rFbTv = new TextView(this);
+                    rFbTv.setText("Note: " + r.fallbackNote);
+                    rFbTv.setTextColor(0xFF92400E);
+                    rFbTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                    rFbTv.setSingleLine(false);
+                    detailsCard.addView(rFbTv);
+                }
+            }
+            content.addView(detailsCard, createMatchWrapParams(dp(16)));
+        }
 
         final Runnable refreshThisCompletion = () -> showCompletionScreen(
                 records, totalAttempted, totalOrigBytes, totalOutBytes, targetOpenDir,
                 hadError, finishOnDone, autoTrashedCount,
                 alreadyConvertedCount, okSkippedCount, brokenCount, suspectCount, truncatedCount,
-                sessionBatchesCount, errorItems, alreadyConvertedNames, wasStopped, skippedOriginalRecords
+                sessionBatchesCount, errorItems, alreadyConvertedNames, wasStopped, skippedOriginalRecords,
+                totalElapsedMs
         );
 
         LinearLayout skipCard = null;
@@ -7720,7 +7992,10 @@ public class MainActivity extends Activity {
             VideoProbeInfo preProbe,
             boolean[] outTruncated,
             boolean[] outKeptOriginal,
-            ProgressCallback reporter
+            String[] outMethod,
+            String[] outNotice,
+            ProgressCallback reporter,
+            NoticeCallback noticeCallback
     ) {
         if (inputFile == null && (safSourceUri == null || appCtx == null)) {
             appendErrorLog(logDir, origName, "No readable source path or SAF URI for video compression.");
@@ -7794,6 +8069,9 @@ public class MainActivity extends Activity {
                     }
                     if (reporter != null) {
                         reporter.onUpdate(1.0, String.format(Locale.US, "Instant remuxed to MP4 (%.1f MB/min, zero quality loss)", origMbPerMinEarly), false);
+                    }
+                    if (outMethod != null && outMethod.length > 0) {
+                        outMethod[0] = "Instant Remux (MP4)";
                     }
                     return finalRemux;
                 }
@@ -7904,6 +8182,9 @@ public class MainActivity extends Activity {
                     outMbPerMin = m3MbPerMin;
                     bloated = false;
                     lastCodecTried = primaryCodec;
+                    if (outMethod != null && outMethod.length > 0) {
+                        outMethod[0] = "Media3 GPU";
+                    }
                 } else {
                     if (m3Bloated) {
                         lastBadBytes = tempMp4.length();
@@ -7923,7 +8204,16 @@ public class MainActivity extends Activity {
                             }
                         }
                     }
-                    appendErrorLog(logDir, origName, "Media3 fallback (" + (m3Trunc ? "truncated" : String.format(Locale.US, "%.1f MB/min", m3MbPerMin)) + ") — retrying FFmpeg");
+                    String m3Reason = m3Trunc
+                            ? "Media3 → FFmpeg: output was truncated (missing frames/duration)"
+                            : String.format(Locale.US, "Media3 → FFmpeg: output was %.1f MB/min (too large) — retrying tighter cap", m3MbPerMin);
+                    appendErrorLog(logDir, origName, m3Reason);
+                    if (outNotice != null && outNotice.length > 0) {
+                        outNotice[0] = m3Reason;
+                    }
+                    if (noticeCallback != null) {
+                        noticeCallback.onNotice(m3Reason);
+                    }
                     tempMp4.delete();
                     maxVidFrac[0] = 0.02;
                     if (reporter != null) {
@@ -7931,7 +8221,20 @@ public class MainActivity extends Activity {
                     }
                 }
             } else {
-                appendErrorLog(logDir, origName, "Media3 skipped/fallback: " + (m3Res.error != null ? m3Res.error : "unknown"));
+                String rawErr = (m3Res.error != null && !m3Res.error.trim().isEmpty())
+                        ? m3Res.error.trim().replace('\r', ' ').replace('\n', ' ')
+                        : "unsupported format or hardware encoder error";
+                if (rawErr.length() > 220) {
+                    rawErr = rawErr.substring(0, 217) + "...";
+                }
+                String m3SkipReason = "Media3 → FFmpeg: " + rawErr;
+                appendErrorLog(logDir, origName, m3SkipReason);
+                if (outNotice != null && outNotice.length > 0) {
+                    outNotice[0] = m3SkipReason;
+                }
+                if (noticeCallback != null) {
+                    noticeCallback.onNotice(m3SkipReason);
+                }
                 tempMp4.delete();
                 maxVidFrac[0] = 0.02;
                 if (reporter != null) {
@@ -8240,9 +8543,18 @@ public class MainActivity extends Activity {
                         if (bestLongEdge <= 1280 && rc.equals(lastCodecTried)) continue;
                         if (isPaused || isStopRequested) break;
                         tempMp4.delete();
+                        String rescueMsg = String.format(Locale.US,
+                                "Quality low (SSIM %.2f) — retrying 720p for sharper output at same low size...", bestSsim);
+                        if (outNotice != null && outNotice.length > 0) {
+                            outNotice[0] = (outNotice[0] == null || outNotice[0].isEmpty())
+                                    ? rescueMsg
+                                    : (outNotice[0] + "\n" + rescueMsg);
+                            if (noticeCallback != null) {
+                                noticeCallback.onNotice(outNotice[0]);
+                            }
+                        }
                         if (reporter != null) {
-                            reporter.onUpdate(0.05, String.format(Locale.US,
-                                    "Quality low (SSIM %.2f) — retrying 720p for sharper output at same low size...", bestSsim), false);
+                            reporter.onUpdate(0.05, rescueMsg, false);
                         }
                         String rIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
                         if (rIn == null) continue;
@@ -8355,6 +8667,9 @@ public class MainActivity extends Activity {
                 if (outKeptOriginal != null && outKeptOriginal.length > 0) {
                     outKeptOriginal[0] = true;
                 }
+                if (outMethod != null && outMethod.length > 0) {
+                    outMethod[0] = "Kept Original";
+                }
                 return keepDest;
             }
             return null;
@@ -8369,6 +8684,9 @@ public class MainActivity extends Activity {
         }
         if (preserveMeta && origLastModifiedMs > 0) {
             applyFileTimestamp(finalOut, origLastModifiedMs);
+        }
+        if (outMethod != null && outMethod.length > 0 && (outMethod[0] == null || outMethod[0].isEmpty())) {
+            outMethod[0] = !activeEngineLabel[0].isEmpty() ? activeEngineLabel[0] : "FFmpeg";
         }
         return finalOut;
     }

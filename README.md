@@ -42,6 +42,7 @@
 - **Zero-Copy Hardware Speed:** Android uses **Media3 Transformer** (zero-copy GPU pipeline) with automatic fallback to **FFmpeg** (`-hwaccel mediacodec` → CPU decode → software fallback); Windows uses **`scale_cuda` / `scale_qsv`** zero-copy GPU scaling with automatic fallback.
 - **Instant Container Remux:** Non-MP4 videos (`.mkv`, `.mov`, `.ts`, `.avi`, `.m4v`, `.webm`, etc.) already under `15 MB/min` are copied into `.mp4` in seconds with zero quality loss.
 - **Strict Quality & Size Guards:** Always verifies duration (never truncates), `< 15.0 MB/min` for videos, `< 0.5 MB/MP` for photos, smaller-than-original output, and sampled **SSIM** (`0.85` target / `0.80` fallback floor).
+- **Clear Feedback & Controls:** Persistent fallback notice stays visible if Media3 switches to FFmpeg, full post-conversion summary shows method, time, speed (`x`), old → new size, and saved space, with **yellow Pause**, **green Resume**, and **red Stop** buttons.
 - **Safe & Private:** 100% offline, zero ads, zero telemetry, preserves dates/tags, supports a **30-day Recycle Bin**, **Pause/Resume/Stop**, and **What's New** in-app changelog popup on updates.
 
 ---

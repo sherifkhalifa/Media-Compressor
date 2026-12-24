@@ -5,6 +5,9 @@ All notable changes to **Super Compressor** (Android & Windows) are documented h
 ## Unreleased / Latest Build (Media3 + Pre-Flight Speed Update)
 
 ### Android
+- **Kept Media3 fallback/error reasons visible** in a persistent amber banner during conversion (no longer overwritten by progress updates) and repeated them in the post-conversion summary.
+- **Expanded post-conversion summary** with method used, total elapsed time, speed in `x`, old → new file size, saved space, and a per-file **Conversion Details** card.
+- **Updated progress controls:** **Pause** is now **yellow** (with high-contrast dark text), **Resume** remains **green**, and **Stop** is now **red**.
 - **Added Media3 Transformer (`1.4.1`)** as the primary zero-copy hardware video engine (one task at a time, GPU resize only when needed, Pause/Stop polling, automatic metadata tag splice).
 - **Added automatic FFmpeg fallback** with Option 1 speedups: `-hwaccel mediacodec` hardware decode first, skip CPU scaling when already within target resolution, `fast_bilinear` scaling when shrinking, plus CPU decode / CBR / backup codec / software `mpeg4` fallbacks.
 - **Added live engine & speed readout** during every encode (`Media3 GPU • 2.4x`, `FFmpeg HW HEVC • 1.9x`, `FFmpeg CPU dec`, `FFmpeg SW mpeg4`) plus error-log reason when Media3 falls back.
