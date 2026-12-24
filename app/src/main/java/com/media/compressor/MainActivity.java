@@ -7439,6 +7439,16 @@ public class MainActivity extends Activity {
         return bestUnderCap != null ? bestUnderCap : lowestSize;
     }
 
+    private String formatSpeedSuffix(double frac, long passStartMs, long totalDurationMs) {
+        if (totalDurationMs <= 0 || passStartMs <= 0 || frac < 0.04) return "";
+        long elapsedMs = System.currentTimeMillis() - passStartMs;
+        if (elapsedMs < 2000L) return "";
+        double spd = (frac * (double) totalDurationMs) / (double) elapsedMs;
+        if (Double.isNaN(spd) || Double.isInfinite(spd) || spd <= 0.01 || spd > 200.0) return "";
+        if (spd < 1.0) return String.format(Locale.US, " • %.2fx", spd);
+        return String.format(Locale.US, " • %.1fx", spd);
+    }
+
     /**
      * Instant container remux (-c:v copy) for non-MP4 videos already under 15 MB/min.
      * Copies streams cleanly into MP4 without re-encoding; returns null if container/codec is incompatible.
@@ -7677,13 +7687,20 @@ public class MainActivity extends Activity {
         boolean bloated = false;
         FFmpegSession session = null;
         final double[] maxVidFrac = new double[]{0.02};
+        final String[] activeEngineLabel = new String[]{""};
+        final long[] passTimerStartMs = new long[]{System.currentTimeMillis()};
+        final long finalDurationForSpeed = totalDurationMs;
+        final String codecShort = CODEC_H264.equals(primaryCodec) ? "H.264" : "HEVC";
+        final String backupShort = CODEC_H264.equals(backupHwCodec) ? "H.264" : "HEVC";
 
         // Primary fast path: AndroidX Media3 Transformer zero-copy hardware pipeline (single task, no parallel tasks)
         boolean tryMedia3 = Media3VideoEngine.isEligibleForMedia3(
                 origExt, probe != null ? probe.videoCodec : "", srcW, srcH, totalDurationMs);
         if (tryMedia3) {
+            activeEngineLabel[0] = "Media3 GPU";
+            passTimerStartMs[0] = System.currentTimeMillis();
             if (reporter != null) {
-                reporter.onUpdate(0.02, "Compressing video " + currentFileNum + " of " + totalFiles + " (Media3 hardware)...", false);
+                reporter.onUpdate(0.02, "Compressing video " + currentFileNum + " of " + totalFiles + " (2%) • " + activeEngineLabel[0], false);
             }
             boolean forceAacForM3 = forceAacForBudget || AUDIO_AAC.equals(preset.audioMode);
             Media3VideoEngine.Result m3Res = Media3VideoEngine.transcode(
@@ -7703,7 +7720,8 @@ public class MainActivity extends Activity {
                         double clamped = Math.max(maxVidFrac[0], Math.min(0.98, frac));
                         maxVidFrac[0] = clamped;
                         int pct = (int) Math.round(clamped * 100.0);
-                        reporter.onUpdate(clamped, "Compressing video " + currentFileNum + " of " + totalFiles + " (" + pct + "%, Media3)", false);
+                        String spdTxt = formatSpeedSuffix(clamped, passTimerStartMs[0], finalDurationForSpeed);
+                        reporter.onUpdate(clamped, "Compressing video " + currentFileNum + " of " + totalFiles + " (" + pct + "%) • " + activeEngineLabel[0] + spdTxt, false);
                     },
                     () -> isPaused || isStopRequested
             );
@@ -7748,6 +7766,7 @@ public class MainActivity extends Activity {
                             }
                         }
                     }
+                    appendErrorLog(logDir, origName, "Media3 fallback (" + (m3Trunc ? "truncated" : String.format(Locale.US, "%.1f MB/min", m3MbPerMin)) + ") — retrying FFmpeg");
                     tempMp4.delete();
                     maxVidFrac[0] = 0.02;
                     if (reporter != null) {
@@ -7755,6 +7774,7 @@ public class MainActivity extends Activity {
                     }
                 }
             } else {
+                appendErrorLog(logDir, origName, "Media3 skipped/fallback: " + (m3Res.error != null ? m3Res.error : "unknown"));
                 tempMp4.delete();
                 maxVidFrac[0] = 0.02;
                 if (reporter != null) {
@@ -7767,15 +7787,17 @@ public class MainActivity extends Activity {
         if (!ok) {
             FFmpegKitConfig.enableStatisticsCallback(statistics -> {
                 if (reporter == null) return;
+                String eng = activeEngineLabel[0].isEmpty() ? "FFmpeg" : activeEngineLabel[0];
                 if (finalDuration > 0) {
                     double frac = ((double) statistics.getTime()) / (double) finalDuration;
                     if (frac < maxVidFrac[0]) frac = maxVidFrac[0];
                     if (frac > 0.98) frac = 0.98;
                     maxVidFrac[0] = frac;
                     int pct = (int) Math.round(frac * 100.0);
-                    reporter.onUpdate(frac, "Compressing video " + currentFileNum + " of " + totalFiles + " (" + pct + "%)", false);
+                    String spdTxt = formatSpeedSuffix(frac, passTimerStartMs[0], finalDuration);
+                    reporter.onUpdate(frac, "Compressing video " + currentFileNum + " of " + totalFiles + " (" + pct + "%) • " + eng + spdTxt, false);
                 } else {
-                    reporter.onUpdate(0.5, "Compressing video " + currentFileNum + " of " + totalFiles + "...", true);
+                    reporter.onUpdate(0.5, "Compressing video " + currentFileNum + " of " + totalFiles + " • " + eng, true);
                 }
             });
 
@@ -7787,6 +7809,8 @@ public class MainActivity extends Activity {
             }
 
             // Pass 1: best-effort hardware decode (-hwaccel mediacodec) + winning recipe + strict non-hog cap
+            activeEngineLabel[0] = "FFmpeg HW " + codecShort;
+            passTimerStartMs[0] = System.currentTimeMillis();
             String pass1RcArgs = useCbrOnPass1 ? cbrRateControlArgs : rateControlArgs;
             String basePrefix = "-y -hide_banner -loglevel error -hwaccel mediacodec -fflags +genpts -i " + pass1In + scaleArg;
             session = executeTrackedFfmpeg(basePrefix + fullMetaArg + " -c:v " + primaryCodec + " " + pass1RcArgs + " " + audioArg + " " + outQuoted, tempMp4);
@@ -7801,6 +7825,8 @@ public class MainActivity extends Activity {
             if (!ok) {
                 tempMp4.delete();
                 maxVidFrac[0] = 0.02;
+                activeEngineLabel[0] = "FFmpeg CPU dec " + codecShort;
+                passTimerStartMs[0] = System.currentTimeMillis();
                 String swDecIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
                 if (swDecIn != null) {
                     basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + swDecIn + scaleArg;
@@ -7840,6 +7866,8 @@ public class MainActivity extends Activity {
         if ((!ok) && !forceAacForBudget && AUDIO_COPY.equals(preset.audioMode)) {
             tempMp4.delete();
             maxVidFrac[0] = 0.02;
+            activeEngineLabel[0] = "FFmpeg CPU dec " + codecShort;
+            passTimerStartMs[0] = System.currentTimeMillis();
             String pIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
             if (pIn != null) {
                 basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pIn + scaleArg;
@@ -7886,6 +7914,8 @@ public class MainActivity extends Activity {
         if (bloated) {
             tempMp4.delete();
             maxVidFrac[0] = 0.02;
+            activeEngineLabel[0] = "FFmpeg CBR " + codecShort;
+            passTimerStartMs[0] = System.currentTimeMillis();
             if (reporter != null) {
                 reporter.onUpdate(0.02, "Output too large (" + String.format(Locale.US, "%.1f MB/min", lastBadMbPerMin) + ") — retrying strict CBR " + bitrateArg + "...", false);
             }
@@ -7913,8 +7943,10 @@ public class MainActivity extends Activity {
             tempMp4.delete();
             maxVidFrac[0] = 0.02;
             lastCodecTried = backupHwCodec;
+            activeEngineLabel[0] = "FFmpeg " + backupShort + " HW";
+            passTimerStartMs[0] = System.currentTimeMillis();
             if (reporter != null) {
-                reporter.onUpdate(0.02, "Trying backup " + (CODEC_H264.equals(backupHwCodec) ? "H.264" : "HEVC") + " hardware encoder (" + bitrateArg + ")...", false);
+                reporter.onUpdate(0.02, "Trying backup " + backupShort + " hardware encoder (" + bitrateArg + ")...", false);
             }
             String pIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
             if (pIn != null) {
@@ -7940,6 +7972,8 @@ public class MainActivity extends Activity {
             tempMp4.delete();
             maxVidFrac[0] = 0.02;
             lastCodecTried = CODEC_MPEG4_FALLBACK;
+            activeEngineLabel[0] = "FFmpeg SW mpeg4";
+            passTimerStartMs[0] = System.currentTimeMillis();
             long swBitrate = Math.max(MIN_VIDEO_BITRATE_BPS, Math.min(targetBitrate, 1_500_000L));
             String swRateArgs = "-b:v " + (swBitrate / 1000L) + "k -maxrate " + ((swBitrate * 11L / 10L) / 1000L) + "k -bufsize " + ((swBitrate * 2L) / 1000L) + "k";
             String swScale = (preset.videoMaxRes > 0 && preset.videoMaxRes <= 1280) ? scaleArg : buildScaleFilter(1280);
