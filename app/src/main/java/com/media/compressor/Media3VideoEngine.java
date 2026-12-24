@@ -9,7 +9,6 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 
-import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
 import androidx.media3.common.ColorInfo;
 import androidx.media3.common.Effect;
@@ -215,12 +214,12 @@ final class Media3VideoEngine {
         }
 
         @Override
-        public Codec createForAudioEncoding(Format format, @Nullable LogSessionId logSessionId) throws ExportException {
+        public Codec createForAudioEncoding(Format format, LogSessionId logSessionId) throws ExportException {
             return delegate.createForAudioEncoding(format, logSessionId);
         }
 
         @Override
-        public Codec createForVideoEncoding(Format format, @Nullable LogSessionId logSessionId) throws ExportException {
+        public Codec createForVideoEncoding(Format format, LogSessionId logSessionId) throws ExportException {
             Format.Builder fb = format.buildUpon();
             boolean changed = false;
 
