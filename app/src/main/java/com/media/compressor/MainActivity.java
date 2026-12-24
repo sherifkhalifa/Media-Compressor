@@ -7204,6 +7204,234 @@ public class MainActivity extends Activity {
         return null;
     }
 
+    private static class VideoRecipe {
+        final String codec;
+        final int maxRes;
+        final long bitrateBps;
+        final boolean useCbr;
+        double projectedMbPerMin = -1.0;
+        double avgSsim = -1.0;
+        boolean ok = false;
+
+        VideoRecipe(String codec, int maxRes, long bitrateBps, boolean useCbr) {
+            this.codec = codec;
+            this.maxRes = maxRes;
+            this.bitrateBps = bitrateBps;
+            this.useCbr = useCbr;
+        }
+    }
+
+    private double[] pickStratifiedRandomOffsetsSec(double durSec, double clipSec) {
+        double maxEnd = Math.max(0.5, durSec - clipSec - 0.5);
+        double[][] bands = new double[][]{
+                {durSec * 0.10, durSec * 0.35 - clipSec},
+                {durSec * 0.40, durSec * 0.65 - clipSec},
+                {durSec * 0.70, durSec * 0.90 - clipSec}
+        };
+        double[] offsets = new double[3];
+        for (int i = 0; i < 3; i++) {
+            double lo = Math.max(0.2, Math.min(maxEnd, bands[i][0]));
+            double hi = Math.max(lo, Math.min(maxEnd, bands[i][1]));
+            offsets[i] = lo + Math.random() * Math.max(0.0, hi - lo);
+        }
+        return offsets;
+    }
+
+    private void evaluateVideoRecipeOnClips(
+            VideoRecipe recipe,
+            double[] offsetsSec,
+            double clipSec,
+            File inputFile,
+            Context appCtx,
+            Uri safSourceUri,
+            File outDir,
+            long audioBudgetBps,
+            int srcW,
+            int srcH
+    ) {
+        recipe.ok = false;
+        recipe.projectedMbPerMin = -1.0;
+        recipe.avgSsim = -1.0;
+        long maxrateBps = Math.max(recipe.bitrateBps + 100_000L, Math.round(recipe.bitrateBps * 1.12));
+        long bufsizeBps = Math.max(recipe.bitrateBps * 2L, maxrateBps * 2L);
+        String brArgs = (recipe.useCbr ? "-bitrate_mode cbr " : "")
+                + "-b:v " + (recipe.bitrateBps / 1000L) + "k"
+                + " -maxrate " + (maxrateBps / 1000L) + "k"
+                + " -bufsize " + (bufsizeBps / 1000L) + "k";
+        String scaleArg = buildScaleFilter(recipe.maxRes);
+        long totalBytes = 0L;
+        int encCount = 0;
+        double ssimSum = 0.0;
+        int ssimCount = 0;
+        int refW = 0;
+        int refH = 0;
+        for (int i = 0; i < offsetsSec.length; i++) {
+            if (isPaused || isStopRequested) return;
+            String origIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
+            if (origIn == null) return;
+            File clipOut = new File(outDir, ".tmp_pre_" + System.currentTimeMillis() + "_" + i + ".mp4");
+            String ssStr = String.format(Locale.US, "%.2f", offsetsSec[i]);
+            String tStr = String.format(Locale.US, "%.1f", clipSec);
+            String encCmd = "-y -hide_banner -loglevel error -threads 0 -ss " + ssStr + " -t " + tStr
+                    + " -i " + origIn + scaleArg
+                    + " -an -sn -c:v " + recipe.codec + " " + brArgs
+                    + " \"" + escapeQuotes(clipOut.getAbsolutePath()) + "\"";
+            try {
+                FFmpegSession es = executeTrackedFfmpeg(encCmd, clipOut);
+                if (isPaused || isStopRequested) {
+                    clipOut.delete();
+                    return;
+                }
+                if (es == null || !ReturnCode.isSuccess(es.getReturnCode()) || !clipOut.exists() || clipOut.length() <= 0) {
+                    clipOut.delete();
+                    return;
+                }
+                totalBytes += clipOut.length();
+                encCount++;
+                if (refW <= 0 || refH <= 0) {
+                    VideoProbeInfo cp = probeVideo(clipOut, clipOut.length());
+                    if (cp != null && cp.width > 0 && cp.height > 0) {
+                        refW = cp.width;
+                        refH = cp.height;
+                    } else if (srcW > 0 && srcH > 0) {
+                        refW = srcW;
+                        refH = srcH;
+                    }
+                }
+                if (refW > 0 && refH > 0) {
+                    String ssimIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
+                    if (ssimIn != null) {
+                        String flt = "[0:v]scale=" + refW + ":" + refH + ":flags=fast_bilinear,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[ref];"
+                                + "[1:v]format=yuv420p,setsar=1,setpts=PTS-STARTPTS[dist];[ref][dist]ssim";
+                        String ssimCmd = "-hide_banner -loglevel info -threads 0 -ss " + ssStr + " -t " + tStr
+                                + " -i " + ssimIn
+                                + " -i \"" + escapeQuotes(clipOut.getAbsolutePath()) + "\""
+                                + " -an -sn -lavfi \"" + flt + "\" -f null -";
+                        FFmpegSession ss = FFmpegKit.execute(ssimCmd);
+                        if (ss != null) {
+                            String logs = ss.getAllLogsAsString();
+                            if (logs != null && !logs.isEmpty()) {
+                                Matcher m = SSIM_PATTERN.matcher(logs);
+                                double last = -1.0;
+                                while (m.find()) {
+                                    try {
+                                        double v = Double.parseDouble(m.group(1));
+                                        if (v >= 0.0 && v <= 1.0) last = v;
+                                    } catch (Exception ignored) {
+                                    }
+                                }
+                                if (last >= 0.0) {
+                                    ssimSum += last;
+                                    ssimCount++;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                clipOut.delete();
+                return;
+            } finally {
+                if (clipOut.exists()) clipOut.delete();
+            }
+        }
+        if (encCount <= 0) return;
+        double testedSec = encCount * clipSec;
+        double videoMbPerMin = (totalBytes / 1048576.0) / (testedSec / 60.0);
+        double audioMbPerMin = (audioBudgetBps * 60.0 / 8.0) / 1048576.0;
+        recipe.projectedMbPerMin = videoMbPerMin + audioMbPerMin;
+        recipe.avgSsim = ssimCount > 0 ? (ssimSum / ssimCount) : -1.0;
+        recipe.ok = true;
+    }
+
+    private VideoRecipe selectBestRecipeViaPrecheck(
+            File inputFile,
+            Context appCtx,
+            Uri safSourceUri,
+            File outDir,
+            long totalDurationMs,
+            long audioBudgetBps,
+            int srcW,
+            int srcH,
+            String primaryCodec,
+            String backupHwCodec,
+            int initialMaxRes,
+            long initialBitrateBps,
+            ProgressCallback reporter
+    ) {
+        double durSec = totalDurationMs / 1000.0;
+        if (durSec < 45.0) return null;
+        if (reporter != null) {
+            reporter.onUpdate(0.02, "Testing 3 random 2s clips to pick best fast settings...", true);
+        }
+        double clipSec = 2.0;
+        double[] offsets = pickStratifiedRandomOffsetsSec(durSec, clipSec);
+
+        VideoRecipe r1 = new VideoRecipe(primaryCodec, initialMaxRes, initialBitrateBps, false);
+        evaluateVideoRecipeOnClips(r1, offsets, clipSec, inputFile, appCtx, safSourceUri, outDir, audioBudgetBps, srcW, srcH);
+        if (isPaused || isStopRequested) return null;
+        if (r1.ok && r1.projectedMbPerMin < VID_MINIHOG_MB_PER_MIN && (r1.avgSsim < 0.0 || r1.avgSsim >= VID_TARGET_SSIM)) {
+            return r1;
+        }
+
+        List<VideoRecipe> tested = new ArrayList<>();
+        if (r1.ok) tested.add(r1);
+
+        long stepBitrate = initialBitrateBps;
+        if (r1.ok && r1.projectedMbPerMin >= VID_MINIHOG_MB_PER_MIN) {
+            stepBitrate = Math.max(MIN_VIDEO_BITRATE_BPS, Math.min((long) (initialBitrateBps * 0.78), Math.round(initialBitrateBps * (12.0 / r1.projectedMbPerMin))));
+            int capRes = stepBitrate < 750_000L ? 854 : 1280;
+            int r2Res = (initialMaxRes == 0 || initialMaxRes > capRes) ? capRes : initialMaxRes;
+            VideoRecipe r2 = new VideoRecipe(primaryCodec, r2Res, stepBitrate, true);
+            evaluateVideoRecipeOnClips(r2, offsets, clipSec, inputFile, appCtx, safSourceUri, outDir, audioBudgetBps, srcW, srcH);
+            if (isPaused || isStopRequested) return null;
+            if (r2.ok) {
+                if (r2.projectedMbPerMin < VID_MINIHOG_MB_PER_MIN && (r2.avgSsim < 0.0 || r2.avgSsim >= VID_TARGET_SSIM)) {
+                    return r2;
+                }
+                tested.add(r2);
+            }
+        } else if (r1.ok && r1.avgSsim >= 0.0 && r1.avgSsim < VID_TARGET_SSIM && (initialMaxRes == 0 || initialMaxRes > 1280)) {
+            VideoRecipe r3 = new VideoRecipe(primaryCodec, 1280, initialBitrateBps, false);
+            evaluateVideoRecipeOnClips(r3, offsets, clipSec, inputFile, appCtx, safSourceUri, outDir, audioBudgetBps, srcW, srcH);
+            if (isPaused || isStopRequested) return null;
+            if (r3.ok) {
+                if (r3.projectedMbPerMin < VID_MINIHOG_MB_PER_MIN && (r3.avgSsim < 0.0 || r3.avgSsim >= VID_TARGET_SSIM)) {
+                    return r3;
+                }
+                tested.add(r3);
+            }
+        }
+
+        if (backupHwCodec != null && !backupHwCodec.equals(primaryCodec)) {
+            int altRes = (initialMaxRes == 0 || initialMaxRes > 1280) ? 1280 : initialMaxRes;
+            boolean altCbr = r1.ok && r1.projectedMbPerMin >= VID_MINIHOG_MB_PER_MIN;
+            VideoRecipe r4 = new VideoRecipe(backupHwCodec, altRes, stepBitrate, altCbr);
+            evaluateVideoRecipeOnClips(r4, offsets, clipSec, inputFile, appCtx, safSourceUri, outDir, audioBudgetBps, srcW, srcH);
+            if (isPaused || isStopRequested) return null;
+            if (r4.ok) {
+                if (r4.projectedMbPerMin < VID_MINIHOG_MB_PER_MIN && (r4.avgSsim < 0.0 || r4.avgSsim >= VID_TARGET_SSIM)) {
+                    return r4;
+                }
+                tested.add(r4);
+            }
+        }
+
+        if (tested.isEmpty()) return null;
+        // Prefer best under-15 MB/min recipe with SSIM >= 0.80; else lowest MB/min recipe
+        VideoRecipe bestUnderCap = null;
+        VideoRecipe lowestSize = tested.get(0);
+        for (VideoRecipe cand : tested) {
+            if (cand.projectedMbPerMin < lowestSize.projectedMbPerMin) lowestSize = cand;
+            if (cand.projectedMbPerMin < VID_MINIHOG_MB_PER_MIN) {
+                if (bestUnderCap == null || cand.avgSsim > bestUnderCap.avgSsim) {
+                    bestUnderCap = cand;
+                }
+            }
+        }
+        return bestUnderCap != null ? bestUnderCap : lowestSize;
+    }
+
     private File compressVideoWithGuard(
             File inputFile,
             Context appCtx,
@@ -7278,6 +7506,38 @@ public class MainActivity extends Activity {
         String simpleMetaArg = " -map_metadata 0 -movflags +use_metadata_tags -metadata " + TAG_SC_CONVERTED + "=1";
         String minTagArg = " -movflags +use_metadata_tags -metadata " + TAG_SC_CONVERTED + "=1";
 
+        // Pre-flight 3x 2s random clip check (videos >= 45s) to pick winning recipe BEFORE full encode; post-check ALWAYS runs after!
+        boolean useCbrOnPass1 = false;
+        if (totalDurationMs >= 45_000L) {
+            VideoRecipe picked = selectBestRecipeViaPrecheck(
+                    inputFile, appCtx, safSourceUri, outDir, totalDurationMs, audioBudgetBps,
+                    srcW, srcH, primaryCodec, backupHwCodec, effectiveMaxRes, targetBitrate, reporter
+            );
+            if (isPaused || isStopRequested) {
+                return null;
+            }
+            if (picked != null && picked.ok) {
+                primaryCodec = picked.codec;
+                backupHwCodec = CODEC_HEVC.equals(primaryCodec) ? CODEC_H264 : CODEC_HEVC;
+                effectiveMaxRes = picked.maxRes;
+                scaleArg = buildScaleFilter(effectiveMaxRes);
+                targetBitrate = picked.bitrateBps;
+                maxrateBps = Math.max(targetBitrate + 100_000L, Math.round(targetBitrate * 1.12));
+                bufsizeBps = Math.max(targetBitrate * 2L, maxrateBps * 2L);
+                bitrateArg = (targetBitrate / 1000L) + "k";
+                rateControlArgs = "-b:v " + bitrateArg + " -maxrate " + (maxrateBps / 1000L) + "k -bufsize " + (bufsizeBps / 1000L) + "k";
+                cbrRateControlArgs = "-bitrate_mode cbr " + rateControlArgs;
+                useCbrOnPass1 = picked.useCbr;
+                if (reporter != null) {
+                    String resLbl = effectiveMaxRes <= 0 ? "Original" : (effectiveMaxRes <= 854 ? "480p" : (effectiveMaxRes <= 1280 ? "720p" : "1080p"));
+                    String ssimLbl = picked.avgSsim >= 0.0 ? String.format(Locale.US, ", SSIM %.2f", picked.avgSsim) : "";
+                    reporter.onUpdate(0.02, String.format(Locale.US,
+                            "Picked %s %s (est. %.1f MB/min%s) — encoding once...",
+                            resLbl, bitrateArg, picked.projectedMbPerMin, ssimLbl), false);
+                }
+            }
+        }
+
         File tempMp4 = new File(outDir, ".tmp_vid_" + System.currentTimeMillis() + ".mp4");
 
         final long finalDuration = totalDurationMs;
@@ -7308,9 +7568,10 @@ public class MainActivity extends Activity {
         double lastBadMbPerMin = 0.0;
         String lastCodecTried = primaryCodec;
 
-        // Pass 1: primary hardware codec + strict non-hog bitrate cap + full tags
+        // Pass 1: winning recipe (pre-checked on >= 45s videos) + strict non-hog bitrate cap + full tags
+        String pass1RcArgs = useCbrOnPass1 ? cbrRateControlArgs : rateControlArgs;
         String basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pass1In + scaleArg;
-        FFmpegSession session = executeTrackedFfmpeg(basePrefix + fullMetaArg + " -c:v " + primaryCodec + " " + rateControlArgs + " " + audioArg + " " + outQuoted, tempMp4);
+        FFmpegSession session = executeTrackedFfmpeg(basePrefix + fullMetaArg + " -c:v " + primaryCodec + " " + pass1RcArgs + " " + audioArg + " " + outQuoted, tempMp4);
         if (isPaused || isStopRequested) {
             tempMp4.delete();
             FFmpegKitConfig.enableStatisticsCallback(null);
