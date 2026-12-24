@@ -981,6 +981,77 @@ set /a UNIQUE_OUT_COUNT+=1
 > "%LAST_DIR_FILE%" echo(!outdir!
 :PQF_AfterTrackDirs
 
+:: Also skip if a valid non-hog/non-minihog converted output already exists in outdir (even if source isn't tagged)
+if "!cfg_replace_orig!"=="0" (
+    set "EXIST_OUT="
+    if "!isVideo!"=="1" (
+        if exist "!outdir!\!nameOnly!.mp4" if /I not "!file!"=="!outdir!\!nameOnly!.mp4" set "EXIST_OUT=!outdir!\!nameOnly!.mp4"
+    ) else (
+        for %%E in (.webp .jpg .jpeg .png _webp.jpg) do (
+            if not defined EXIST_OUT if exist "!outdir!\!nameOnly!%%E" if /I not "!file!"=="!outdir!\!nameOnly!%%E" set "EXIST_OUT=!outdir!\!nameOnly!%%E"
+        )
+    )
+    if defined EXIST_OUT (
+        set "SAVED_FILE=!file!"
+        set "SAVED_EXT=!ext!"
+        set "SAVED_SIZE=!origSize!"
+        set "SAVED_BPS=!SRC_BPS!"
+        set "SAVED_FBPS=!SRC_FMT_BPS!"
+        set "SAVED_DUR=!SRC_DUR!"
+        set "SAVED_HASV=!SRC_HAS_VIDEO!"
+        set "SAVED_HASA=!SRC_HAS_AUDIO!"
+        set "SAVED_PERR=!SRC_PROBE_ERR!"
+        set "SAVED_W=!SRC_WIDTH!"
+        set "SAVED_H=!SRC_HEIGHT!"
+        set "SAVED_FPS=!SRC_FPS!"
+        set "SAVED_COD=!SRC_CODEC!"
+        set "SAVED_ABPS=!SRC_ABPS!"
+        set "SAVED_CONV=!SRC_CONVERTED!"
+        set "file=!EXIST_OUT!"
+        for %%X in ("!EXIST_OUT!") do (
+            set "ext=%%~xX"
+            set "origSize=%%~zX"
+        )
+        set "SRC_BPS="
+        set "SRC_FMT_BPS="
+        set "SRC_DUR="
+        set "SRC_HAS_VIDEO=0"
+        set "SRC_HAS_AUDIO=0"
+        set "SRC_PROBE_ERR="
+        set "SRC_WIDTH="
+        set "SRC_HEIGHT="
+        set "SRC_FPS="
+        set "SRC_CODEC="
+        set "SRC_ABPS="
+        set "SRC_CONVERTED=0"
+        if "!isVideo!"=="1" call :ProbeVideoInfo
+        call :CheckMediaHog
+        set "EX_VERDICT=!CHECK_VERDICT!"
+        set "EX_DETAIL=!CHECK_DETAIL!"
+        set "file=!SAVED_FILE!"
+        set "ext=!SAVED_EXT!"
+        set "origSize=!SAVED_SIZE!"
+        set "SRC_BPS=!SAVED_BPS!"
+        set "SRC_FMT_BPS=!SAVED_FBPS!"
+        set "SRC_DUR=!SAVED_DUR!"
+        set "SRC_HAS_VIDEO=!SAVED_HASV!"
+        set "SRC_HAS_AUDIO=!SAVED_HASA!"
+        set "SRC_PROBE_ERR=!SAVED_PERR!"
+        set "SRC_WIDTH=!SAVED_W!"
+        set "SRC_HEIGHT=!SAVED_H!"
+        set "SRC_FPS=!SAVED_FPS!"
+        set "SRC_CODEC=!SAVED_COD!"
+        set "SRC_ABPS=!SAVED_ABPS!"
+        set "SRC_CONVERTED=!SAVED_CONV!"
+        if /I not "!EX_VERDICT!"=="HOG" if /I not "!EX_VERDICT!"=="MINIHOG" (
+            echo   Skipped ^(already converted in output folder - !EX_DETAIL!^).
+            set /a ALREADY_COUNT+=1
+            goto :PQF_UpdateBytes
+        )
+        echo   Existing output in folder is still !EX_VERDICT! ^(!EX_DETAIL!^) - re-compressing...
+    )
+)
+
 :: Save original timestamps and attributes via PowerShell BEFORE compressing/moving
 set "ORIG_CT_TICKS="
 set "ORIG_MT_TICKS="
@@ -1408,42 +1479,50 @@ if defined SRC_DUR (
     )
 )
 
-:: Quality assurance check: sampled SSIM (>= 0.85) without ever raising file size or >= 15 MB/min
+:: Quality assurance check: target SSIM >= 0.85 (triggers 720p rescue); accepts >= 0.80 only if necessary after rescue
 call :CheckOutputQuality
-if "!OUT_SSIM_OK!"=="0" (
-    echo   [QUALITY] Low quality detected ^(SSIM !OUT_SSIM_TXT! ^< 0.85^) - rescuing at 720p for best quality at same low size...
-    set "bestTmp=!outdir!\.tmp_best_!RANDOM!_!RANDOM!.mp4"
-    copy /Y "!tmpFile!" "!bestTmp!" >nul 2>&1
-    set "BEST_SSIM=!OUT_SSIM_VAL!"
-    set "BEST_SSIM_TXT=!OUT_SSIM_TXT!"
-    set "qEng=libx265"
-    if /I "!cfg_v_codec!"=="h264" set "qEng=libx264"
-    set "qMeta=-movflags +use_metadata_tags -metadata sc_converted=1"
-    if "!cfg_preserve_meta!"=="1" set "qMeta=-map_metadata 0 -movflags +use_metadata_tags -metadata sc_converted=1"
-    :: Rescue pass 1: 720p + CPU fast preset at the exact same capped bitrate
+if "!OUT_SSIM_TIER!"=="LOW" goto :CV_DoQualityRescue
+if "!OUT_SSIM_TIER!"=="FALLBACK" goto :CV_DoQualityRescue
+goto :CV_AfterQualityCheck
+:CV_DoQualityRescue
+echo   [QUALITY] Quality below 0.85 ^(SSIM !OUT_SSIM_TXT!^) - rescuing at 720p for best quality at same low size...
+set "bestTmp=!outdir!\.tmp_best_!RANDOM!_!RANDOM!.mp4"
+copy /Y "!tmpFile!" "!bestTmp!" >nul 2>&1
+set "BEST_SSIM=!OUT_SSIM_VAL!"
+set "BEST_SSIM_TXT=!OUT_SSIM_TXT!"
+set "BEST_TIER=!OUT_SSIM_TIER!"
+set "qEng=libx265"
+if /I "!cfg_v_codec!"=="h264" set "qEng=libx264"
+set "qMeta=-movflags +use_metadata_tags -metadata sc_converted=1"
+if "!cfg_preserve_meta!"=="1" set "qMeta=-map_metadata 0 -movflags +use_metadata_tags -metadata sc_converted=1"
+:: Rescue pass 1: 720p + CPU fast preset at the exact same capped bitrate
+if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+"!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scale720! !qMeta! -c:v !qEng! -preset fast -threads 0 !rateArgs! -c:a aac -b:a 128k "!tmpFile!"
+if "!errorlevel!"=="0" if exist "!tmpFile!" call :TryAcceptQualityCandidate
+:: Rescue pass 2: slower 720p medium preset ONLY if still strictly below 0.80
+if "!BEST_TIER!"=="LOW" (
+    echo   [QUALITY] Still below 0.80 - retrying 720p medium preset for maximum quality per bit...
     if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scale720! !qMeta! -c:v !qEng! -preset fast -threads 0 !rateArgs! -c:a aac -b:a 128k "!tmpFile!"
+    "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scale720! !qMeta! -c:v !qEng! -preset medium -threads 0 !rateArgs! -c:a aac -b:a 128k "!tmpFile!"
     if "!errorlevel!"=="0" if exist "!tmpFile!" call :TryAcceptQualityCandidate
-    :: Rescue pass 2: 720p + CPU medium preset (best quality per bit) if still < 0.85
-    if "!OUT_SSIM_OK!"=="0" (
-        echo   [QUALITY] Retrying 720p medium preset for maximum quality per bit...
-        if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-        "!FFMPEG_EXE!" -y -hide_banner -loglevel fatal -stats -stats_period 1 -fflags +genpts -i "!file!" !scale720! !qMeta! -c:v !qEng! -preset medium -threads 0 !rateArgs! -c:a aac -b:a 128k "!tmpFile!"
-        if "!errorlevel!"=="0" if exist "!tmpFile!" call :TryAcceptQualityCandidate
-    )
-    if "!OUT_SSIM_OK!"=="0" (
-        if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
-        if exist "!bestTmp!" del /f /q "!bestTmp!" >nul 2>&1
-        echo   [WARNING] Rejected low-quality output ^(SSIM !BEST_SSIM_TXT! ^< 0.85 even at 720p^). Original left untouched.
-        >> "%ERR_LIST_FILE%" echo  - !fileName!: LOW QUALITY ^(SSIM !BEST_SSIM_TXT! ^< 0.85 even at 720p, target !targetKbps!k^) - original untouched
-        >> "%ERR_LIST_FILE%" echo      Path: !file!
-        set /a FAILED_COUNT+=1
-        exit /b 1
-    )
-    if exist "!bestTmp!" (
-        move /Y "!bestTmp!" "!tmpFile!" >nul 2>&1
-    )
 )
+if "!BEST_TIER!"=="LOW" (
+    if exist "!tmpFile!" del /f /q "!tmpFile!" >nul 2>&1
+    if exist "!bestTmp!" del /f /q "!bestTmp!" >nul 2>&1
+    echo   [WARNING] Rejected low-quality output ^(SSIM !BEST_SSIM_TXT! ^< 0.80 even at 720p^). Original left untouched.
+    >> "%ERR_LIST_FILE%" echo  - !fileName!: LOW QUALITY ^(SSIM !BEST_SSIM_TXT! ^< 0.80 even at 720p, target !targetKbps!k^) - original untouched
+    >> "%ERR_LIST_FILE%" echo      Path: !file!
+    set /a FAILED_COUNT+=1
+    exit /b 1
+)
+if "!BEST_TIER!"=="FALLBACK" (
+    echo   [QUALITY] Accepted at fallback quality ^(SSIM !BEST_SSIM_TXT! ^>= 0.80 minimum^).
+    >> "%ERR_LIST_FILE%" echo  - !fileName!: ACCEPTED AT FALLBACK QUALITY ^(SSIM !BEST_SSIM_TXT! ^>= 0.80 minimum, target !targetKbps!k^)
+)
+if exist "!bestTmp!" (
+    move /Y "!bestTmp!" "!tmpFile!" >nul 2>&1
+)
+:CV_AfterQualityCheck
 
 set "ORIG_BASE=!nameOnly!"
 set "F_BASE=!nameOnly!"
@@ -1468,10 +1547,7 @@ if defined SRC_DUR (
     if "!OUT_TRUNCATED!"=="1" exit /b 0
 )
 call :CheckOutputQuality
-if "!OUT_SSIM_VAL!"=="-1" (
-    set "OUT_SSIM_OK=0"
-    exit /b 0
-)
+if "!OUT_SSIM_VAL!"=="-1" exit /b 0
 set "PS_CS=!OUT_SSIM_VAL!"
 set "PS_BS=!BEST_SSIM!"
 set "IS_BETTER=0"
@@ -1479,13 +1555,14 @@ for /f "usebackq delims=" %%B in (`powershell -NoProfile -Command "$inv=[System.
 if "!IS_BETTER!"=="1" (
     set "BEST_SSIM=!OUT_SSIM_VAL!"
     set "BEST_SSIM_TXT=!OUT_SSIM_TXT!"
+    set "BEST_TIER=!OUT_SSIM_TIER!"
     copy /Y "!tmpFile!" "!bestTmp!" >nul 2>&1
 )
 exit /b 0
 
-:: Fast sampled SSIM quality check (3x 2s clips scaled to output size; never rejects if unmeasurable)
+:: Fast sampled SSIM quality check (2x 1s clips scaled to output size; never rejects if unmeasurable)
 :CheckOutputQuality
-set "OUT_SSIM_OK=1"
+set "OUT_SSIM_TIER=GOOD"
 set "OUT_SSIM_VAL=-1"
 set "OUT_SSIM_TXT=n/a"
 if not exist "!tmpFile!" exit /b 0
@@ -1519,8 +1596,8 @@ set "PS_QFF=!FFMPEG_EXE!"
 set "PS_QDUR=!SRC_DUR!"
 set "PS_QOW=!OUT_W!"
 set "PS_QOH=!OUT_H!"
-for /f "usebackq tokens=1,2,3 delims=|" %%Q in (`powershell -NoProfile -Command "$inv=[System.Globalization.CultureInfo]::InvariantCulture; $d=0; [void][double]::TryParse($env:PS_QDUR,[System.Globalization.NumberStyles]::Float,$inv,[ref]$d); if($d -lt 3.0){ '1|-1|n/a'; exit }; $clip=2.0; $offs=@(); if($d -lt 12.0){ $offs+=([math]::Max(0.2,($d-$clip)*0.5)) } else { $offs+=([math]::Max(0.2,$d*0.20)); $offs+=([math]::Max(0.2,$d*0.50)); $offs+=([math]::Max(0.2,[math]::Min($d-$clip-0.2,$d*0.80))) }; $flt='[0:v]scale=' + $env:PS_QOW + ':' + $env:PS_QOH + ':flags=bicubic,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[ref];[1:v]format=yuv420p,setsar=1,setpts=PTS-STARTPTS[dist];[ref][dist]ssim'; $sum=0.0; $cnt=0; foreach($o in $offs){ $ss=$o.ToString('0.00',$inv); $pInfo=New-Object System.Diagnostics.ProcessStartInfo; $pInfo.FileName=$env:PS_QFF; $pInfo.RedirectStandardError=$true; $pInfo.UseShellExecute=$false; $pInfo.CreateNoWindow=$true; $pInfo.Arguments='-hide_banner -loglevel info -ss ' + $ss + ' -t 2.0 -i ' + [char]34 + $env:PS_QSRC + [char]34 + ' -ss ' + $ss + ' -t 2.0 -i ' + [char]34 + $env:PS_QOUT + [char]34 + ' -lavfi ' + [char]34 + $flt + [char]34 + ' -f null -'; try{ $p=[System.Diagnostics.Process]::Start($pInfo); $err=$p.StandardError.ReadToEnd(); $p.WaitForExit(); $ms=[regex]::Matches($err,'All:([0-9]+(?:\.[0-9]+)?)'); if($ms.Count -gt 0){ $v=[double]::Parse($ms[$ms.Count-1].Groups[1].Value,$inv); if($v -ge 0 -and $v -le 1){ $sum+=$v; $cnt++ } } }catch{} }; if($cnt -le 0){ '1|-1|n/a' } else { $avg=$sum/$cnt; $ok=if($avg -ge 0.85){ '1' } else { '0' }; $ok + [char]124 + $avg.ToString('0.000',$inv) + [char]124 + $avg.ToString('0.00',$inv) }" 2^>nul`) do (
-    set "OUT_SSIM_OK=%%Q"
+for /f "usebackq tokens=1,2,3 delims=|" %%Q in (`powershell -NoProfile -Command "$inv=[System.Globalization.CultureInfo]::InvariantCulture; $d=0; [void][double]::TryParse($env:PS_QDUR,[System.Globalization.NumberStyles]::Float,$inv,[ref]$d); if($d -lt 3.0){ 'GOOD|-1|n/a'; exit }; $clip=1.0; $offs=@(); if($d -lt 12.0){ $offs+=([math]::Max(0.2,($d-$clip)*0.5)) } else { $offs+=([math]::Max(0.2,($d-$clip)*0.50)); $offs+=([math]::Max(0.2,$d*0.25)) }; $flt='[0:v]scale=' + $env:PS_QOW + ':' + $env:PS_QOH + ':flags=fast_bilinear,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[ref];[1:v]format=yuv420p,setsar=1,setpts=PTS-STARTPTS[dist];[ref][dist]ssim'; $sum=0.0; $cnt=0; $idx=0; foreach($o in $offs){ $ss=$o.ToString('0.00',$inv); $pInfo=New-Object System.Diagnostics.ProcessStartInfo; $pInfo.FileName=$env:PS_QFF; $pInfo.RedirectStandardError=$true; $pInfo.UseShellExecute=$false; $pInfo.CreateNoWindow=$true; $pInfo.Arguments='-hide_banner -loglevel info -threads 0 -ss ' + $ss + ' -t 1.0 -i ' + [char]34 + $env:PS_QSRC + [char]34 + ' -ss ' + $ss + ' -t 1.0 -i ' + [char]34 + $env:PS_QOUT + [char]34 + ' -an -sn -lavfi ' + [char]34 + $flt + [char]34 + ' -f null -'; try{ $p=[System.Diagnostics.Process]::Start($pInfo); $err=$p.StandardError.ReadToEnd(); $p.WaitForExit(); $ms=[regex]::Matches($err,'All:([0-9]+(?:\.[0-9]+)?)'); if($ms.Count -gt 0){ $v=[double]::Parse($ms[$ms.Count-1].Groups[1].Value,$inv); if($v -ge 0 -and $v -le 1){ $sum+=$v; $cnt++; if($idx -eq 0 -and $v -ge 0.88){ break } } } }catch{}; $idx++ }; if($cnt -le 0){ 'GOOD|-1|n/a' } else { $avg=$sum/$cnt; $tier='LOW'; if($avg -ge 0.85){ $tier='GOOD' } elseif($avg -ge 0.80){ $tier='FALLBACK' }; $tier + [char]124 + $avg.ToString('0.000',$inv) + [char]124 + $avg.ToString('0.00',$inv) }" 2^>nul`) do (
+    set "OUT_SSIM_TIER=%%Q"
     set "OUT_SSIM_VAL=%%R"
     set "OUT_SSIM_TXT=%%S"
 )

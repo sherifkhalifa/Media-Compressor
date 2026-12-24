@@ -138,7 +138,8 @@ public class MainActivity extends Activity {
     private static final double VID_HOG_MB_PER_MIN = 30.0;
     private static final double VID_MINIHOG_MB_PER_MIN = 15.0;
     private static final double VID_SAFE_TARGET_MB_PER_MIN = 14.0;
-    private static final double VID_MIN_SSIM = 0.85;
+    private static final double VID_TARGET_SSIM = 0.85;
+    private static final double VID_MIN_SSIM = 0.80;
     private static final double VID_SUSPICIOUS_MB_PER_MIN = 5.0;
     private static final int DECODE_TAIL_SEC = 5;
     private static final double LUMA_BLACK_MAX = 20.0;
@@ -3705,10 +3706,10 @@ public class MainActivity extends Activity {
                 progressPauseBtn.setText("Pause");
                 progressPauseBtn.setTextColor(Color.WHITE);
                 GradientDrawable bg = new GradientDrawable();
-                bg.setColor(BTN_WARNING_ORANGE);
+                bg.setColor(BTN_PRIMARY_BLUE);
                 bg.setCornerRadius(dp(12));
                 GradientDrawable pr = new GradientDrawable();
-                pr.setColor(BTN_WARNING_ORANGE_PRESSED);
+                pr.setColor(BTN_PRIMARY_BLUE_PRESSED);
                 pr.setCornerRadius(dp(12));
                 StateListDrawable st = new StateListDrawable();
                 st.addState(new int[]{android.R.attr.state_pressed}, pr);
@@ -4681,13 +4682,13 @@ public class MainActivity extends Activity {
         LinearLayout ctrlRow = new LinearLayout(this);
         ctrlRow.setOrientation(LinearLayout.HORIZONTAL);
 
-        progressPauseBtn = createStyledButton(isPaused ? "Resume" : "Pause", isPaused ? BTN_SUCCESS_GREEN : BTN_WARNING_ORANGE, isPaused ? BTN_SUCCESS_GREEN_PRESSED : BTN_WARNING_ORANGE_PRESSED, Color.WHITE);
+        progressPauseBtn = createStyledButton(isPaused ? "Resume" : "Pause", isPaused ? BTN_SUCCESS_GREEN : BTN_PRIMARY_BLUE, isPaused ? BTN_SUCCESS_GREEN_PRESSED : BTN_PRIMARY_BLUE_PRESSED, Color.WHITE);
         progressPauseBtn.setOnClickListener(v -> togglePauseCompression());
         LinearLayout.LayoutParams pLeftLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
         pLeftLp.rightMargin = dp(6);
         ctrlRow.addView(progressPauseBtn, pLeftLp);
 
-        progressStopBtn = createStyledButton("Stop", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
+        progressStopBtn = createStyledButton("Stop", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
         progressStopBtn.setOnClickListener(v -> confirmStopCompression());
         LinearLayout.LayoutParams pRightLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
         pRightLp.leftMargin = dp(6);
@@ -4995,6 +4996,7 @@ public class MainActivity extends Activity {
         final String[] currentFileEtaHolder = new String[]{""};
         final String[] currentFileStageHolder = new String[]{"Starting..."};
         final long[] currentFileStartMsHolder = new long[]{0L};
+        final long[] currentFilePassStartMsHolder = new long[]{0L};
         final long[] currentFileDurMsHolder = new long[]{0L};
         final double[] totalWeightHolder = new double[]{Math.max(1, totalFiles)};
         final double[] completedWeightHolder = new double[]{0.0};
@@ -5030,12 +5032,12 @@ public class MainActivity extends Activity {
                 allEtaPart = "Time for all " + remFiles + " left: calculating...";
             }
 
-            // Refine live per-file ETA from progress fraction once file encode has started
+            // Refine live per-file ETA from current pass elapsed time (prevents 40m+ spikes when a retry resets progress)
             String fileEtaDisplay = currentFileEtaHolder[0];
-            long fileStartMs = currentFileStartMsHolder[0];
-            if (fileStartMs > 0 && currentFileFracHolder[0] >= 0.04 && currentFileFracHolder[0] < 0.99 && !currentFileIndetHolder[0]) {
-                long fElapsed = System.currentTimeMillis() - fileStartMs;
-                if (fElapsed >= 1500) {
+            long passStartMs = currentFilePassStartMsHolder[0] > 0 ? currentFilePassStartMsHolder[0] : currentFileStartMsHolder[0];
+            if (passStartMs > 0 && currentFileFracHolder[0] >= 0.08 && currentFileFracHolder[0] < 0.99 && !currentFileIndetHolder[0]) {
+                long fElapsed = System.currentTimeMillis() - passStartMs;
+                if (fElapsed >= 2500) {
                     long fRem = (long) (fElapsed * ((1.0 - currentFileFracHolder[0]) / currentFileFracHolder[0]));
                     fileEtaDisplay = "Time for this file: ~" + formatDurationShort(fRem) + " left";
                 }
@@ -5182,7 +5184,8 @@ public class MainActivity extends Activity {
                 final MediaItem item = items.get(i);
                 final int currentFileNum = i + 1;
                 final double thisWeight = itemWeights[i];
-                final String origName = item.displayName != null ? item.displayName : getFileName(item.uri);
+                final String rawOrigName = item.displayName != null ? item.displayName : getFileName(item.uri);
+                final String origName = stripBinPrefix(rawOrigName);
                 final String ext = getExtensionLower(origName);
                 File tempInputToCleanup = null;
                 String displayPath = item.uri != null ? item.uri.toString() : "";
@@ -5193,6 +5196,7 @@ public class MainActivity extends Activity {
                 currentFileInfoHolder[0] = "";
                 currentFileEtaHolder[0] = "";
                 currentFileStartMsHolder[0] = 0L;
+                currentFilePassStartMsHolder[0] = 0L;
                 currentFileDurMsHolder[0] = 0L;
                 currentFileFracHolder[0] = 0.0;
                 currentFileIndetHolder[0] = false;
@@ -5224,16 +5228,18 @@ public class MainActivity extends Activity {
                 long quickSize = queryMediaItemSize(item);
                 String origUriStr = item.uri != null ? item.uri.toString() : "";
                 boolean isOutputItself = isAlreadyOutputFile(resolvedOrigPath, origName, quickSize, item.mediaType, saveBaseDir, convertedIndex);
-                ConvertedMatch quickMatch = isOutputItself ? null : findConvertedOutputMatch(resolvedOrigPath, origUriStr, origName, quickSize, outDir, convertedIndex);
+                ConvertedMatch quickMatch = isOutputItself ? null : findConvertedOutputMatch(resolvedOrigPath, origUriStr, origName, quickSize, item.mediaType, outDir, convertedIndex);
                 boolean quickSkipOk = false;
                 if (quickMatch != null) {
                     File existingOut = new File(quickMatch.newPath);
-                    boolean outStillHog = existingOut.exists() && isExistingOutputStillHog(existingOut, item.mediaType, null);
-                    if (!outStillHog) {
-                        quickSkipOk = true;
-                    } else {
-                        currentFileStageHolder[0] = "Previous output was still HOG/MINIHOG — re-compressing...";
-                        uiHandler.post(pushUiSnapshot);
+                    if (existingOut.exists()) {
+                        boolean outStillHog = isExistingOutputStillHog(existingOut, item.mediaType, quickMatch.probedOutput);
+                        if (!outStillHog) {
+                            quickSkipOk = true;
+                        } else {
+                            currentFileStageHolder[0] = "Previous output was still HOG/MINIHOG — re-compressing...";
+                            uiHandler.post(pushUiSnapshot);
+                        }
                     }
                 } else if (isOutputItself && item.mediaType == MediaType.IMAGE) {
                     File selfImg = (resolvedOrigPath != null && !resolvedOrigPath.isEmpty()) ? new File(resolvedOrigPath) : item.sourceFile;
@@ -5316,11 +5322,11 @@ public class MainActivity extends Activity {
                     }
                     // Exclude previously converted videos ONLY if they actually pass the non-hog/non-minihog check (< 15 MB/min)
                     boolean vidIsOutput = probe.hasConvertedTag || isAlreadyOutputFile(resolvedOrigPath, origName, originalSize, item.mediaType, saveBaseDir, convertedIndex);
-                    ConvertedMatch vidMatch = vidIsOutput ? null : findConvertedOutputMatch(resolvedOrigPath, origUriStr, origName, originalSize, outDir, convertedIndex);
+                    ConvertedMatch vidMatch = vidIsOutput ? null : findConvertedOutputMatch(resolvedOrigPath, origUriStr, origName, originalSize, MediaType.VIDEO, outDir, convertedIndex);
                     boolean skipVid = false;
                     if (vidMatch != null) {
                         File existingOut = new File(vidMatch.newPath);
-                        if (existingOut.exists() && !isExistingOutputStillHog(existingOut, MediaType.VIDEO, null)) {
+                        if (existingOut.exists() && !isExistingOutputStillHog(existingOut, MediaType.VIDEO, vidMatch.probedOutput)) {
                             skipVid = true;
                         } else {
                             currentFileStageHolder[0] = "Previous output was still HOG/MINIHOG — re-compressing...";
@@ -5359,7 +5365,7 @@ public class MainActivity extends Activity {
                         origLastModifiedMs = extractDateFromFileNameMs(origName);
                     }
                     boolean imgIsOutput = isAlreadyOutputFile(resolvedOrigPath, origName, originalSize, item.mediaType, saveBaseDir, convertedIndex);
-                    ConvertedMatch imgMatch = imgIsOutput ? null : findConvertedOutputMatch(resolvedOrigPath, origUriStr, origName, originalSize, outDir, convertedIndex);
+                    ConvertedMatch imgMatch = imgIsOutput ? null : findConvertedOutputMatch(resolvedOrigPath, origUriStr, origName, originalSize, MediaType.IMAGE, outDir, convertedIndex);
                     boolean skipImg = false;
                     if (imgMatch != null) {
                         File existingOut = new File(imgMatch.newPath);
@@ -5410,34 +5416,47 @@ public class MainActivity extends Activity {
                 currentFileInfoHolder[0] = infoSb.toString();
                 uiHandler.post(pushUiSnapshot);
 
-                // Pre-conversion VideoHogDetector check (default ON)
-                if (checkBeforeConvert && inputFile != null) {
+                // Pre-conversion VideoHogDetector check (default ON; covers both direct files and SAF-streamed videos)
+                if (checkBeforeConvert && (inputFile != null || (item.mediaType == MediaType.VIDEO && probe != null && probe.durationMs > 0))) {
                     currentFileStageHolder[0] = "Checking integrity & hog score...";
                     currentFileIndetHolder[0] = true;
                     uiHandler.post(pushUiSnapshot);
 
-                    PreCheckResult check = checkMediaBeforeConversion(inputFile, originalSize, ext, item.mediaType, probe);
-                    if ("BROKEN".equals(check.status)) {
-                        brokenCount++;
-                        errorItems.add(origName + " — flagged broken (" + check.detail + ")" + (displayPath.isEmpty() ? "" : "\n   Path: " + displayPath));
-                        appendErrorLog(saveBaseDir, logLabel, "BROKEN (attempting conversion with duration check): " + check.detail);
-                        currentFileStageHolder[0] = "Broken/flagged (" + check.detail + ") — trying conversion with duration check...";
-                        uiHandler.post(pushUiSnapshot);
-                    } else if ("SUSPECT".equals(check.status)) {
-                        suspectCount++;
-                        errorItems.add(origName + " — flagged suspect (" + check.detail + ")" + (displayPath.isEmpty() ? "" : "\n   Path: " + displayPath));
-                        appendErrorLog(saveBaseDir, logLabel, "SUSPECT (attempting conversion with duration check): " + check.detail);
-                        currentFileStageHolder[0] = "Suspect (" + check.detail + ") — trying conversion with duration check...";
-                        uiHandler.post(pushUiSnapshot);
-                    } else if ("OK".equals(check.status)) {
-                        okSkippedCount++;
-                        currentFileStageHolder[0] = "Skipped (already OK — " + check.detail + ")";
-                        if (deleteTempInputAfter) inputFile.delete();
-                        completedWeightHolder[0] += thisWeight;
-                        completedFilesHolder[0] = currentFileNum;
-                        currentFileFracHolder[0] = 1.0;
-                        uiHandler.post(pushUiSnapshot);
-                        continue;
+                    if (inputFile != null) {
+                        PreCheckResult check = checkMediaBeforeConversion(inputFile, originalSize, ext, item.mediaType, probe);
+                        if ("BROKEN".equals(check.status)) {
+                            brokenCount++;
+                            errorItems.add(origName + " — flagged broken (" + check.detail + ")" + (displayPath.isEmpty() ? "" : "\n   Path: " + displayPath));
+                            appendErrorLog(saveBaseDir, logLabel, "BROKEN (attempting conversion with duration check): " + check.detail);
+                            currentFileStageHolder[0] = "Broken/flagged (" + check.detail + ") — trying conversion with duration check...";
+                            uiHandler.post(pushUiSnapshot);
+                        } else if ("SUSPECT".equals(check.status)) {
+                            suspectCount++;
+                            errorItems.add(origName + " — flagged suspect (" + check.detail + ")" + (displayPath.isEmpty() ? "" : "\n   Path: " + displayPath));
+                            appendErrorLog(saveBaseDir, logLabel, "SUSPECT (attempting conversion with duration check): " + check.detail);
+                            currentFileStageHolder[0] = "Suspect (" + check.detail + ") — trying conversion with duration check...";
+                            uiHandler.post(pushUiSnapshot);
+                        } else if ("OK".equals(check.status)) {
+                            okSkippedCount++;
+                            currentFileStageHolder[0] = "Skipped (already good compression — " + check.detail + ")";
+                            if (deleteTempInputAfter) inputFile.delete();
+                            completedWeightHolder[0] += thisWeight;
+                            completedFilesHolder[0] = currentFileNum;
+                            currentFileFracHolder[0] = 1.0;
+                            uiHandler.post(pushUiSnapshot);
+                            continue;
+                        }
+                    } else {
+                        double safMbPerMin = computeVideoMbPerMin(originalSize, probe.durationMs, probe.realBitrateBps);
+                        if (safMbPerMin > 0.0 && safMbPerMin < VID_MINIHOG_MB_PER_MIN) {
+                            okSkippedCount++;
+                            currentFileStageHolder[0] = String.format(Locale.US, "Skipped (already good compression — %.1f MB/min)", safMbPerMin);
+                            completedWeightHolder[0] += thisWeight;
+                            completedFilesHolder[0] = currentFileNum;
+                            currentFileFracHolder[0] = 1.0;
+                            uiHandler.post(pushUiSnapshot);
+                            continue;
+                        }
                     }
                 }
 
@@ -5453,8 +5472,13 @@ public class MainActivity extends Activity {
 
                 final double baseFileFrac = deleteTempInputAfter ? 0.08 : 0.0;
                 currentFileStartMsHolder[0] = System.currentTimeMillis();
+                currentFilePassStartMsHolder[0] = currentFileStartMsHolder[0];
                 final ProgressCallback fileReporter = (rawFrac, stage, indeterminate) -> {
                     double mapped = baseFileFrac + (Math.max(0.0, Math.min(1.0, rawFrac)) * (1.0 - baseFileFrac));
+                    if (mapped < currentFileFracHolder[0] - 0.15) {
+                        currentFilePassStartMsHolder[0] = System.currentTimeMillis();
+                        currentFileEtaHolder[0] = "Time for this file: recalculating retry...";
+                    }
                     currentFileFracHolder[0] = mapped;
                     currentFileStageHolder[0] = stage;
                     currentFileIndetHolder[0] = indeterminate;
@@ -6303,8 +6327,8 @@ public class MainActivity extends Activity {
         }
 
         if (!IMG_FMT_PNG.equals(fmt) && isImageFileStillHogOrMiniHog(tempImg, tmpExt)) {
-            int[] retryQuals = new int[]{72, 58, 45};
-            int[] retryMaxSides = new int[]{preset.imageMaxRes, 1920, 1440};
+            int[] retryQuals = new int[]{72, 62, 55};
+            int[] retryMaxSides = new int[]{preset.imageMaxRes, 1920, 1600};
             for (int ri = 0; ri < retryQuals.length; ri++) {
                 int rq = Math.min(preset.imageQuality, retryQuals[ri]);
                 int rs = retryMaxSides[ri];
@@ -6402,12 +6426,18 @@ public class MainActivity extends Activity {
         final String newPath;
         final String newName;
         final long newSize;
+        final VideoProbeInfo probedOutput;
 
         ConvertedMatch(String itemId, String newPath, String newName, long newSize) {
+            this(itemId, newPath, newName, newSize, null);
+        }
+
+        ConvertedMatch(String itemId, String newPath, String newName, long newSize, VideoProbeInfo probedOutput) {
             this.itemId = itemId;
             this.newPath = newPath;
             this.newName = newName;
             this.newSize = newSize;
+            this.probedOutput = probedOutput;
         }
     }
 
@@ -6520,32 +6550,70 @@ public class MainActivity extends Activity {
             String uriStr,
             String fileName,
             long fileSize,
+            MediaType mediaType,
             File outDir,
             ConvertedHistoryIndex index
     ) {
-        if (fileSize <= 0 || outDir == null || index == null || index.sourceToDestMatches.isEmpty()) {
+        if (fileSize <= 0 || outDir == null) {
             return null;
         }
         String destDirKey = normalizeDirKey(outDir.getAbsolutePath());
         if (destDirKey.isEmpty()) return null;
 
         ConvertedMatch match = null;
-        if (path != null && !path.isEmpty()) {
-            String pk = "p:" + path.trim().replace('\\', '/').toLowerCase(Locale.US) + "|" + fileSize + "|" + destDirKey;
-            match = index.sourceToDestMatches.get(pk);
+        if (index != null && !index.sourceToDestMatches.isEmpty()) {
+            if (path != null && !path.isEmpty()) {
+                String pk = "p:" + path.trim().replace('\\', '/').toLowerCase(Locale.US) + "|" + fileSize + "|" + destDirKey;
+                match = index.sourceToDestMatches.get(pk);
+            }
+            if (match == null && uriStr != null && !uriStr.isEmpty()) {
+                String uk = "u:" + uriStr.trim().toLowerCase(Locale.US) + "|" + fileSize + "|" + destDirKey;
+                match = index.sourceToDestMatches.get(uk);
+            }
+            if (match == null && fileName != null && !fileName.isEmpty()) {
+                String nk = "n:" + fileName.trim().toLowerCase(Locale.US) + "|" + fileSize + "|" + destDirKey;
+                match = index.sourceToDestMatches.get(nk);
+            }
+            if (match != null) {
+                File outF = new File(match.newPath);
+                if (!outF.exists() || outF.length() <= 0) {
+                    match = null;
+                }
+            }
         }
-        if (match == null && uriStr != null && !uriStr.isEmpty()) {
-            String uk = "u:" + uriStr.trim().toLowerCase(Locale.US) + "|" + fileSize + "|" + destDirKey;
-            match = index.sourceToDestMatches.get(uk);
-        }
-        if (match == null && fileName != null && !fileName.isEmpty()) {
-            String nk = "n:" + fileName.trim().toLowerCase(Locale.US) + "|" + fileSize + "|" + destDirKey;
-            match = index.sourceToDestMatches.get(nk);
-        }
-        if (match != null) {
-            File outF = new File(match.newPath);
-            if (!outF.exists() || outF.length() <= 0) {
-                return null;
+        // Fallback: check the actual destination folder on disk so files converted before (or outside the 200-item history) are never re-encoded
+        if (match == null && fileName != null && !fileName.isEmpty() && outDir.exists() && outDir.isDirectory()) {
+            String srcNorm = (path != null) ? path.trim().replace('\\', '/').toLowerCase(Locale.US) : "";
+            String origExt = getExtensionLower(fileName);
+            String baseName = stripExtension(fileName);
+            String cleanBase = (mediaType == MediaType.IMAGE) ? stripFakeWebpSuffix(baseName, origExt) : baseName;
+            String[] candidateExts = (mediaType == MediaType.VIDEO)
+                    ? new String[]{".mp4"}
+                    : new String[]{".webp", ".jpg", ".jpeg", ".png"};
+            for (String cExt : candidateExts) {
+                File cand = new File(outDir, cleanBase + cExt);
+                if (!cand.exists() || !cand.isFile() || cand.length() <= 0) continue;
+                String candNorm = cand.getAbsolutePath().trim().replace('\\', '/').toLowerCase(Locale.US);
+                if (!srcNorm.isEmpty() && srcNorm.equals(candNorm)) continue;
+                VideoProbeInfo cp = null;
+                if (mediaType == MediaType.VIDEO) {
+                    cp = probeVideo(cand, cand.length());
+                    boolean isConvertedOut = (cp != null && cp.hasConvertedTag) || cand.length() < fileSize;
+                    if (!isConvertedOut) continue;
+                } else {
+                    if (cand.length() >= fileSize && !".png".equals(cExt)) continue;
+                }
+                match = new ConvertedMatch("", cand.getAbsolutePath(), cand.getName(), cand.length(), cp);
+                break;
+            }
+            if (match == null && mediaType == MediaType.IMAGE) {
+                File cand = new File(outDir, cleanBase + "_webp.jpg");
+                if (cand.exists() && cand.isFile() && cand.length() > 0) {
+                    String candNorm = cand.getAbsolutePath().trim().replace('\\', '/').toLowerCase(Locale.US);
+                    if (srcNorm.isEmpty() || !srcNorm.equals(candNorm)) {
+                        match = new ConvertedMatch("", cand.getAbsolutePath(), cand.getName(), cand.length());
+                    }
+                }
             }
         }
         return match;
@@ -6778,33 +6846,34 @@ public class MainActivity extends Activity {
         if (outFile == null || !outFile.exists() || outFile.length() <= 0) return -1.0;
         if (durationMs < 3000L || outW <= 0 || outH <= 0) return -1.0;
         double durSec = durationMs / 1000.0;
-        double clipSec = 2.0;
+        double clipSec = 1.0;
         double[] offsets;
         if (durSec < 12.0) {
             offsets = new double[]{Math.max(0.2, (durSec - clipSec) * 0.5)};
         } else {
+            // Check mid-clip first; stop immediately if clearly sharp (>= 0.88) to cut SSIM time in half
             offsets = new double[]{
-                    Math.max(0.2, durSec * 0.20),
-                    Math.max(0.2, durSec * 0.50),
-                    Math.max(0.2, Math.min(durSec - clipSec - 0.2, durSec * 0.80))
+                    Math.max(0.2, (durSec - clipSec) * 0.50),
+                    Math.max(0.2, durSec * 0.25)
             };
         }
         String outQuoted = "\"" + escapeQuotes(outFile.getAbsolutePath()) + "\"";
-        String filter = "[0:v]scale=" + outW + ":" + outH + ":flags=bicubic,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[ref];"
+        String filter = "[0:v]scale=" + outW + ":" + outH + ":flags=fast_bilinear,format=yuv420p,setsar=1,setpts=PTS-STARTPTS[ref];"
                 + "[1:v]format=yuv420p,setsar=1,setpts=PTS-STARTPTS[dist];"
                 + "[ref][dist]ssim";
         double sum = 0.0;
         int count = 0;
-        for (double ss : offsets) {
+        for (int oi = 0; oi < offsets.length; oi++) {
+            double ss = offsets[oi];
             if (isPaused || isStopRequested) break;
             String origIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
             if (origIn == null) break;
             String ssStr = String.format(Locale.US, "%.2f", ss);
-            String cmd = "-hide_banner -loglevel info -ss " + ssStr + " -t " + String.format(Locale.US, "%.1f", clipSec)
+            String cmd = "-hide_banner -loglevel info -threads 0 -ss " + ssStr + " -t " + String.format(Locale.US, "%.1f", clipSec)
                     + " -i " + origIn
                     + " -ss " + ssStr + " -t " + String.format(Locale.US, "%.1f", clipSec)
                     + " -i " + outQuoted
-                    + " -lavfi \"" + filter + "\" -f null -";
+                    + " -an -sn -lavfi \"" + filter + "\" -f null -";
             try {
                 FFmpegSession s = FFmpegKit.execute(cmd);
                 if (s != null) {
@@ -6822,6 +6891,9 @@ public class MainActivity extends Activity {
                         if (last >= 0.0) {
                             sum += last;
                             count++;
+                            if (oi == 0 && last >= 0.88) {
+                                break;
+                            }
                         }
                     }
                 }
@@ -7459,7 +7531,7 @@ public class MainActivity extends Activity {
                     tempMp4.delete();
                     return null;
                 }
-                if (bestSsim >= 0.0 && bestSsim < VID_MIN_SSIM) {
+                if (bestSsim >= 0.0 && bestSsim < VID_TARGET_SSIM) {
                     File bestFile = new File(outDir, ".tmp_best_" + System.currentTimeMillis() + ".mp4");
                     if (!copyFile(tempMp4, bestFile)) {
                         bestFile = null;
@@ -7470,7 +7542,9 @@ public class MainActivity extends Activity {
                     String[] rescueCodecs = (bestLongEdge > 1280)
                             ? new String[]{lastCodecTried, backupHwCodec}
                             : new String[]{backupHwCodec};
-                    for (int ri = 0; ri < rescueCodecs.length && bestSsim < VID_MIN_SSIM; ri++) {
+                    for (int ri = 0; ri < rescueCodecs.length && bestSsim < VID_TARGET_SSIM; ri++) {
+                        // Stop after 1 rescue pass if we already reached the acceptable 80% fallback floor
+                        if (ri > 0 && bestSsim >= VID_MIN_SSIM) break;
                         String rc = rescueCodecs[ri];
                         if (rc == null || rc.isEmpty()) continue;
                         if (bestLongEdge <= 1280 && rc.equals(lastCodecTried)) continue;
@@ -7525,6 +7599,12 @@ public class MainActivity extends Activity {
                                         "LOW QUALITY (SSIM %.3f < %.2f even at 720p, %.1f MB/min, target %s, last codec %s) — rejected output; original untouched",
                                         bestSsim, VID_MIN_SSIM, bestMbPerMin, bitrateArg, lastCodecTried));
                         return null;
+                    }
+                    if (bestSsim < VID_TARGET_SSIM) {
+                        appendErrorLog(logDir, origName,
+                                String.format(Locale.US,
+                                        "ACCEPTED AT FALLBACK QUALITY (SSIM %.3f >= %.2f minimum, %.1f MB/min, target %s, codec %s)",
+                                        bestSsim, VID_MIN_SSIM, bestMbPerMin, bitrateArg, lastCodecTried));
                     }
                     if (bestFile != null && bestFile.exists()) {
                         tempMp4.delete();
@@ -8971,6 +9051,29 @@ public class MainActivity extends Activity {
         int dot = fileName.lastIndexOf('.');
         if (dot < 0 || dot == fileName.length() - 1) return "";
         return fileName.substring(dot).toLowerCase(Locale.US);
+    }
+
+    private String stripBinPrefix(String fileName) {
+        if (fileName == null || fileName.isEmpty()) return fileName;
+        String cleaned = fileName.trim();
+        // Android Gallery / MediaStore trash prefix: .trashed-1765432100-IMG_1234.jpg
+        String noTrashed = cleaned.replaceFirst("(?i)^\\.trashed-\\d+-", "");
+        if (!noTrashed.isEmpty()) cleaned = noTrashed;
+        // Super Compressor Recycle Bin prefix: bin_1765432100000_0_IMG_1234.jpg
+        String noBinFull = cleaned.replaceFirst("(?i)^bin_\\d+_\\d+_", "");
+        if (!noBinFull.equals(cleaned) && !noBinFull.isEmpty()) {
+            cleaned = noBinFull;
+        } else {
+            String noBinSimple = cleaned.replaceFirst("(?i)^bin_", "");
+            if (!noBinSimple.equals(cleaned) && !noBinSimple.isEmpty()) {
+                cleaned = noBinSimple;
+            }
+        }
+        // Guard against stripping down to just an extension like ".mp4"
+        if (cleaned.startsWith(".") && cleaned.indexOf('.', 1) < 0) {
+            return fileName;
+        }
+        return cleaned.isEmpty() ? fileName : cleaned;
     }
 
     private String stripExtension(String fileName) {
