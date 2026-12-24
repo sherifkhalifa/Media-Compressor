@@ -5436,7 +5436,7 @@ public class MainActivity extends Activity {
                             appendErrorLog(saveBaseDir, logLabel, "SUSPECT (attempting conversion with duration check): " + check.detail);
                             currentFileStageHolder[0] = "Suspect (" + check.detail + ") — trying conversion with duration check...";
                             uiHandler.post(pushUiSnapshot);
-                        } else if ("OK".equals(check.status)) {
+                        } else if ("OK".equals(check.status) && (item.mediaType != MediaType.VIDEO || ".mp4".equalsIgnoreCase(ext))) {
                             okSkippedCount++;
                             currentFileStageHolder[0] = "Skipped (already good compression — " + check.detail + ")";
                             if (deleteTempInputAfter) inputFile.delete();
@@ -5448,7 +5448,7 @@ public class MainActivity extends Activity {
                         }
                     } else {
                         double safMbPerMin = computeVideoMbPerMin(originalSize, probe.durationMs, probe.realBitrateBps);
-                        if (safMbPerMin > 0.0 && safMbPerMin < VID_MINIHOG_MB_PER_MIN) {
+                        if (safMbPerMin > 0.0 && safMbPerMin < VID_MINIHOG_MB_PER_MIN && ".mp4".equalsIgnoreCase(ext)) {
                             okSkippedCount++;
                             currentFileStageHolder[0] = String.format(Locale.US, "Skipped (already good compression — %.1f MB/min)", safMbPerMin);
                             completedWeightHolder[0] += thisWeight;
@@ -6220,8 +6220,15 @@ public class MainActivity extends Activity {
     }
 
     private String buildScaleFilter(int maxSide) {
+        return buildScaleFilter(maxSide, 0, 0);
+    }
+
+    private String buildScaleFilter(int maxSide, int srcW, int srcH) {
         if (maxSide <= 0) return "";
-        return " -vf \"scale='if(gte(iw,ih),min(" + maxSide + ",iw),-2)':'if(lt(iw,ih),min(" + maxSide + ",ih),-2)'\"";
+        if (srcW > 0 && srcH > 0 && Math.max(srcW, srcH) <= maxSide) {
+            return ""; // already within target resolution; skip CPU scaling completely
+        }
+        return " -vf \"scale='if(gte(iw,ih),min(" + maxSide + ",iw),-2)':'if(lt(iw,ih),min(" + maxSide + ",ih),-2)':flags=fast_bilinear\"";
     }
 
     private File compressImageWithPreset(
@@ -7258,7 +7265,7 @@ public class MainActivity extends Activity {
                 + "-b:v " + (recipe.bitrateBps / 1000L) + "k"
                 + " -maxrate " + (maxrateBps / 1000L) + "k"
                 + " -bufsize " + (bufsizeBps / 1000L) + "k";
-        String scaleArg = buildScaleFilter(recipe.maxRes);
+        String scaleArg = buildScaleFilter(recipe.maxRes, srcW, srcH);
         long totalBytes = 0L;
         int encCount = 0;
         double ssimSum = 0.0;
@@ -7432,6 +7439,102 @@ public class MainActivity extends Activity {
         return bestUnderCap != null ? bestUnderCap : lowestSize;
     }
 
+    /**
+     * Instant container remux (-c:v copy) for non-MP4 videos already under 15 MB/min.
+     * Copies streams cleanly into MP4 without re-encoding; returns null if container/codec is incompatible.
+     */
+    private File remuxVideoToMp4(
+            File inputFile,
+            Context appCtx,
+            Uri safSourceUri,
+            File outDir,
+            long totalDurationMs,
+            String fullMetaArg,
+            String simpleMetaArg,
+            String minTagArg,
+            boolean preserveMeta,
+            ProgressCallback reporter
+    ) {
+        if (totalDurationMs <= 0) return null;
+        File tempRemux = new File(outDir, ".tmp_remux_" + System.currentTimeMillis() + ".mp4");
+        String outQuoted = "\"" + escapeQuotes(tempRemux.getAbsolutePath()) + "\"";
+        String[] audioModes = new String[]{"-c:a copy", "-c:a aac -b:a 128k"};
+        String metaArg = preserveMeta ? fullMetaArg : minTagArg;
+        boolean remuxOk = false;
+
+        if (reporter != null) {
+            reporter.onUpdate(0.15, "Already small (< 15 MB/min) — instant remux to MP4...", true);
+        }
+
+        for (int i = 0; i < audioModes.length && !remuxOk; i++) {
+            if (isPaused || isStopRequested) {
+                tempRemux.delete();
+                return null;
+            }
+            tempRemux.delete();
+            String inQ = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
+            if (inQ == null) return null;
+            String useMeta = (i == 0) ? metaArg : (preserveMeta ? simpleMetaArg : minTagArg);
+            String cmd = "-y -hide_banner -loglevel error -fflags +genpts -i " + inQ
+                    + useMeta + " -movflags +faststart -c:v copy " + audioModes[i] + " " + outQuoted;
+            FFmpegSession s = executeTrackedFfmpeg(cmd, tempRemux);
+            if (isPaused || isStopRequested) {
+                tempRemux.delete();
+                return null;
+            }
+            remuxOk = s != null && ReturnCode.isSuccess(s.getReturnCode()) && tempRemux.exists() && tempRemux.length() > 0;
+        }
+        if (!remuxOk) {
+            tempRemux.delete();
+            return null;
+        }
+        VideoProbeInfo rp = probeVideo(tempRemux, tempRemux.length());
+        long rDur = rp != null ? rp.durationMs : 0L;
+        long maxLossMs = Math.max(2000L, Math.round(totalDurationMs * 0.02));
+        if (rDur <= 0 || (totalDurationMs - rDur) > maxLossMs) {
+            tempRemux.delete();
+            return null;
+        }
+        double rMbPerMin = computeVideoMbPerMin(tempRemux.length(), rDur, rp != null ? rp.realBitrateBps : 0L);
+        if (rMbPerMin >= VID_MINIHOG_MB_PER_MIN) {
+            tempRemux.delete();
+            return null;
+        }
+        return tempRemux;
+    }
+
+    /**
+     * Fast stream-copy tag splice after Media3 hardware transcode so original metadata and sc_converted=1 stay intact.
+     * Falls back safely to the untagged Media3 output if splicing fails.
+     */
+    private File spliceMedia3Tags(File media3Out, File inputFile, Context appCtx, Uri safSourceUri, File outDir, boolean preserveMeta) {
+        if (media3Out == null || !media3Out.exists() || media3Out.length() <= 0) return media3Out;
+        File tagged = new File(outDir, ".tmp_m3tag_" + System.currentTimeMillis() + ".mp4");
+        String m3Q = "\"" + escapeQuotes(media3Out.getAbsolutePath()) + "\"";
+        String outQ = "\"" + escapeQuotes(tagged.getAbsolutePath()) + "\"";
+        String cmd;
+        if (preserveMeta) {
+            String origQ = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
+            if (origQ != null) {
+                cmd = "-y -hide_banner -loglevel error -i " + m3Q + " -i " + origQ
+                        + " -map 0 -map_metadata 1 -c copy -movflags +use_metadata_tags -metadata " + TAG_SC_CONVERTED + "=1 " + outQ;
+            } else {
+                cmd = "-y -hide_banner -loglevel error -i " + m3Q
+                        + " -map 0 -c copy -movflags +use_metadata_tags -metadata " + TAG_SC_CONVERTED + "=1 " + outQ;
+            }
+        } else {
+            cmd = "-y -hide_banner -loglevel error -i " + m3Q
+                    + " -map 0 -c copy -movflags +use_metadata_tags -metadata " + TAG_SC_CONVERTED + "=1 " + outQ;
+        }
+        FFmpegSession s = executeTrackedFfmpeg(cmd, tagged);
+        if (s != null && ReturnCode.isSuccess(s.getReturnCode()) && tagged.exists() && tagged.length() > 0) {
+            media3Out.delete();
+            return tagged;
+        }
+        tagged.delete();
+        return media3Out;
+    }
+
     private File compressVideoWithGuard(
             File inputFile,
             Context appCtx,
@@ -7498,13 +7601,38 @@ public class MainActivity extends Activity {
             String capLbl = effectiveMaxRes <= 854 ? "480p" : (effectiveMaxRes <= 1280 ? "720p" : "1080p");
             reporter.onUpdate(0.02, "Smart downscale to " + capLbl + " for sharper quality under 15 MB/min...", false);
         }
-        String scaleArg = buildScaleFilter(effectiveMaxRes);
+        String scaleArg = buildScaleFilter(effectiveMaxRes, srcW, srcH);
         String audioArg = (forceAacForBudget || AUDIO_AAC.equals(preset.audioMode)) ? "-c:a aac -b:a 128k" : "-c:a copy";
         String fullMetaArg = preserveMeta
                 ? " -map_metadata 0 -map_chapters 0 -movflags +use_metadata_tags -metadata " + TAG_SC_CONVERTED + "=1"
                 : " -movflags +use_metadata_tags -metadata " + TAG_SC_CONVERTED + "=1";
         String simpleMetaArg = " -map_metadata 0 -movflags +use_metadata_tags -metadata " + TAG_SC_CONVERTED + "=1";
         String minTagArg = " -movflags +use_metadata_tags -metadata " + TAG_SC_CONVERTED + "=1";
+
+        // Instant container remux (-c:v copy) if video is already small (< 15 MB/min) and just needs an MP4 container
+        double origMbPerMinEarly = totalDurationMs > 0 ? computeVideoMbPerMin(originalSize, totalDurationMs, sourceVideoBitrate) : 0.0;
+        if (totalDurationMs > 0 && origMbPerMinEarly > 0.0 && origMbPerMinEarly < VID_MINIHOG_MB_PER_MIN
+                && origExt != null && !origExt.isEmpty() && !".mp4".equalsIgnoreCase(origExt)) {
+            File remuxed = remuxVideoToMp4(inputFile, appCtx, safSourceUri, outDir, totalDurationMs,
+                    fullMetaArg, simpleMetaArg, minTagArg, preserveMeta, reporter);
+            if (isPaused || isStopRequested) {
+                if (remuxed != null) remuxed.delete();
+                return null;
+            }
+            if (remuxed != null && remuxed.exists() && remuxed.length() > 0) {
+                File finalRemux = getUniqueOutputFile(outDir, baseName, ".mp4");
+                if (moveOrCopyFile(remuxed, finalRemux)) {
+                    if (preserveMeta && origLastModifiedMs > 0) {
+                        applyFileTimestamp(finalRemux, origLastModifiedMs);
+                    }
+                    if (reporter != null) {
+                        reporter.onUpdate(1.0, String.format(Locale.US, "Instant remuxed to MP4 (%.1f MB/min, zero quality loss)", origMbPerMinEarly), false);
+                    }
+                    return finalRemux;
+                }
+                remuxed.delete();
+            }
+        }
 
         // Pre-flight 3x 2s random clip check (videos >= 45s) to pick winning recipe BEFORE full encode; post-check ALWAYS runs after!
         boolean useCbrOnPass1 = false;
@@ -7520,7 +7648,7 @@ public class MainActivity extends Activity {
                 primaryCodec = picked.codec;
                 backupHwCodec = CODEC_HEVC.equals(primaryCodec) ? CODEC_H264 : CODEC_HEVC;
                 effectiveMaxRes = picked.maxRes;
-                scaleArg = buildScaleFilter(effectiveMaxRes);
+                scaleArg = buildScaleFilter(effectiveMaxRes, srcW, srcH);
                 targetBitrate = picked.bitrateBps;
                 maxrateBps = Math.max(targetBitrate + 100_000L, Math.round(targetBitrate * 1.12));
                 bufsizeBps = Math.max(targetBitrate * 2L, maxrateBps * 2L);
@@ -7539,64 +7667,174 @@ public class MainActivity extends Activity {
         }
 
         File tempMp4 = new File(outDir, ".tmp_vid_" + System.currentTimeMillis() + ".mp4");
-
-        final long finalDuration = totalDurationMs;
-        final double[] maxVidFrac = new double[]{0.02};
-        FFmpegKitConfig.enableStatisticsCallback(statistics -> {
-            if (reporter == null) return;
-            if (finalDuration > 0) {
-                double frac = ((double) statistics.getTime()) / (double) finalDuration;
-                if (frac < maxVidFrac[0]) frac = maxVidFrac[0];
-                if (frac > 0.98) frac = 0.98;
-                maxVidFrac[0] = frac;
-                int pct = (int) Math.round(frac * 100.0);
-                reporter.onUpdate(frac, "Compressing video " + currentFileNum + " of " + totalFiles + " (" + pct + "%)", false);
-            } else {
-                reporter.onUpdate(0.5, "Compressing video " + currentFileNum + " of " + totalFiles + "...", true);
-            }
-        });
-
         String outQuoted = "\"" + escapeQuotes(tempMp4.getAbsolutePath()) + "\"";
-        String pass1In = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
-        if (pass1In == null) {
-            FFmpegKitConfig.enableStatisticsCallback(null);
-            appendErrorLog(logDir, origName, "Could not open video input descriptor.");
-            return null;
-        }
 
         long lastBadBytes = 0L;
         double lastBadMbPerMin = 0.0;
         String lastCodecTried = primaryCodec;
+        boolean ok = false;
+        double outMbPerMin = 0.0;
+        boolean bloated = false;
+        FFmpegSession session = null;
+        final double[] maxVidFrac = new double[]{0.02};
 
-        // Pass 1: winning recipe (pre-checked on >= 45s videos) + strict non-hog bitrate cap + full tags
-        String pass1RcArgs = useCbrOnPass1 ? cbrRateControlArgs : rateControlArgs;
-        String basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pass1In + scaleArg;
-        FFmpegSession session = executeTrackedFfmpeg(basePrefix + fullMetaArg + " -c:v " + primaryCodec + " " + pass1RcArgs + " " + audioArg + " " + outQuoted, tempMp4);
-        if (isPaused || isStopRequested) {
-            tempMp4.delete();
-            FFmpegKitConfig.enableStatisticsCallback(null);
-            return null;
-        }
-        boolean ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
-        double outMbPerMin = ok && totalDurationMs > 0 ? computeVideoMbPerMin(tempMp4.length(), totalDurationMs, 0L) : 0.0;
-        boolean bloated = ok && ((originalSize > 0 && tempMp4.length() >= originalSize) || (totalDurationMs > 0 && outMbPerMin >= VID_MINIHOG_MB_PER_MIN));
-        if (bloated) {
-            lastBadBytes = tempMp4.length();
-            lastBadMbPerMin = outMbPerMin;
-            if (outMbPerMin >= VID_MINIHOG_MB_PER_MIN) {
-                targetBitrate = Math.max(MIN_VIDEO_BITRATE_BPS, Math.min((long) (targetBitrate * 0.78), Math.round(targetBitrate * (12.0 / outMbPerMin))));
-                maxrateBps = Math.max(targetBitrate + 100_000L, Math.round(targetBitrate * 1.1));
-                bufsizeBps = Math.max(targetBitrate * 2L, maxrateBps * 2L);
-                bitrateArg = (targetBitrate / 1000L) + "k";
-                rateControlArgs = "-b:v " + bitrateArg + " -maxrate " + (maxrateBps / 1000L) + "k -bufsize " + (bufsizeBps / 1000L) + "k";
-                cbrRateControlArgs = "-bitrate_mode cbr " + rateControlArgs;
-                int retryMaxRes = targetBitrate < 750_000L ? 854 : 1280;
-                if (effectiveMaxRes == 0 || effectiveMaxRes > retryMaxRes) {
-                    effectiveMaxRes = retryMaxRes;
-                    scaleArg = buildScaleFilter(effectiveMaxRes);
+        // Primary fast path: AndroidX Media3 Transformer zero-copy hardware pipeline (single task, no parallel tasks)
+        boolean tryMedia3 = Media3VideoEngine.isEligibleForMedia3(
+                origExt, probe != null ? probe.videoCodec : "", srcW, srcH, totalDurationMs);
+        if (tryMedia3) {
+            if (reporter != null) {
+                reporter.onUpdate(0.02, "Compressing video " + currentFileNum + " of " + totalFiles + " (Media3 hardware)...", false);
+            }
+            boolean forceAacForM3 = forceAacForBudget || AUDIO_AAC.equals(preset.audioMode);
+            Media3VideoEngine.Result m3Res = Media3VideoEngine.transcode(
+                    appCtx,
+                    inputFile,
+                    safSourceUri,
+                    tempMp4,
+                    primaryCodec,
+                    effectiveMaxRes,
+                    targetBitrate,
+                    useCbrOnPass1,
+                    forceAacForM3,
+                    srcW,
+                    srcH,
+                    frac -> {
+                        if (reporter == null) return;
+                        double clamped = Math.max(maxVidFrac[0], Math.min(0.98, frac));
+                        maxVidFrac[0] = clamped;
+                        int pct = (int) Math.round(clamped * 100.0);
+                        reporter.onUpdate(clamped, "Compressing video " + currentFileNum + " of " + totalFiles + " (" + pct + "%, Media3)", false);
+                    },
+                    () -> isPaused || isStopRequested
+            );
+            if (m3Res.cancelled || isPaused || isStopRequested) {
+                tempMp4.delete();
+                return null;
+            }
+            if (m3Res.ok && tempMp4.exists() && tempMp4.length() > 0) {
+                File taggedM3 = spliceMedia3Tags(tempMp4, inputFile, appCtx, safSourceUri, outDir, preserveMeta);
+                if (taggedM3 != null && taggedM3 != tempMp4) {
+                    if (!moveOrCopyFile(taggedM3, tempMp4)) {
+                        taggedM3.delete();
+                    }
+                }
+                VideoProbeInfo m3Probe = probeVideo(tempMp4, tempMp4.length());
+                long m3DurMs = m3Probe != null ? m3Probe.durationMs : 0L;
+                long maxLossMs = Math.max(2000L, Math.round(totalDurationMs * 0.02));
+                boolean m3Trunc = (totalDurationMs > 0 && (m3DurMs <= 0 || (totalDurationMs - m3DurMs) > maxLossMs));
+                double m3MbPerMin = (!m3Trunc && m3DurMs > 0) ? computeVideoMbPerMin(tempMp4.length(), m3DurMs, m3Probe != null ? m3Probe.realBitrateBps : 0L) : 0.0;
+                boolean m3Bloated = (originalSize > 0 && tempMp4.length() >= originalSize) || (m3DurMs > 0 && m3MbPerMin >= VID_MINIHOG_MB_PER_MIN);
+                if (!m3Trunc && !m3Bloated) {
+                    ok = true;
+                    outMbPerMin = m3MbPerMin;
+                    bloated = false;
+                    lastCodecTried = primaryCodec;
+                } else {
+                    if (m3Bloated) {
+                        lastBadBytes = tempMp4.length();
+                        lastBadMbPerMin = m3MbPerMin;
+                        if (m3MbPerMin >= VID_MINIHOG_MB_PER_MIN) {
+                            targetBitrate = Math.max(MIN_VIDEO_BITRATE_BPS, Math.min((long) (targetBitrate * 0.78), Math.round(targetBitrate * (12.0 / m3MbPerMin))));
+                            maxrateBps = Math.max(targetBitrate + 100_000L, Math.round(targetBitrate * 1.1));
+                            bufsizeBps = Math.max(targetBitrate * 2L, maxrateBps * 2L);
+                            bitrateArg = (targetBitrate / 1000L) + "k";
+                            rateControlArgs = "-b:v " + bitrateArg + " -maxrate " + (maxrateBps / 1000L) + "k -bufsize " + (bufsizeBps / 1000L) + "k";
+                            cbrRateControlArgs = "-bitrate_mode cbr " + rateControlArgs;
+                            useCbrOnPass1 = true;
+                            int retryMaxRes = targetBitrate < 750_000L ? 854 : 1280;
+                            if (effectiveMaxRes == 0 || effectiveMaxRes > retryMaxRes) {
+                                effectiveMaxRes = retryMaxRes;
+                                scaleArg = buildScaleFilter(effectiveMaxRes, srcW, srcH);
+                            }
+                        }
+                    }
+                    tempMp4.delete();
+                    maxVidFrac[0] = 0.02;
+                    if (reporter != null) {
+                        reporter.onUpdate(0.02, "Media3 output needs tighter cap — falling back to FFmpeg...", false);
+                    }
+                }
+            } else {
+                tempMp4.delete();
+                maxVidFrac[0] = 0.02;
+                if (reporter != null) {
+                    reporter.onUpdate(0.02, "Media3 unavailable for this clip — falling back to FFmpeg...", false);
                 }
             }
         }
+
+        final long finalDuration = totalDurationMs;
+        if (!ok) {
+            FFmpegKitConfig.enableStatisticsCallback(statistics -> {
+                if (reporter == null) return;
+                if (finalDuration > 0) {
+                    double frac = ((double) statistics.getTime()) / (double) finalDuration;
+                    if (frac < maxVidFrac[0]) frac = maxVidFrac[0];
+                    if (frac > 0.98) frac = 0.98;
+                    maxVidFrac[0] = frac;
+                    int pct = (int) Math.round(frac * 100.0);
+                    reporter.onUpdate(frac, "Compressing video " + currentFileNum + " of " + totalFiles + " (" + pct + "%)", false);
+                } else {
+                    reporter.onUpdate(0.5, "Compressing video " + currentFileNum + " of " + totalFiles + "...", true);
+                }
+            });
+
+            String pass1In = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
+            if (pass1In == null) {
+                FFmpegKitConfig.enableStatisticsCallback(null);
+                appendErrorLog(logDir, origName, "Could not open video input descriptor.");
+                return null;
+            }
+
+            // Pass 1: best-effort hardware decode (-hwaccel mediacodec) + winning recipe + strict non-hog cap
+            String pass1RcArgs = useCbrOnPass1 ? cbrRateControlArgs : rateControlArgs;
+            String basePrefix = "-y -hide_banner -loglevel error -hwaccel mediacodec -fflags +genpts -i " + pass1In + scaleArg;
+            session = executeTrackedFfmpeg(basePrefix + fullMetaArg + " -c:v " + primaryCodec + " " + pass1RcArgs + " " + audioArg + " " + outQuoted, tempMp4);
+            if (isPaused || isStopRequested) {
+                tempMp4.delete();
+                FFmpegKitConfig.enableStatisticsCallback(null);
+                return null;
+            }
+            ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+
+            // Pass 1b: retry with software decode if hardware decode didn't support this file
+            if (!ok) {
+                tempMp4.delete();
+                maxVidFrac[0] = 0.02;
+                String swDecIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
+                if (swDecIn != null) {
+                    basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + swDecIn + scaleArg;
+                    session = executeTrackedFfmpeg(basePrefix + fullMetaArg + " -c:v " + primaryCodec + " " + pass1RcArgs + " " + audioArg + " " + outQuoted, tempMp4);
+                    if (isPaused || isStopRequested) {
+                        tempMp4.delete();
+                        FFmpegKitConfig.enableStatisticsCallback(null);
+                        return null;
+                    }
+                    ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+                }
+            }
+
+            outMbPerMin = ok && totalDurationMs > 0 ? computeVideoMbPerMin(tempMp4.length(), totalDurationMs, 0L) : 0.0;
+            bloated = ok && ((originalSize > 0 && tempMp4.length() >= originalSize) || (totalDurationMs > 0 && outMbPerMin >= VID_MINIHOG_MB_PER_MIN));
+            if (bloated) {
+                lastBadBytes = tempMp4.length();
+                lastBadMbPerMin = outMbPerMin;
+                if (outMbPerMin >= VID_MINIHOG_MB_PER_MIN) {
+                    targetBitrate = Math.max(MIN_VIDEO_BITRATE_BPS, Math.min((long) (targetBitrate * 0.78), Math.round(targetBitrate * (12.0 / outMbPerMin))));
+                    maxrateBps = Math.max(targetBitrate + 100_000L, Math.round(targetBitrate * 1.1));
+                    bufsizeBps = Math.max(targetBitrate * 2L, maxrateBps * 2L);
+                    bitrateArg = (targetBitrate / 1000L) + "k";
+                    rateControlArgs = "-b:v " + bitrateArg + " -maxrate " + (maxrateBps / 1000L) + "k -bufsize " + (bufsizeBps / 1000L) + "k";
+                    cbrRateControlArgs = "-bitrate_mode cbr " + rateControlArgs;
+                    int retryMaxRes = targetBitrate < 750_000L ? 854 : 1280;
+                    if (effectiveMaxRes == 0 || effectiveMaxRes > retryMaxRes) {
+                        effectiveMaxRes = retryMaxRes;
+                        scaleArg = buildScaleFilter(effectiveMaxRes, srcW, srcH);
+                    }
+                }
+            }
+        }
+        String basePrefix = "";
 
         // Pass 2: audio compatibility retry if copy failed
         if ((!ok) && !forceAacForBudget && AUDIO_COPY.equals(preset.audioMode)) {

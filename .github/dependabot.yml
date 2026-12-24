@@ -6,9 +6,12 @@ updates:
       interval: "weekly"
     allow:
       - dependency-name: "dev.ffmpegkit-maintained:*"
+      - dependency-name: "androidx.media3:*"
     ignore:
       - dependency-name: "dev.ffmpegkit-maintained:*"
         versions: [">= 8.2.0"]
+      - dependency-name: "androidx.media3:*"
+        versions: [">= 1.5.0"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
