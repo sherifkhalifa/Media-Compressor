@@ -1,15 +1,33 @@
-**Super Compressor shrinks videos and photos offline on Android and Windows for anyone tired of bloated phone storage — faster and safer than basic converters with a 3-clip pre-check, zero-copy GPU encoding, strict `< 15 MB/min` size guard, and SSIM quality protection.**
+<p align="center">
+  <a href="#readme">
+    <img src="docs/app-icon.png" alt="Super Compressor Icon" width="96" height="96" />
+  </a>
+</p>
 
-![Super Compressor Preview](docs/hero-banner.svg)
+<h1 align="center">Super Compressor</h1>
 
 <p align="center">
-  <a href="obtainium://add/https://github.com/sherifkhalifa/Media-Compressor">
+  <strong>Offline batch video &amp; photo compressor for Android and Windows — 3-clip pre-check, zero-copy GPU encoding, strict <code>&lt; 15 MB/min</code> size guard, and SSIM quality protection.</strong>
+</p>
+
+<p align="center">
+  <a href="#readme">
+    <img src="docs/hero-banner.svg" alt="Super Compressor Preview" width="100%" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/sherifkhalifa/Media-Compressor">
     <img src="https://img.shields.io/badge/ADD_TO-OBTAINIUM-6A1B9A?style=for-the-badge&logo=android&logoColor=white" alt="Add to Obtainium" height="52" />
   </a>
   &nbsp;&nbsp;
   <a href="https://github.com/sherifkhalifa/Media-Compressor/releases/latest">
     <img src="https://img.shields.io/badge/DOWNLOAD_ON-GITHUB-181717?style=for-the-badge&logo=github&logoColor=white" alt="Download on GitHub" height="52" />
   </a>
+</p>
+
+<p align="center">
+  <sub>Obtainium URL: <code>https://github.com/sherifkhalifa/Media-Compressor</code></sub>
 </p>
 
 <p align="center">
@@ -67,6 +85,7 @@ Add these in **GitHub Repo → Settings / About → Topics** so users find the p
 
 ## Repository Hygiene
 
-- Only source code, documentation, and vector branding (`docs/hero-banner.svg`) are stored in this repository.
+- Only source code, documentation, and repo branding (`docs/app-icon.svg`, `docs/app-icon.png`, `docs/hero-banner.svg`, `docs/social-preview.png`) are stored in this repository.
+- To show the custom preview card when sharing the repo link on GitHub, upload `docs/social-preview.png` under **Repo Settings → General → Social preview**.
 - Personal screenshots and chat attachments are **never** uploaded or committed here.
 - Signed Android releases use `Android APK v1.0.x` (**Latest**, reserved for Obtainium); Windows releases use `windows-v1.0.x`.

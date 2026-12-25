@@ -19,9 +19,22 @@
   <circle cx="1070" cy="60" r="180" fill="#1565C0" fill-opacity="0.14"/>
   <circle cx="140" cy="390" r="160" fill="#2E7D32" fill-opacity="0.12"/>
 
-  <!-- Left header -->
-  <text x="64" y="92" fill="#FFFFFF" font-family="Segoe UI, Roboto, Arial, sans-serif" font-size="44" font-weight="800">Super Compressor</text>
-  <text x="64" y="132" fill="#CBD5E1" font-family="Segoe UI, Roboto, Arial, sans-serif" font-size="22" font-weight="500">Android (Media3 GPU + FFmpeg)  •  Windows (CUDA / QSV / AMF / CPU)</text>
+  <!-- Left header with matching Android app icon -->
+  <g transform="translate(64,46) scale(0.5926)">
+    <rect x="2" y="2" width="104" height="104" rx="22" ry="22" fill="#1565C0"/>
+    <clipPath id="heroIconClip"><rect x="2" y="2" width="104" height="104" rx="22" ry="22"/></clipPath>
+    <g clip-path="url(#heroIconClip)">
+      <path fill="#0D47A1" fill-opacity="0.45" d="M0,62L108,22L108,108L0,108Z"/>
+      <path fill="#FFFFFF" d="M41,38h26c2.76,0 5,2.24 5,5v22c0,2.76 -2.24,5 -5,5H41c-2.76,0 -5,-2.24 -5,-5V43c0,-2.76 2.24,-5 5,-5z"/>
+      <path fill="#1565C0" d="M50,47.5v13l11,-6.5z"/>
+      <path fill="none" stroke="#90CAF9" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" d="M46,24l8,8l8,-8"/>
+      <path fill="none" stroke="#90CAF9" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" d="M46,84l8,-8l8,8"/>
+      <path fill="none" stroke="#E3F2FD" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" d="M21,46l8,8l-8,8"/>
+      <path fill="none" stroke="#E3F2FD" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" d="M87,46l-8,8l8,8"/>
+    </g>
+  </g>
+  <text x="144" y="92" fill="#FFFFFF" font-family="Segoe UI, Roboto, Arial, sans-serif" font-size="44" font-weight="800">Super Compressor</text>
+  <text x="64" y="136" fill="#CBD5E1" font-family="Segoe UI, Roboto, Arial, sans-serif" font-size="22" font-weight="500">Android (Media3 GPU + FFmpeg)  •  Windows (CUDA / QSV / AMF / CPU)</text>
 
   <!-- Feature chips -->
   <rect x="64" y="164" width="218" height="42" rx="10" fill="#1E3A5F" stroke="#3B82F6" stroke-width="1"/>
@@ -55,10 +68,10 @@
   <text x="788" y="232" fill="#86EFAC" font-family="Segoe UI, Roboto, Arial, sans-serif" font-size="15" font-weight="700">71%  •  Media3 GPU  •  2.6x</text>
 
   <!-- Bottom mini buttons -->
-  <rect x="788" y="264" width="152" height="46" rx="10" fill="#1565C0"/>
-  <text x="864" y="293" text-anchor="middle" fill="#FFFFFF" font-family="Segoe UI, Roboto, Arial, sans-serif" font-size="16" font-weight="700">Pause</text>
+  <rect x="788" y="264" width="152" height="46" rx="10" fill="#FBC02D"/>
+  <text x="864" y="293" text-anchor="middle" fill="#111827" font-family="Segoe UI, Roboto, Arial, sans-serif" font-size="16" font-weight="700">Pause</text>
 
-  <rect x="958" y="264" width="152" height="46" rx="10" fill="#455A64"/>
+  <rect x="958" y="264" width="152" height="46" rx="10" fill="#D32F2F"/>
   <text x="1034" y="293" text-anchor="middle" fill="#FFFFFF" font-family="Segoe UI, Roboto, Arial, sans-serif" font-size="16" font-weight="700">Stop</text>
 
   <text x="949" y="336" text-anchor="middle" fill="#64748B" font-family="Segoe UI, Roboto, Arial, sans-serif" font-size="13">Auto-fallback to FFmpeg HW/CPU if needed</text>
