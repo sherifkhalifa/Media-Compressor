@@ -1,7 +1,8 @@
 @echo off
+if not "%~1"=="" goto :SC_MAIN
 if defined SC_NO_RELAUNCH goto :SC_MAIN
 set "SC_NO_RELAUNCH=1"
-cmd /k ""%~f0" %*"
+cmd /k ""%~f0""
 exit /b
 
 :SC_MAIN
@@ -141,7 +142,12 @@ set "IMAGE_COUNT=0"
 set "PRE_EXCLUDED_COUNT=0"
 set "HAS_INPUTS=0"
 
-if "%~1"=="" goto :AfterArgScan
+setlocal disabledelayedexpansion
+if "%~1"=="" (
+    endlocal
+    goto :AfterArgScan
+)
+endlocal
 set "HAS_INPUTS=1"
 echo Scanning selected files and folders...
 setlocal disabledelayedexpansion
@@ -679,6 +685,7 @@ if exist "!SENDTO_LNK!" (
         echo   Added "Media Compressor" to Windows Send To.
         echo   ^(Place media-compressor.ico next to this .bat for the Android icon.^)
     )
+    echo   Tip: For hundreds of files, Send To the folder instead of selecting all files.
 ) else (
     echo.
     echo   [ERROR] Could not create Windows Send To shortcut.

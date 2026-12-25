@@ -119,14 +119,11 @@ public class MainActivity extends Activity {
     private static final String CHANNEL_ID = "CompressorChannel";
 
     private static final String PREFS_NAME = "super_compressor_prefs";
-    private static final String REPO_URL = "https://github.com/sherifkhalifa/Media-Compressor";
-    private static final String REPO_RELEASES_URL = "https://github.com/sherifkhalifa/Media-Compressor/releases/latest";
-    private static final String OBTAINIUM_ADD_URL = "obtainium://add/" + REPO_URL;
     private static final String KEY_LAST_SEEN_VERSION_CODE = "last_seen_version_code";
     private static final String KEY_LAST_SEEN_VERSION_NAME = "last_seen_version_name";
     private static final String KEY_LAST_SEEN_CHANGELOG_REV = "last_seen_changelog_rev";
     private static final String KEY_HIDE_CHANGELOG_POPUP = "hide_changelog_popup";
-    private static final int CURRENT_CHANGELOG_REV = 5;
+    private static final int CURRENT_CHANGELOG_REV = 6;
     private static final String KEY_DEFAULT_PRESET = "default_preset_json";
     private static final String KEY_CUSTOM_PRESETS = "custom_presets_json";
     private static final String KEY_CUSTOM_SAVE_PATH = "custom_save_path";
@@ -1033,28 +1030,6 @@ public class MainActivity extends Activity {
         changelogBtn.setOnClickListener(v -> showChangelogDialogManual());
         root.addView(changelogBtn, createButtonLayoutParams());
 
-        LinearLayout linksRow = new LinearLayout(this);
-        linksRow.setOrientation(LinearLayout.HORIZONTAL);
-        linksRow.setWeightSum(2f);
-        LinearLayout.LayoutParams linksRowLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        linksRowLp.topMargin = dp(4);
-        linksRowLp.bottomMargin = dp(4);
-
-        Button obtainiumBtn = createStyledButton("Add to Obtainium", Color.parseColor("#6A1B9A"), Color.parseColor("#4A148C"), Color.WHITE);
-        LinearLayout.LayoutParams obtLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        obtLp.rightMargin = dp(4);
-        obtainiumBtn.setOnClickListener(v -> openExternalUrl(OBTAINIUM_ADD_URL, REPO_RELEASES_URL, "Obtainium not found — opening GitHub Releases."));
-        linksRow.addView(obtainiumBtn, obtLp);
-
-        Button githubBtn = createStyledButton("GitHub Releases", Color.parseColor("#181717"), Color.parseColor("#333333"), Color.WHITE);
-        LinearLayout.LayoutParams ghLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        ghLp.leftMargin = dp(4);
-        githubBtn.setOnClickListener(v -> openExternalUrl(REPO_RELEASES_URL, REPO_URL, "Could not open browser."));
-        linksRow.addView(githubBtn, ghLp);
-
-        root.addView(linksRow, linksRowLp);
-
         statusText = new TextView(this);
         statusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         statusText.setGravity(Gravity.CENTER);
@@ -1104,6 +1079,13 @@ public class MainActivity extends Activity {
     }
 
     private static final ChangelogEntry[] CHANGELOG_ENTRIES = new ChangelogEntry[]{
+            new ChangelogEntry(
+                    6,
+                    "Update 6 — Stronger Media3 Bitrate Control & Cleaner Home",
+                    "• Hardened Media3 GPU bitrate control: strict CBR fails fast instead of silently dropping your cap, peak bitrate is explicitly set alongside average bitrate, and a fast tighter Media3 retry (720p/480p) runs before ever falling back to FFmpeg.\n"
+                    + "• Added encoder attempt info (CBR/VBR/Native + requested kbps) to Media3 fallback notes.\n"
+                    + "• Removed Add to Obtainium and GitHub Releases buttons from inside the app (both remain on the GitHub README)."
+            ),
             new ChangelogEntry(
                     5,
                     "Update 5 — Media3 1.11.1, Auto-Updates & 4 Safe Speedups",
@@ -1252,16 +1234,8 @@ public class MainActivity extends Activity {
         hintTv.setText("You can reopen What's New or re-enable this popup anytime in Settings → About.");
         hintTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         hintTv.setTextColor(Color.parseColor("#64748B"));
-        hintTv.setPadding(0, 0, 0, dp(12));
+        hintTv.setPadding(0, 0, 0, dp(4));
         body.addView(hintTv);
-
-        Button obtBtn = createStyledButton("Add to Obtainium", Color.parseColor("#6A1B9A"), Color.parseColor("#4A148C"), Color.WHITE);
-        obtBtn.setOnClickListener(v -> openExternalUrl(OBTAINIUM_ADD_URL, REPO_RELEASES_URL, "Obtainium not found — opening GitHub Releases."));
-        body.addView(obtBtn, createButtonLayoutParams());
-
-        Button ghBtn = createStyledButton("Open GitHub Releases", Color.parseColor("#181717"), Color.parseColor("#333333"), Color.WHITE);
-        ghBtn.setOnClickListener(v -> openExternalUrl(REPO_RELEASES_URL, REPO_URL, "Could not open browser."));
-        body.addView(ghBtn, createButtonLayoutParams());
 
         scroll.addView(body);
 
@@ -1270,27 +1244,6 @@ public class MainActivity extends Activity {
                 .setView(scroll)
                 .setPositiveButton("Got it", null)
                 .show();
-    }
-
-    private void openExternalUrl(String primaryUrl, String fallbackUrl, String fallbackToast) {
-        try {
-            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(primaryUrl));
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(intent);
-        } catch (Exception ignored) {
-            if (fallbackUrl != null && !fallbackUrl.isEmpty() && !fallbackUrl.equals(primaryUrl)) {
-                try {
-                    Toast.makeText(this, fallbackToast, Toast.LENGTH_SHORT).show();
-                    Intent fb = new Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl));
-                    fb.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(fb);
-                } catch (Exception ignored2) {
-                    Toast.makeText(this, "Could not open link.", Toast.LENGTH_SHORT).show();
-                }
-            } else {
-                Toast.makeText(this, fallbackToast, Toast.LENGTH_SHORT).show();
-            }
-        }
     }
 
     private void updateMainConfigSummary() {
@@ -8290,96 +8243,129 @@ public class MainActivity extends Activity {
         boolean tryMedia3 = Media3VideoEngine.isEligibleForMedia3(
                 origExt, probe != null ? probe.videoCodec : "", srcW, srcH, totalDurationMs);
         if (tryMedia3) {
-            activeEngineLabel[0] = "Media3 GPU";
-            long m3StartMs = System.currentTimeMillis();
-            passTimerStartMs[0] = m3StartMs;
-            if (reporter != null) {
-                reporter.onUpdate(0.02, "Compressing video " + currentFileNum + " of " + totalFiles + " (2%) • " + activeEngineLabel[0], false);
-            }
             boolean isSmallAacSource = probe != null && probe.hasAudio
                     && probe.audioCodec != null && probe.audioCodec.contains("aac")
                     && probe.audioBitrateBps > 0 && probe.audioBitrateBps <= 192_000L;
             boolean forceAacForM3 = !isSmallAacSource && (forceAacForBudget || AUDIO_AAC.equals(preset.audioMode));
-            Media3VideoEngine.Result m3Res = Media3VideoEngine.transcode(
-                    appCtx,
-                    inputFile,
-                    safSourceUri,
-                    tempMp4,
-                    primaryCodec,
-                    effectiveMaxRes,
-                    targetBitrate,
-                    useCbrOnPass1,
-                    forceAacForM3,
-                    srcW,
-                    srcH,
-                    frac -> {
-                        if (reporter == null) return;
-                        double clamped = Math.max(maxVidFrac[0], Math.min(0.98, frac));
-                        maxVidFrac[0] = clamped;
-                        int pct = (int) Math.round(clamped * 100.0);
-                        String spdTxt = formatSpeedSuffix(clamped, passTimerStartMs[0], finalDurationForSpeed);
-                        reporter.onUpdate(clamped, "Compressing video " + currentFileNum + " of " + totalFiles + " (" + pct + "%) • " + activeEngineLabel[0] + spdTxt, false);
-                    },
-                    () -> isPaused || isStopRequested
-            );
-            long m3EncodeDurMs = Math.max(1L, System.currentTimeMillis() - m3StartMs);
-            if (m3Res.cancelled || isPaused || isStopRequested) {
-                tempMp4.delete();
-                return null;
-            }
-            if (m3Res.ok && tempMp4.exists() && tempMp4.length() > 0) {
-                File taggedM3 = spliceMedia3Tags(tempMp4, inputFile, appCtx, safSourceUri, outDir, preserveMeta);
-                if (taggedM3 != null && taggedM3 != tempMp4) {
-                    if (!moveOrCopyFile(taggedM3, tempMp4)) {
-                        taggedM3.delete();
-                    }
+            long m3TotalEncodeMs = 0L;
+            long m3TryBitrate = targetBitrate;
+            int m3TryMaxRes = effectiveMaxRes;
+            String m3LastAttempt = "";
+            int m3LastReqKbps = 0;
+
+            for (int m3Pass = 0; m3Pass < 2; m3Pass++) {
+                boolean isTightPass = (m3Pass == 1);
+                activeEngineLabel[0] = isTightPass ? "Media3 GPU (tight)" : "Media3 GPU";
+                maxVidFrac[0] = 0.02;
+                long m3StartMs = System.currentTimeMillis();
+                passTimerStartMs[0] = m3StartMs;
+                if (reporter != null) {
+                    String msg = isTightPass
+                            ? "Compressing video " + currentFileNum + " of " + totalFiles + " (2%) • " + activeEngineLabel[0]
+                            : "Compressing video " + currentFileNum + " of " + totalFiles + " (2%) • " + activeEngineLabel[0];
+                    reporter.onUpdate(0.02, msg, false);
                 }
-                VideoProbeInfo m3Probe = probeVideo(tempMp4, tempMp4.length());
-                long m3DurMs = m3Probe != null ? m3Probe.durationMs : 0L;
-                long maxLossMs = Math.max(2000L, Math.round(totalDurationMs * 0.02));
-                boolean m3Trunc = (totalDurationMs > 0 && (m3DurMs <= 0 || (totalDurationMs - m3DurMs) > maxLossMs));
-                double m3MbPerMin = (!m3Trunc && m3DurMs > 0) ? computeVideoMbPerMin(tempMp4.length(), m3DurMs, m3Probe != null ? m3Probe.realBitrateBps : 0L) : 0.0;
-                boolean m3Bloated = (originalSize > 0 && tempMp4.length() >= originalSize) || (m3DurMs > 0 && m3MbPerMin >= VID_MINIHOG_MB_PER_MIN);
-                if (!m3Trunc && !m3Bloated) {
-                    ok = true;
-                    m3CachedProbe = m3Probe;
-                    outMbPerMin = m3MbPerMin;
-                    bloated = false;
-                    lastCodecTried = primaryCodec;
-                    winningEncodeMs = m3EncodeDurMs;
-                    if (outMethod != null && outMethod.length > 0) {
-                        outMethod[0] = "Media3 GPU";
+                Media3VideoEngine.Result m3Res = Media3VideoEngine.transcode(
+                        appCtx,
+                        inputFile,
+                        safSourceUri,
+                        tempMp4,
+                        primaryCodec,
+                        m3TryMaxRes,
+                        m3TryBitrate,
+                        useCbrOnPass1,
+                        forceAacForM3,
+                        srcW,
+                        srcH,
+                        isTightPass,
+                        frac -> {
+                            if (reporter == null) return;
+                            double clamped = Math.max(maxVidFrac[0], Math.min(0.98, frac));
+                            maxVidFrac[0] = clamped;
+                            int pct = (int) Math.round(clamped * 100.0);
+                            String spdTxt = formatSpeedSuffix(clamped, passTimerStartMs[0], finalDurationForSpeed);
+                            reporter.onUpdate(clamped, "Compressing video " + currentFileNum + " of " + totalFiles + " (" + pct + "%) • " + activeEngineLabel[0] + spdTxt, false);
+                        },
+                        () -> isPaused || isStopRequested
+                );
+                m3TotalEncodeMs += Math.max(1L, System.currentTimeMillis() - m3StartMs);
+                m3LastAttempt = (m3Res.attemptUsed != null && !m3Res.attemptUsed.isEmpty()) ? m3Res.attemptUsed : "";
+                m3LastReqKbps = m3Res.requestedBitrateBps > 0 ? (m3Res.requestedBitrateBps / 1000) : (int) (m3TryBitrate / 1000L);
+                if (m3Res.cancelled || isPaused || isStopRequested) {
+                    tempMp4.delete();
+                    return null;
+                }
+                if (m3Res.ok && tempMp4.exists() && tempMp4.length() > 0) {
+                    File taggedM3 = spliceMedia3Tags(tempMp4, inputFile, appCtx, safSourceUri, outDir, preserveMeta);
+                    if (taggedM3 != null && taggedM3 != tempMp4) {
+                        if (!moveOrCopyFile(taggedM3, tempMp4)) {
+                            taggedM3.delete();
+                        }
                     }
-                    if (outEncodeMs != null && outEncodeMs.length > 0) {
-                        outEncodeMs[0] = winningEncodeMs;
+                    VideoProbeInfo m3Probe = probeVideo(tempMp4, tempMp4.length());
+                    long m3DurMs = m3Probe != null ? m3Probe.durationMs : 0L;
+                    long maxLossMs = Math.max(2000L, Math.round(totalDurationMs * 0.02));
+                    boolean m3Trunc = (totalDurationMs > 0 && (m3DurMs <= 0 || (totalDurationMs - m3DurMs) > maxLossMs));
+                    double m3MbPerMin = (!m3Trunc && m3DurMs > 0) ? computeVideoMbPerMin(tempMp4.length(), m3DurMs, m3Probe != null ? m3Probe.realBitrateBps : 0L) : 0.0;
+                    boolean m3Bloated = (originalSize > 0 && tempMp4.length() >= originalSize) || (m3DurMs > 0 && m3MbPerMin >= VID_MINIHOG_MB_PER_MIN);
+                    if (!m3Trunc && !m3Bloated) {
+                        ok = true;
+                        m3CachedProbe = m3Probe;
+                        outMbPerMin = m3MbPerMin;
+                        bloated = false;
+                        lastCodecTried = primaryCodec;
+                        winningEncodeMs = m3TotalEncodeMs;
+                        if (outMethod != null && outMethod.length > 0) {
+                            outMethod[0] = isTightPass ? "Media3 GPU (tight)" : "Media3 GPU";
+                        }
+                        if (outEncodeMs != null && outEncodeMs.length > 0) {
+                            outEncodeMs[0] = winningEncodeMs;
+                        }
+                        break;
                     }
-                } else {
+
                     m3BloatedRetry = m3Bloated;
-                    long m3ReqKbps = targetBitrate / 1000L;
                     double m3BySize = m3DurMs > 0 ? (tempMp4.length() / 1048576.0) / ((m3DurMs / 1000.0) / 60.0) : 0.0;
                     double m3ByHdr = (m3Probe != null && m3Probe.streamBitrateBps > 0) ? ((m3Probe.streamBitrateBps * 60.0 / 8.0) / 1048576.0) : 0.0;
                     if (m3Bloated) {
                         lastBadBytes = tempMp4.length();
                         lastBadMbPerMin = m3MbPerMin;
-                        if (m3MbPerMin >= VID_MINIHOG_MB_PER_MIN) {
-                            targetBitrate = Math.max(MIN_VIDEO_BITRATE_BPS, Math.min((long) (targetBitrate * 0.78), Math.round(targetBitrate * (12.0 / m3MbPerMin))));
+                        long scaledTight = m3MbPerMin > 0.0
+                                ? Math.round(m3TryBitrate * (10.5 / m3MbPerMin))
+                                : (long) (m3TryBitrate * 0.72);
+                        long nextBitrate = Math.max(MIN_VIDEO_BITRATE_BPS, Math.min((long) (m3TryBitrate * 0.72), scaledTight));
+                        int nextMaxRes = nextBitrate < 750_000L ? 854 : 1280;
+                        if (m3Pass == 0 && !m3Trunc) {
+                            // Try one tighter Media3 GPU pass (720p/480p + proportional CBR cap) before falling back to FFmpeg.
+                            m3TryBitrate = nextBitrate;
+                            if (m3TryMaxRes == 0 || m3TryMaxRes > nextMaxRes) {
+                                m3TryMaxRes = nextMaxRes;
+                            }
+                            tempMp4.delete();
+                            if (reporter != null) {
+                                reporter.onUpdate(0.02, String.format(Locale.US, "Media3 output was %.1f MB/min — retrying tighter Media3 pass (%dk)...", m3MbPerMin, m3TryBitrate / 1000L), false);
+                            }
+                            continue;
+                        }
+                        if (m3MbPerMin >= VID_MINIHOG_MB_PER_MIN || (originalSize > 0 && tempMp4.length() >= originalSize)) {
+                            targetBitrate = nextBitrate;
                             maxrateBps = Math.max(targetBitrate + 100_000L, Math.round(targetBitrate * 1.1));
                             bufsizeBps = Math.max(targetBitrate * 2L, maxrateBps * 2L);
                             bitrateArg = (targetBitrate / 1000L) + "k";
                             rateControlArgs = "-b:v " + bitrateArg + " -maxrate " + (maxrateBps / 1000L) + "k -bufsize " + (bufsizeBps / 1000L) + "k";
                             cbrRateControlArgs = "-bitrate_mode cbr " + rateControlArgs;
                             useCbrOnPass1 = true;
-                            int retryMaxRes = targetBitrate < 750_000L ? 854 : 1280;
-                            if (effectiveMaxRes == 0 || effectiveMaxRes > retryMaxRes) {
-                                effectiveMaxRes = retryMaxRes;
+                            if (effectiveMaxRes == 0 || effectiveMaxRes > nextMaxRes) {
+                                effectiveMaxRes = nextMaxRes;
                                 scaleArg = buildScaleFilter(effectiveMaxRes, srcW, srcH);
                             }
                         }
                     }
+                    String attTag = m3LastAttempt.isEmpty() ? "" : (" [" + m3LastAttempt + "]");
                     String m3Reason = m3Trunc
-                            ? "Media3 → FFmpeg: output was truncated (missing frames/duration)"
-                            : String.format(Locale.US, "Media3 → FFmpeg: %.1f MB/min (file %.2f MB, size %.1f / hdr %.1f, req %dk) — retrying tighter cap",
-                                    m3MbPerMin, tempMp4.length() / 1048576.0, m3BySize, m3ByHdr, m3ReqKbps);
+                            ? ("Media3 → FFmpeg" + attTag + ": output was truncated (missing frames/duration)")
+                            : String.format(Locale.US, "Media3 → FFmpeg%s: %.1f MB/min (file %.2f MB, size %.1f / hdr %.1f, req %dk) — retrying tighter cap",
+                                    attTag, m3MbPerMin, tempMp4.length() / 1048576.0, m3BySize, m3ByHdr, m3LastReqKbps);
                     appendErrorLog(logDir, origName, m3Reason);
                     if (outNotice != null && outNotice.length > 0) {
                         outNotice[0] = m3Reason;
@@ -8392,26 +8378,29 @@ public class MainActivity extends Activity {
                     if (reporter != null) {
                         reporter.onUpdate(0.02, "Media3 output needs tighter cap — falling back to FFmpeg...", false);
                     }
-                }
-            } else {
-                String rawErr = (m3Res.error != null && !m3Res.error.trim().isEmpty())
-                        ? m3Res.error.trim().replace('\r', ' ').replace('\n', ' ')
-                        : "unsupported format or hardware encoder error";
-                if (rawErr.length() > 220) {
-                    rawErr = rawErr.substring(0, 217) + "...";
-                }
-                String m3SkipReason = "Media3 → FFmpeg: " + rawErr;
-                appendErrorLog(logDir, origName, m3SkipReason);
-                if (outNotice != null && outNotice.length > 0) {
-                    outNotice[0] = m3SkipReason;
-                }
-                if (noticeCallback != null) {
-                    noticeCallback.onNotice(m3SkipReason);
-                }
-                tempMp4.delete();
-                maxVidFrac[0] = 0.02;
-                if (reporter != null) {
-                    reporter.onUpdate(0.02, "Media3 unavailable for this clip — falling back to FFmpeg...", false);
+                    break;
+                } else {
+                    String rawErr = (m3Res.error != null && !m3Res.error.trim().isEmpty())
+                            ? m3Res.error.trim().replace('\r', ' ').replace('\n', ' ')
+                            : "unsupported format or hardware encoder error";
+                    if (rawErr.length() > 220) {
+                        rawErr = rawErr.substring(0, 217) + "...";
+                    }
+                    String attTag = m3LastAttempt.isEmpty() ? "" : (" [" + m3LastAttempt + "]");
+                    String m3SkipReason = "Media3 → FFmpeg" + attTag + ": " + rawErr;
+                    appendErrorLog(logDir, origName, m3SkipReason);
+                    if (outNotice != null && outNotice.length > 0) {
+                        outNotice[0] = m3SkipReason;
+                    }
+                    if (noticeCallback != null) {
+                        noticeCallback.onNotice(m3SkipReason);
+                    }
+                    tempMp4.delete();
+                    maxVidFrac[0] = 0.02;
+                    if (reporter != null) {
+                        reporter.onUpdate(0.02, "Media3 unavailable for this clip — falling back to FFmpeg...", false);
+                    }
+                    break;
                 }
             }
         }

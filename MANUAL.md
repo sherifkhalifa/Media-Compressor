@@ -40,7 +40,7 @@
 ## 3. Android App Guide
 
 ### Install & Update
-- **Obtainium (Recommended):** Use the **Add to Obtainium** button in `README.md` or inside the app's **What's New** dialog.
+- **Obtainium (Recommended):** Use the **Add to Obtainium** badge in `README.md` on GitHub.
   - Repo URL: `https://github.com/sherifkhalifa/Media-Compressor`
   - Android release tags (`Android APK v1.0.x`) are marked **Latest**, while Windows releases use separate tags (`windows-v1.0.x`) so Obtainium never conflicts.
 - **Manual APK:** Download `app-arm64-v8a-release.apk` from [Releases](https://github.com/sherifkhalifa/Media-Compressor/releases/latest).
@@ -52,7 +52,7 @@
 - **Open Save Folder:** Opens `/storage/emulated/0/DCIM/Compressed/` (or your custom save path).
 - **Compression History:** View saved MB/%, browse converted outputs vs. originals, and manage the **30-Day Recycle Bin** (auto-strips `bin_` / `.trashed-` prefixes when sharing).
 - **Settings:** Presets (Basic / Advanced), Save Location, Dates & Metadata, Auto-delete to Bin, Pre-check, and JSON Backup/Restore.
-- **What's New / Obtainium / GitHub:** Check version changes (`Previous → New`) anytime and open Obtainium or GitHub directly.
+- **What's New / Changelog:** Check version changes (`Previous → New`) anytime.
 
 ### Share Sheet
 Share 1 or more photos, videos, or `.ts` files to **Super Compressor** for a 1-tap **Compress** confirmation window (with **Change Preset**, **Change Save**, and **Auto-start on Share**).
@@ -72,7 +72,7 @@ Share 1 or more photos, videos, or `.ts` files to **Super Compressor** for a 1-t
 3. If FFmpeg is missing, download the latest release zip from https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases (smallest Windows build, not `master`).
 
 ### Usage
-- Drag and drop files or folders onto `SuperCompressor.bat`, or add a shortcut inside `shell:sendto` for right-click **Send to**.
+- Drag and drop files or folders onto `SuperCompressor.bat`, or use **`[M]` Add to Send To** for right-click **Send to → Media Compressor**. For hundreds of files, send the **folder** instead of selecting all files at once so Explorer never hits its shell command limit.
 - Outputs go to `compressed-bat\<ParentFolder>\` and open automatically in File Explorer when done.
 - Pure ASCII + CRLF batch script with GPU detection (`NVIDIA NVENC`, `Intel QSV`, `AMD AMF`) and automatic CPU fallback (`libx265` / `libx264`).
 

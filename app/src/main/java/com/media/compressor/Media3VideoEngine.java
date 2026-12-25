@@ -56,11 +56,19 @@ final class Media3VideoEngine {
         final boolean ok;
         final boolean cancelled;
         final String error;
+        final String attemptUsed;
+        final int requestedBitrateBps;
 
         Result(boolean ok, boolean cancelled, String error) {
+            this(ok, cancelled, error, "", 0);
+        }
+
+        Result(boolean ok, boolean cancelled, String error, String attemptUsed, int requestedBitrateBps) {
             this.ok = ok;
             this.cancelled = cancelled;
             this.error = error;
+            this.attemptUsed = attemptUsed != null ? attemptUsed : "";
+            this.requestedBitrateBps = requestedBitrateBps;
         }
     }
 
@@ -137,6 +145,27 @@ final class Media3VideoEngine {
             ProgressListener progressListener,
             CancelCheck cancelCheck
     ) {
+        return transcode(appCtx, inputFile, safUri, outputFile, targetCodec, maxRes, bitrateBps,
+                useCbr, forceAac, srcWidth, srcHeight, false, progressListener, cancelCheck);
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
+    static Result transcode(
+            Context appCtx,
+            File inputFile,
+            Uri safUri,
+            File outputFile,
+            String targetCodec,
+            int maxRes,
+            long bitrateBps,
+            boolean useCbr,
+            boolean forceAac,
+            int srcWidth,
+            int srcHeight,
+            boolean isTightRetry,
+            ProgressListener progressListener,
+            CancelCheck cancelCheck
+    ) {
         if (appCtx == null || outputFile == null || (inputFile == null && safUri == null)) {
             return new Result(false, false, "Missing input or output for Media3.");
         }
@@ -149,11 +178,40 @@ final class Media3VideoEngine {
                 ? MimeTypes.VIDEO_H264
                 : MimeTypes.VIDEO_H265;
         final int safeBitrate = (int) Math.max(350_000L, Math.min(Integer.MAX_VALUE, bitrateBps));
-        // Give hardware encoders safe headroom below the strict 15.0 MB/min cap so short/high-motion clips don't overshoot.
-        final int cbrBitrate = safeBitrate > 1_200_000
-                ? (int) Math.max(350_000L, Math.round(safeBitrate * 0.90))
-                : safeBitrate;
-        final int vbrBitrate = (int) Math.max(350_000L, Math.round(safeBitrate * 0.80));
+
+        // Leave headroom below the strict 15.0 MB/min cap so short/high-motion clips don't overshoot.
+        final int cbrBitrate;
+        final int cbrPeak;
+        final int vbrBitrate;
+        final int vbrPeak;
+        final int nativeBitrate;
+        final int nativePeak;
+        final String label1;
+        final String label2;
+        final String label3;
+        if (isTightRetry) {
+            cbrBitrate = safeBitrate;
+            cbrPeak = safeBitrate;
+            vbrBitrate = (int) Math.max(350_000L, Math.round(safeBitrate * 0.88));
+            vbrPeak = (int) Math.max(vbrBitrate, Math.round(vbrBitrate * 1.05));
+            nativeBitrate = (int) Math.max(350_000L, Math.round(safeBitrate * 0.82));
+            nativePeak = (int) Math.max(nativeBitrate, Math.round(nativeBitrate * 1.05));
+            label1 = "CBR-tight";
+            label2 = "VBR-tight";
+            label3 = "Native-tight";
+        } else {
+            cbrBitrate = safeBitrate > 1_000_000
+                    ? (int) Math.max(350_000L, Math.round(safeBitrate * 0.82))
+                    : (int) Math.max(350_000L, Math.round(safeBitrate * 0.90));
+            cbrPeak = cbrBitrate;
+            vbrBitrate = (int) Math.max(350_000L, Math.round(safeBitrate * 0.72));
+            vbrPeak = (int) Math.max(vbrBitrate, Math.round(vbrBitrate * 1.10));
+            nativeBitrate = (int) Math.max(350_000L, Math.round(safeBitrate * 0.68));
+            nativePeak = (int) Math.max(nativeBitrate, Math.round(nativeBitrate * 1.10));
+            label1 = "CBR";
+            label2 = "VBR";
+            label3 = "Native";
+        }
 
         // Compute display dimensions accounting for rotation metadata so portrait videos scale accurately.
         int dispW = srcWidth;
@@ -176,16 +234,17 @@ final class Media3VideoEngine {
             }
         }
 
-        // Attempt 1: CBR mode with sanitized format (keeps hardware encoders tightly under 15 MB/min).
+        // Attempt 1: strict CBR with enableFallback=false so Media3 fails fast instead of silently
+        // dropping our bitrate cap and encoding a bloated file on chipsets that reject CBR.
         Result firstRes = runSingleAttempt(
-                appCtx, inputUri, outputFile, videoMime, cbrBitrate,
+                appCtx, inputUri, outputFile, videoMime, cbrBitrate, cbrPeak,
                 MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
-                true, false, forceAac, videoEffects, progressListener, cancelCheck);
+                true, false, isTightRetry, forceAac, label1, videoEffects, progressListener, cancelCheck);
         if (firstRes.ok || firstRes.cancelled) {
             return firstRes;
         }
 
-        // Attempt 2: VBR at tighter 0.80x bitrate + SDR BT.709 color normalization (if chipset rejects CBR or source tags).
+        // Attempt 2: VBR at tighter bitrate + SDR BT.709 color normalization (if chipset rejects CBR or source tags).
         if (cancelCheck != null && cancelCheck.isCancelled()) {
             if (outputFile.exists()) outputFile.delete();
             return new Result(false, true, "Cancelled");
@@ -194,14 +253,14 @@ final class Media3VideoEngine {
             outputFile.delete();
         }
         Result secondRes = runSingleAttempt(
-                appCtx, inputUri, outputFile, videoMime, vbrBitrate,
+                appCtx, inputUri, outputFile, videoMime, vbrBitrate, vbrPeak,
                 MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
-                true, true, forceAac, videoEffects, progressListener, cancelCheck);
+                true, true, true, forceAac, label2, videoEffects, progressListener, cancelCheck);
         if (secondRes.ok || secondRes.cancelled) {
             return secondRes;
         }
 
-        // Attempt 3: let encoder pick its native bitrate mode at tighter 0.75x bitrate + SDR BT.709.
+        // Attempt 3: let encoder pick its native bitrate mode at tighter bitrate + SDR BT.709.
         if (cancelCheck != null && cancelCheck.isCancelled()) {
             if (outputFile.exists()) outputFile.delete();
             return new Result(false, true, "Cancelled");
@@ -209,11 +268,10 @@ final class Media3VideoEngine {
         if (outputFile.exists()) {
             outputFile.delete();
         }
-        final int nativeBitrate = (int) Math.max(350_000L, Math.round(safeBitrate * 0.75));
         Result thirdRes = runSingleAttempt(
-                appCtx, inputUri, outputFile, videoMime, nativeBitrate,
+                appCtx, inputUri, outputFile, videoMime, nativeBitrate, nativePeak,
                 MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
-                false, true, forceAac, videoEffects, progressListener, cancelCheck);
+                false, true, true, forceAac, label3, videoEffects, progressListener, cancelCheck);
         if (thirdRes.ok || thirdRes.cancelled) {
             return thirdRes;
         }
@@ -221,7 +279,7 @@ final class Media3VideoEngine {
         if (thirdRes.error != null && !thirdRes.error.isEmpty() && !thirdRes.error.equals(firstRes.error)) {
             combined = "1) " + firstRes.error + " | 3) " + thirdRes.error;
         }
-        return new Result(false, false, combined);
+        return new Result(false, false, combined, label3, nativeBitrate);
     }
 
     @OptIn(markerClass = UnstableApi.class)
@@ -229,11 +287,13 @@ final class Media3VideoEngine {
         private final Codec.EncoderFactory delegate;
         private final boolean normalizeSdrColor;
         private final int targetBitrateBps;
+        private final int peakBitrateBps;
 
-        SanitizingEncoderFactory(Codec.EncoderFactory delegate, boolean normalizeSdrColor, int targetBitrateBps) {
+        SanitizingEncoderFactory(Codec.EncoderFactory delegate, boolean normalizeSdrColor, int targetBitrateBps, int peakBitrateBps) {
             this.delegate = delegate;
             this.normalizeSdrColor = normalizeSdrColor;
             this.targetBitrateBps = targetBitrateBps;
+            this.peakBitrateBps = peakBitrateBps;
         }
 
         @Override
@@ -246,9 +306,13 @@ final class Media3VideoEngine {
             Format.Builder fb = format.buildUpon();
             boolean changed = false;
 
-            // Ensure target average bitrate is explicitly applied on chipsets that otherwise retain source bitrate.
+            // Ensure target average and peak bitrates are explicitly applied on chipsets that otherwise retain source bitrate.
             if (targetBitrateBps > 0 && format.averageBitrate != targetBitrateBps) {
                 fb.setAverageBitrate(targetBitrateBps);
+                changed = true;
+            }
+            if (peakBitrateBps > 0 && format.peakBitrate != peakBitrateBps) {
+                fb.setPeakBitrate(peakBitrateBps);
                 changed = true;
             }
 
@@ -342,10 +406,13 @@ final class Media3VideoEngine {
             File outputFile,
             String videoMime,
             int safeBitrate,
+            int peakBitrate,
             int bitrateMode,
             boolean forceBitrateMode,
+            boolean enableFallback,
             boolean normalizeSdrColor,
             boolean forceAac,
+            String attemptLabel,
             List<Effect> videoEffects,
             ProgressListener progressListener,
             CancelCheck cancelCheck
@@ -353,7 +420,7 @@ final class Media3VideoEngine {
         final Handler mainHandler = new Handler(Looper.getMainLooper());
         final CountDownLatch latch = new CountDownLatch(1);
         final AtomicBoolean finished = new AtomicBoolean(false);
-        final AtomicReference<Result> resultRef = new AtomicReference<>(new Result(false, false, "Media3 did not finish."));
+        final AtomicReference<Result> resultRef = new AtomicReference<>(new Result(false, false, "Media3 did not finish.", attemptLabel, safeBitrate));
         final AtomicReference<Transformer> transformerRef = new AtomicReference<>(null);
         final ProgressHolder progressHolder = new ProgressHolder();
 
@@ -369,7 +436,7 @@ final class Media3VideoEngine {
                         } catch (Throwable ignored) {
                         }
                         if (outputFile.exists()) outputFile.delete();
-                        resultRef.set(new Result(false, true, "Cancelled"));
+                        resultRef.set(new Result(false, true, "Cancelled", attemptLabel, safeBitrate));
                         latch.countDown();
                     }
                     return;
@@ -394,7 +461,7 @@ final class Media3VideoEngine {
             try {
                 if (cancelCheck != null && cancelCheck.isCancelled()) {
                     if (finished.compareAndSet(false, true)) {
-                        resultRef.set(new Result(false, true, "Cancelled"));
+                        resultRef.set(new Result(false, true, "Cancelled", attemptLabel, safeBitrate));
                         latch.countDown();
                     }
                     return;
@@ -409,10 +476,10 @@ final class Media3VideoEngine {
 
                 DefaultEncoderFactory baseEncoderFactory = new DefaultEncoderFactory.Builder(appCtx)
                         .setRequestedVideoEncoderSettings(encoderSettings)
-                        .setEnableFallback(true)
+                        .setEnableFallback(enableFallback)
                         .build();
 
-                Codec.EncoderFactory encoderFactory = new SanitizingEncoderFactory(baseEncoderFactory, normalizeSdrColor, safeBitrate);
+                Codec.EncoderFactory encoderFactory = new SanitizingEncoderFactory(baseEncoderFactory, normalizeSdrColor, safeBitrate, peakBitrate);
 
                 Transformer.Builder tb = new Transformer.Builder(appCtx)
                         .setEncoderFactory(encoderFactory)
@@ -426,7 +493,7 @@ final class Media3VideoEngine {
                     public void onCompleted(Composition composition, ExportResult exportResult) {
                         if (finished.compareAndSet(false, true)) {
                             boolean hasFile = outputFile.exists() && outputFile.length() > 0;
-                            resultRef.set(new Result(hasFile, false, hasFile ? "" : "Media3 produced empty output."));
+                            resultRef.set(new Result(hasFile, false, hasFile ? "" : "Media3 produced empty output.", attemptLabel, safeBitrate));
                             latch.countDown();
                         }
                     }
@@ -435,7 +502,7 @@ final class Media3VideoEngine {
                     public void onError(Composition composition, ExportResult exportResult, ExportException exportException) {
                         if (finished.compareAndSet(false, true)) {
                             if (outputFile.exists()) outputFile.delete();
-                            resultRef.set(new Result(false, false, formatExportError(exportException, videoMime)));
+                            resultRef.set(new Result(false, false, formatExportError(exportException, videoMime), attemptLabel, safeBitrate));
                             latch.countDown();
                         }
                     }
@@ -457,7 +524,7 @@ final class Media3VideoEngine {
                 if (finished.compareAndSet(false, true)) {
                     if (outputFile.exists()) outputFile.delete();
                     String msg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
-                    resultRef.set(new Result(false, false, msg));
+                    resultRef.set(new Result(false, false, msg, attemptLabel, safeBitrate));
                     latch.countDown();
                 }
             }
@@ -476,7 +543,7 @@ final class Media3VideoEngine {
                     }
                 });
                 if (outputFile.exists()) outputFile.delete();
-                resultRef.set(new Result(false, true, "Interrupted"));
+                resultRef.set(new Result(false, true, "Interrupted", attemptLabel, safeBitrate));
             }
         } finally {
             mainHandler.removeCallbacks(pollRunnable);

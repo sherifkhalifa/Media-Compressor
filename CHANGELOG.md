@@ -5,6 +5,8 @@ All notable changes to **Super Compressor** (Android & Windows) are documented h
 ## Unreleased / Latest Build (Media3 + Pre-Flight Speed Update)
 
 ### Android
+- **Hardened Media3 GPU bitrate control & retry:** strict CBR uses `enableFallback=false` so chipsets fail fast instead of silently dropping the bitrate cap, explicitly sets peak bitrate alongside average bitrate, adds a fast tighter Media3 GPU retry (`720p`/`480p`) before ever falling back to FFmpeg, and logs the encoder attempt (`CBR`/`VBR`/`Native` + requested `kbps`).
+- **Removed Add to Obtainium and GitHub Releases buttons from inside the app** (both remain prominently in `README.md` on GitHub).
 - **Upgraded AndroidX Media3 Transformer to `1.11.1`** with `compileSdk 36` (keeping `targetSdk 34` so the button layout stays unchanged) and AGP `8.10.1` / Gradle `8.11.1`.
 - **Unlocked GitHub Dependabot auto-updates** for the latest minor/patch FFmpegKit and Media3 releases by removing the `< 8.2.0` and `< 1.5.0` caps (`semver-major` jumps stay blocked; every PR still test-builds before auto-merging to trigger a new Obtainium release).
 - **Applied 4 safe video speedups:** reused Media3's finished video probe instead of probing twice, skipped audio re-encoding on Media3 when the source is already small AAC (`<= 192 kbps`), sped up the final SSIM check with `-hwaccel mediacodec` (CPU fallback) + `fps=5` sampling (keeping the same `0.85`/`0.80` guards), and added `-hwaccel mediacodec` (CPU fallback) + `fps=5` SSIM to the FFmpeg fallback pre-check.
@@ -20,10 +22,11 @@ All notable changes to **Super Compressor** (Android & Windows) are documented h
 - **Added live engine & speed readout** during every encode (`Media3 GPU • 2.4x`, `FFmpeg HW HEVC • 1.9x`, `FFmpeg CPU dec`, `FFmpeg SW mpeg4`) plus error-log reason when Media3 falls back.
 - **Added instant container remux (`-c:v copy`)** for non-MP4 videos already under `15.0 MB/min`.
 - **Added 3× 2s stratified-random pre-flight check** (`>= 45s` videos) to pick the winning resolution/bitrate/codec before encoding once; mandatory post-encode checks always run afterward.
-- **Upgraded What's New changelog popup** to compare previous vs. new updates and show all missed changes when skipping 2+ versions, added a **"Don't show automatically after updates"** checkbox, added a **What's New / Changelog** button and matching checkbox under **Settings → About**, and kept **Add to Obtainium** and **GitHub** buttons.
+- **Upgraded What's New changelog popup** to compare previous vs. new updates and show all missed changes when skipping 2+ versions, added a **"Don't show automatically after updates"** checkbox, and added a **What's New / Changelog** button and matching checkbox under **Settings → About**.
 - **Added Dependabot auto-update** for `dev.ffmpegkit-maintained:*` and `androidx.media3:*` (major jumps blocked in `dependabot-auto-merge.yml`).
 
 ### Windows (`windows/SuperCompressor.bat`)
+- **Fixed crash / flash-close on large Send To selections** by bypassing the `cmd /k "%*"` relaunch wrapper whenever files or folders are passed (avoiding Windows' 8,191-character relaunch limit), hardening the first-argument check against `!` in filenames, and adding a tip to Send To the folder for hundreds of files.
 - **Added `[M]` Add to Send To option** creating a **`Media Compressor`** shortcut (skips if already added) using the matching Android icon (`windows/media-compressor.ico`, with a built-in generator fallback if the `.ico` file is missing).
 - **Applied Android speedups to `.bat`:** `fps=5` + `-hwaccel auto` (CPU fallback) on both pre-flight and final SSIM checks, `-hwaccel auto` (CPU fallback) in the pre-flight clip test, skipping audio re-encoding when the source is already small AAC (`<= 192 kbps`), and simplified live pre-test text to `"Testing..."`.
 - **Added clearer per-file & batch summary** showing method used, total time, encode time & speed (`x`), old → new size, saved space, and persistent fallback/method notes at the end.
