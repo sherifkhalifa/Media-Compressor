@@ -227,10 +227,13 @@ final class Media3VideoEngine {
         int longEdge = Math.max(dispW, dispH);
         if (maxRes > 0 && longEdge > maxRes && dispW > 0 && dispH > 0) {
             double scale = ((double) maxRes) / (double) longEdge;
+            int targetW = (int) Math.round(dispW * scale);
             int targetH = (int) Math.round(dispH * scale);
+            if (targetW % 2 != 0) targetW--;
             if (targetH % 2 != 0) targetH--;
-            if (targetH >= 2) {
-                videoEffects.add(Presentation.createForHeight(targetH));
+            if (targetW >= 2 && targetH >= 2) {
+                videoEffects.add(Presentation.createForWidthAndHeight(
+                        targetW, targetH, Presentation.LAYOUT_SCALE_TO_FIT));
             }
         }
 

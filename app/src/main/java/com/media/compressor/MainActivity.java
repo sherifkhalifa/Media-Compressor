@@ -123,7 +123,7 @@ public class MainActivity extends Activity {
     private static final String KEY_LAST_SEEN_VERSION_NAME = "last_seen_version_name";
     private static final String KEY_LAST_SEEN_CHANGELOG_REV = "last_seen_changelog_rev";
     private static final String KEY_HIDE_CHANGELOG_POPUP = "hide_changelog_popup";
-    private static final int CURRENT_CHANGELOG_REV = 6;
+    private static final int CURRENT_CHANGELOG_REV = 7;
     private static final String KEY_DEFAULT_PRESET = "default_preset_json";
     private static final String KEY_CUSTOM_PRESETS = "custom_presets_json";
     private static final String KEY_CUSTOM_SAVE_PATH = "custom_save_path";
@@ -313,6 +313,40 @@ public class MainActivity extends Activity {
             return obj;
         }
 
+        void sanitize() {
+            if (name == null || name.trim().isEmpty()) {
+                name = "Custom Preset";
+            } else {
+                name = name.trim();
+            }
+            if (!CODEC_H264.equals(videoCodec) && !CODEC_HEVC.equals(videoCodec)) {
+                videoCodec = CODEC_HEVC;
+            }
+            if (videoBitrateKbps < 350 || videoBitrateKbps > 50000) {
+                videoBitrateKbps = (videoBitrateKbps > 50000) ? 50000 : 3000;
+            }
+            if (videoMaxRes < 0 || videoMaxRes > 4320) {
+                videoMaxRes = 0;
+            }
+            if (!AUDIO_COPY.equals(audioMode) && !AUDIO_AAC.equals(audioMode)) {
+                audioMode = AUDIO_COPY;
+            }
+            if (!IMG_FMT_WEBP_JPG.equals(imageFormat)
+                    && !IMG_FMT_WEBP.equals(imageFormat)
+                    && !IMG_FMT_JPG.equals(imageFormat)
+                    && !IMG_FMT_PNG.equals(imageFormat)) {
+                imageFormat = IMG_FMT_WEBP_JPG;
+            }
+            if (imageQuality <= 0) {
+                imageQuality = 84;
+            } else if (imageQuality > 99) {
+                imageQuality = 99;
+            }
+            if (imageMaxRes < 0 || imageMaxRes > 16384) {
+                imageMaxRes = 0;
+            }
+        }
+
         static Preset fromJson(JSONObject obj) {
             Preset p = createBalancedDefault();
             if (obj == null) return p;
@@ -325,6 +359,7 @@ public class MainActivity extends Activity {
             p.imageQuality = obj.optInt("imageQuality", p.imageQuality);
             p.imageMaxRes = obj.optInt("imageMaxRes", p.imageMaxRes);
             p.preserveParentFolder = obj.optBoolean("preserveParentFolder", p.preserveParentFolder);
+            p.sanitize();
             return p;
         }
     }
@@ -758,19 +793,46 @@ public class MainActivity extends Activity {
     }
 
     private void saveOrUpdateCustomPreset(Preset preset) {
+        if (preset == null) return;
+        Preset clean = preset.copy();
+        clean.sanitize();
         List<Preset> list = loadCustomPresets();
         boolean replaced = false;
         for (int i = 0; i < list.size(); i++) {
-            if (list.get(i).name.equalsIgnoreCase(preset.name)) {
-                list.set(i, preset.copy());
+            if (list.get(i).name.equalsIgnoreCase(clean.name)) {
+                list.set(i, clean);
                 replaced = true;
                 break;
             }
         }
         if (!replaced) {
-            list.add(preset.copy());
+            list.add(clean);
         }
         saveCustomPresets(list);
+    }
+
+    private void deleteCustomPresetByName(String presetName) {
+        if (presetName == null || presetName.trim().isEmpty()) return;
+        List<Preset> list = loadCustomPresets();
+        boolean removed = false;
+        for (int i = list.size() - 1; i >= 0; i--) {
+            if (list.get(i).name.equalsIgnoreCase(presetName.trim())) {
+                list.remove(i);
+                removed = true;
+            }
+        }
+        if (removed) {
+            saveCustomPresets(list);
+        }
+    }
+
+    private static boolean isBuiltInPresetName(String name) {
+        if (name == null) return false;
+        String t = name.trim();
+        for (Preset b : Preset.builtInPresets()) {
+            if (b.name.equalsIgnoreCase(t)) return true;
+        }
+        return false;
     }
 
     private File getDefaultCompressedDir() {
@@ -1080,6 +1142,14 @@ public class MainActivity extends Activity {
 
     private static final ChangelogEntry[] CHANGELOG_ENTRIES = new ChangelogEntry[]{
             new ChangelogEntry(
+                    7,
+                    "Update 7 — Custom & Built-In Preset Audit Fixes",
+                    "• Fixed video resolution caps (1080p, 720p, 480p) on non-default & custom presets so landscape videos scale to true 1080p/720p/480p instead of shrinking to 608p/404p/270p, and rounded both Media3 resize dimensions to even pixels.\n"
+                    + "• Added full preset validation/sanitization on load, save, apply, and JSON backup import (with duplicate-name dedupe), blocked overwriting built-in preset names, added Delete for custom presets, and persisted presets chosen inside Settings.\n"
+                    + "• Synced the H.264/HEVC switch in Basic mode, added 480p and 2560/1920/1024px image options in Advanced mode, and pre-filled custom preset names when saving.\n"
+                    + "• Hardened custom JPG presets (yuvj420p fallback for PNG/10-bit HEIC), kept dropped-metadata & autorotate safety across image retries, capped image retry size to your preset's max side, guarded silent Media3 videos from AAC forcing, and kept 480p cap on software video fallback."
+            ),
+            new ChangelogEntry(
                     6,
                     "Update 6 — Stronger Media3 Bitrate Control & Cleaner Home",
                     "• Hardened Media3 GPU bitrate control: strict CBR fails fast instead of silently dropping your cap, peak bitrate is explicitly set alongside average bitrate, and a fast tighter Media3 retry (720p/480p) runs before ever falling back to FFmpeg.\n"
@@ -1268,6 +1338,10 @@ public class MainActivity extends Activity {
     }
 
     private LinearLayout buildQuickCodecSwitchCard(Preset targetPreset, Runnable onChanged) {
+        return buildQuickCodecSwitchCard(targetPreset, onChanged, null);
+    }
+
+    private LinearLayout buildQuickCodecSwitchCard(Preset targetPreset, Runnable onChanged, Runnable[] outSyncRef) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg = new GradientDrawable();
@@ -1278,6 +1352,7 @@ public class MainActivity extends Activity {
         card.setPadding(dp(12), dp(10), dp(12), dp(10));
 
         boolean isH264 = CODEC_H264.equals(targetPreset.videoCodec);
+        final boolean[] isSyncing = new boolean[]{false};
         Switch speedSwitch = new Switch(this);
         speedSwitch.setText(isH264
                 ? "Fast Video Codec: H.264 ON (2-3x faster)"
@@ -1288,12 +1363,24 @@ public class MainActivity extends Activity {
         speedSwitch.setSingleLine(false);
         speedSwitch.setChecked(isH264);
         speedSwitch.setOnCheckedChangeListener((b, checked) -> {
+            if (isSyncing[0]) return;
             targetPreset.videoCodec = checked ? CODEC_H264 : CODEC_HEVC;
             speedSwitch.setText(checked
                     ? "Fast Video Codec: H.264 ON (2-3x faster)"
                     : "Fast Video Codec: HEVC (switch ON for faster H.264)");
             if (onChanged != null) onChanged.run();
         });
+        if (outSyncRef != null && outSyncRef.length > 0) {
+            outSyncRef[0] = () -> {
+                isSyncing[0] = true;
+                boolean h = CODEC_H264.equals(targetPreset.videoCodec);
+                speedSwitch.setChecked(h);
+                speedSwitch.setText(h
+                        ? "Fast Video Codec: H.264 ON (2-3x faster)"
+                        : "Fast Video Codec: HEVC (switch ON for faster H.264)");
+                isSyncing[0] = false;
+            };
+        }
         card.addView(speedSwitch, createMatchWrapParams(dp(2)));
 
         TextView note = new TextView(this);
@@ -1477,11 +1564,18 @@ public class MainActivity extends Activity {
         fmtRadios.get(selectedFmtIdx).setChecked(true);
         content.addView(fmtGroup);
 
+        final int builtInCount = Preset.builtInPresets().size();
+        final int[] currentSelectedIdx = new int[]{selectedPresetIdx};
+        final Runnable[] syncCodecSwitchRef = new Runnable[]{null};
+        final Button deleteCustomBtn = createStyledButton("Delete Selected Custom Preset", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
+        deleteCustomBtn.setVisibility(selectedPresetIdx >= builtInCount ? View.VISIBLE : View.GONE);
+
         presetGroup.setOnCheckedChangeListener((group, checkedId) -> {
             View v = group.findViewById(checkedId);
             if (v == null || !(v.getTag() instanceof Integer)) return;
             int idx = (Integer) v.getTag();
             if (idx < 0 || idx >= allPresets.size()) return;
+            currentSelectedIdx[0] = idx;
             Preset picked = allPresets.get(idx);
             working.name = picked.name;
             working.videoCodec = picked.videoCodec;
@@ -1499,6 +1593,10 @@ public class MainActivity extends Activity {
                     break;
                 }
             }
+            if (syncCodecSwitchRef[0] != null) {
+                syncCodecSwitchRef[0].run();
+            }
+            deleteCustomBtn.setVisibility(idx >= builtInCount ? View.VISIBLE : View.GONE);
         });
 
         fmtGroup.setOnCheckedChangeListener((group, checkedId) -> {
@@ -1510,7 +1608,7 @@ public class MainActivity extends Activity {
             }
         });
 
-        content.addView(buildQuickCodecSwitchCard(working, null), createMatchWrapParams(dp(12)));
+        content.addView(buildQuickCodecSwitchCard(working, null, syncCodecSwitchRef), createMatchWrapParams(dp(12)));
 
         View spacer = new View(this);
         spacer.setLayoutParams(new LinearLayout.LayoutParams(1, dp(8)));
@@ -1518,16 +1616,38 @@ public class MainActivity extends Activity {
 
         Button useBtn = createStyledButton("Use This Preset", BTN_SUCCESS_GREEN, BTN_SUCCESS_GREEN_PRESSED, Color.WHITE);
         useBtn.setOnClickListener(v -> {
+            working.sanitize();
             if (onChosen != null) onChosen.onSelected(working);
         });
         content.addView(useBtn, createButtonLayoutParams());
 
         Button saveDefaultBtn = createStyledButton("Save as Default", BTN_BASIC_INDIGO, BTN_BASIC_INDIGO_PRESSED, Color.WHITE);
         saveDefaultBtn.setOnClickListener(v -> {
+            working.sanitize();
             saveDefaultPreset(working);
             Toast.makeText(this, "Saved \"" + working.name + "\" as default.", Toast.LENGTH_SHORT).show();
         });
         content.addView(saveDefaultBtn, createButtonLayoutParams());
+
+        deleteCustomBtn.setOnClickListener(v -> {
+            int idx = currentSelectedIdx[0];
+            if (idx < builtInCount || idx >= allPresets.size()) return;
+            String delName = allPresets.get(idx).name;
+            new AlertDialog.Builder(this)
+                    .setTitle("Delete Custom Preset?")
+                    .setMessage("Delete \"" + delName + "\"?")
+                    .setPositiveButton("Delete", (d, w) -> {
+                        deleteCustomPresetByName(delName);
+                        if (activePreset != null && activePreset.name.equalsIgnoreCase(delName)) {
+                            saveDefaultPreset(Preset.createBalancedDefault());
+                        }
+                        Toast.makeText(this, "Deleted \"" + delName + "\".", Toast.LENGTH_SHORT).show();
+                        showBasicPresetScreen(loadDefaultPreset(), onChosen, onBack);
+                    })
+                    .setNegativeButton("Cancel", null)
+                    .show();
+        });
+        content.addView(deleteCustomBtn, createButtonLayoutParams());
 
         Button resetBtn = createStyledButton("Reset to Factory Default", BTN_DANGER_RED, BTN_DANGER_RED_PRESSED, Color.WHITE);
         resetBtn.setOnClickListener(v -> {
@@ -1570,11 +1690,12 @@ public class MainActivity extends Activity {
                 idx -> working.videoBitrateKbps = bitrateVals[idx]);
 
         // Video Max Resolution
-        final int[] resVals = new int[]{0, 1080, 720};
+        final int[] resVals = new int[]{0, 1080, 720, 480};
         final String[] resLabels = new String[]{
                 "Original resolution (Keep source dimensions)",
                 "Cap at 1080p",
-                "Cap at 720p"
+                "Cap at 720p",
+                "Cap at 480p"
         };
         addRadioSection(content, "Video Max Resolution", resLabels, indexOfInt(resVals, working.videoMaxRes, 0),
                 idx -> working.videoMaxRes = resVals[idx]);
@@ -1612,11 +1733,14 @@ public class MainActivity extends Activity {
                 idx -> working.imageQuality = qVals[idx]);
 
         // Image Max Side
-        final int[] imgResVals = new int[]{0, 2048, 1280};
+        final int[] imgResVals = new int[]{0, 2560, 2048, 1920, 1280, 1024};
         final String[] imgResLabels = new String[]{
                 "Original dimensions",
+                "Max 2560px longest side",
                 "Max 2048px longest side",
-                "Max 1280px longest side"
+                "Max 1920px longest side",
+                "Max 1280px longest side",
+                "Max 1024px longest side"
         };
         addRadioSection(content, "Image Max Size", imgResLabels, indexOfInt(imgResVals, working.imageMaxRes, 0),
                 idx -> working.imageMaxRes = imgResVals[idx]);
@@ -1637,6 +1761,7 @@ public class MainActivity extends Activity {
             if ("Balanced (Default)".equals(working.name)) {
                 working.name = "Custom";
             }
+            working.sanitize();
             if (onChosen != null) onChosen.onSelected(working);
         });
         content.addView(applyBtn, createButtonLayoutParams());
@@ -1645,13 +1770,25 @@ public class MainActivity extends Activity {
         saveNamedBtn.setOnClickListener(v -> {
             EditText nameInput = new EditText(this);
             nameInput.setHint("My Custom Preset");
+            if (working.name != null && !working.name.trim().isEmpty()
+                    && !isBuiltInPresetName(working.name)
+                    && !"Custom".equalsIgnoreCase(working.name.trim())
+                    && !"Custom Default".equalsIgnoreCase(working.name.trim())) {
+                nameInput.setText(working.name.trim());
+                nameInput.setSelection(nameInput.getText().length());
+            }
             new AlertDialog.Builder(this)
                     .setTitle("Save Named Preset")
                     .setView(nameInput)
                     .setPositiveButton("Save", (d, w) -> {
                         String n = nameInput.getText().toString().trim();
                         if (n.isEmpty()) n = "Custom Preset";
+                        if (isBuiltInPresetName(n)) {
+                            Toast.makeText(this, "Please choose a name different from built-in presets.", Toast.LENGTH_LONG).show();
+                            return;
+                        }
                         working.name = n;
+                        working.sanitize();
                         saveOrUpdateCustomPreset(working);
                         Toast.makeText(this, "Saved preset \"" + n + "\".", Toast.LENGTH_SHORT).show();
                     })
@@ -1665,6 +1802,7 @@ public class MainActivity extends Activity {
             if ("Balanced (Default)".equals(working.name)) {
                 working.name = "Custom Default";
             }
+            working.sanitize();
             saveDefaultPreset(working);
             Toast.makeText(this, "Saved as default preset.", Toast.LENGTH_SHORT).show();
         });
@@ -3259,7 +3397,7 @@ public class MainActivity extends Activity {
         basicPresetsBtn.setOnClickListener(v -> showBasicPresetScreen(
                 activePreset,
                 chosen -> {
-                    activePreset = chosen;
+                    saveDefaultPreset(chosen);
                     showSettingsScreen();
                 },
                 this::showSettingsScreen
@@ -3270,7 +3408,7 @@ public class MainActivity extends Activity {
         advPresetsBtn.setOnClickListener(v -> showAdvancedPresetScreen(
                 activePreset,
                 chosen -> {
-                    activePreset = chosen;
+                    saveDefaultPreset(chosen);
                     showSettingsScreen();
                 },
                 this::showSettingsScreen
@@ -6758,6 +6896,14 @@ public class MainActivity extends Activity {
         return buildScaleFilter(maxSide, 0, 0);
     }
 
+    private static int videoMaxResToLongEdge(int maxRes) {
+        if (maxRes <= 0) return 0;
+        if (maxRes <= 480) return 854;
+        if (maxRes == 720) return 1280;
+        if (maxRes == 1080) return 1920;
+        return maxRes;
+    }
+
     private String buildScaleFilter(int maxSide, int srcW, int srcH) {
         if (maxSide <= 0) return "";
         if (srcW > 0 && srcH > 0 && Math.max(srcW, srcH) <= maxSide) {
@@ -6803,6 +6949,7 @@ public class MainActivity extends Activity {
 
         File tempImg = new File(outDir, ".tmp_img_" + System.currentTimeMillis() + tmpExt);
         String metaArg = preserveMeta ? " -map_metadata 0" : "";
+        String usedMetaArg = metaArg;
         String noAutoRotateArg = useNoAutoRotate ? "-noautorotate " : "";
         String cmd = "-y -hide_banner -loglevel error " + noAutoRotateArg + "-i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
                 + scaleArg + metaArg + " " + codecArgs + " \""
@@ -6824,11 +6971,27 @@ public class MainActivity extends Activity {
             FFmpegKitConfig.enableStatisticsCallback(null);
             return null;
         }
+        if ((session == null || !ReturnCode.isSuccess(session.getReturnCode()) || !tempImg.exists() || tempImg.length() == 0) && IMG_FMT_JPG.equals(fmt)) {
+            // Custom JPG presets need yuvj420p fallback for RGBA PNGs or 10-bit/non-full-range HEIC inputs
+            tempImg.delete();
+            String jpgFallbackCmd = "-y -hide_banner -loglevel error " + (useNoAutoRotate ? "-noautorotate " : "")
+                    + "-i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
+                    + scaleArg + metaArg + " -pix_fmt yuvj420p " + codecArgs + " \""
+                    + escapeQuotes(tempImg.getAbsolutePath()) + "\"";
+            session = executeTrackedFfmpeg(jpgFallbackCmd, tempImg);
+            if (isPaused || isStopRequested) {
+                tempImg.delete();
+                FFmpegKitConfig.enableStatisticsCallback(null);
+                return null;
+            }
+        }
         if ((session == null || !ReturnCode.isSuccess(session.getReturnCode()) || !tempImg.exists() || tempImg.length() == 0) && preserveMeta) {
             tempImg.delete();
             useNoAutoRotate = false;
+            usedMetaArg = "";
+            String jpgPixArg = IMG_FMT_JPG.equals(fmt) ? "-pix_fmt yuvj420p " : "";
             String fallbackCmd = "-y -hide_banner -loglevel error -i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
-                    + scaleArg + " " + codecArgs + " \""
+                    + scaleArg + " " + jpgPixArg + codecArgs + " \""
                     + escapeQuotes(tempImg.getAbsolutePath()) + "\"";
             session = executeTrackedFfmpeg(fallbackCmd, tempImg);
             if (isPaused || isStopRequested) {
@@ -6845,8 +7008,9 @@ public class MainActivity extends Activity {
                 // Splice failed verification: re-encode with autorotate so image is never left sideways
                 tempImg.delete();
                 useNoAutoRotate = false;
+                String jpgPixArg = IMG_FMT_JPG.equals(fmt) ? "-pix_fmt yuvj420p " : "";
                 String rotateFallbackCmd = "-y -hide_banner -loglevel error -i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
-                        + scaleArg + metaArg + " " + codecArgs + " \""
+                        + scaleArg + metaArg + " " + jpgPixArg + codecArgs + " \""
                         + escapeQuotes(tempImg.getAbsolutePath()) + "\"";
                 session = executeTrackedFfmpeg(rotateFallbackCmd, tempImg);
                 if (isPaused || isStopRequested) {
@@ -6874,12 +7038,15 @@ public class MainActivity extends Activity {
             for (int ri = 0; ri < retryQuals.length; ri++) {
                 int rq = Math.min(preset.imageQuality, retryQuals[ri]);
                 int rs = retryMaxSides[ri];
+                if (preset.imageMaxRes > 0 && (rs <= 0 || rs > preset.imageMaxRes)) {
+                    rs = preset.imageMaxRes; // never upscale above a custom preset's max side
+                }
                 if (rq == preset.imageQuality && rs == preset.imageMaxRes) continue;
                 String rScale = buildScaleFilter(rs);
                 String rCodecArgs;
                 if (IMG_FMT_JPG.equals(fmt)) {
                     int qs = Math.max(2, Math.min(31, Math.round((100 - rq) * 29f / 99f) + 2));
-                    rCodecArgs = "-c:v mjpeg -q:v " + qs;
+                    rCodecArgs = "-pix_fmt yuvj420p -c:v mjpeg -q:v " + qs;
                 } else {
                     rCodecArgs = "-c:v libwebp -q:v " + rq + " -compression_level 6";
                 }
@@ -6889,7 +7056,7 @@ public class MainActivity extends Activity {
                 }
                 String rCmd = "-y -hide_banner -loglevel error " + (useNoAutoRotate ? "-noautorotate " : "")
                         + "-i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
-                        + rScale + metaArg + " " + rCodecArgs + " \"" + escapeQuotes(retryTemp.getAbsolutePath()) + "\"";
+                        + rScale + usedMetaArg + " " + rCodecArgs + " \"" + escapeQuotes(retryTemp.getAbsolutePath()) + "\"";
                 FFmpegSession rSession = executeTrackedFfmpeg(rCmd, retryTemp);
                 if (isPaused || isStopRequested) {
                     retryTemp.delete();
@@ -6901,6 +7068,25 @@ public class MainActivity extends Activity {
                     tempImg = retryTemp;
                     if (preserveMeta) {
                         splicedOk = MetadataSplicer.spliceInto(tempImg, srcMeta);
+                        if (useNoAutoRotate && !splicedOk) {
+                            // Never leave a retried photo sideways if EXIF splice verification failed
+                            File rotFixTemp = new File(outDir, ".tmp_img_rr_" + System.currentTimeMillis() + tmpExt);
+                            String rotFixCmd = "-y -hide_banner -loglevel error -i \"" + escapeQuotes(inputFile.getAbsolutePath()) + "\""
+                                    + rScale + usedMetaArg + " " + rCodecArgs + " \"" + escapeQuotes(rotFixTemp.getAbsolutePath()) + "\"";
+                            FFmpegSession rotFixSession = executeTrackedFfmpeg(rotFixCmd, rotFixTemp);
+                            if (isPaused || isStopRequested) {
+                                rotFixTemp.delete();
+                                tempImg.delete();
+                                return null;
+                            }
+                            if (rotFixSession != null && ReturnCode.isSuccess(rotFixSession.getReturnCode()) && rotFixTemp.exists() && rotFixTemp.length() > 0) {
+                                tempImg.delete();
+                                tempImg = rotFixTemp;
+                                useNoAutoRotate = false;
+                            } else {
+                                rotFixTemp.delete();
+                            }
+                        }
                     }
                     if (!isImageFileStillHogOrMiniHog(tempImg, tmpExt)) {
                         break;
@@ -8102,6 +8288,17 @@ public class MainActivity extends Activity {
             return tagged;
         }
         tagged.delete();
+        if (preserveMeta) {
+            // Fallback: still stamp sc_converted=1 even if source metadata copy failed
+            String minCmd = "-y -hide_banner -loglevel error -i " + m3Q
+                    + " -map 0 -c copy -movflags +use_metadata_tags -metadata " + TAG_SC_CONVERTED + "=1 " + outQ;
+            FFmpegSession s2 = executeTrackedFfmpeg(minCmd, tagged);
+            if (s2 != null && ReturnCode.isSuccess(s2.getReturnCode()) && tagged.exists() && tagged.length() > 0) {
+                media3Out.delete();
+                return tagged;
+            }
+            tagged.delete();
+        }
         return media3Out;
     }
 
@@ -8170,8 +8367,9 @@ public class MainActivity extends Activity {
         int srcW = probe != null ? probe.width : 0;
         int srcH = probe != null ? probe.height : 0;
         double srcFps = probe != null ? probe.fps : 0.0;
-        int effectiveMaxRes = computeSmartMaxRes(preset.videoMaxRes, srcW, srcH, srcFps, targetBitrate);
-        if (effectiveMaxRes > 0 && (preset.videoMaxRes == 0 || effectiveMaxRes < preset.videoMaxRes) && reporter != null) {
+        int configuredLongEdge = videoMaxResToLongEdge(preset.videoMaxRes);
+        int effectiveMaxRes = computeSmartMaxRes(configuredLongEdge, srcW, srcH, srcFps, targetBitrate);
+        if (effectiveMaxRes > 0 && (configuredLongEdge == 0 || effectiveMaxRes < configuredLongEdge) && reporter != null) {
             String capLbl = effectiveMaxRes <= 854 ? "480p" : (effectiveMaxRes <= 1280 ? "720p" : "1080p");
             reporter.onUpdate(0.02, "Smart downscale to " + capLbl + " for sharper quality under 15 MB/min...", false);
         }
@@ -8246,7 +8444,7 @@ public class MainActivity extends Activity {
             boolean isSmallAacSource = probe != null && probe.hasAudio
                     && probe.audioCodec != null && probe.audioCodec.contains("aac")
                     && probe.audioBitrateBps > 0 && probe.audioBitrateBps <= 192_000L;
-            boolean forceAacForM3 = !isSmallAacSource && (forceAacForBudget || AUDIO_AAC.equals(preset.audioMode));
+            boolean forceAacForM3 = (probe == null || probe.hasAudio) && !isSmallAacSource && (forceAacForBudget || AUDIO_AAC.equals(preset.audioMode));
             long m3TotalEncodeMs = 0L;
             long m3TryBitrate = targetBitrate;
             int m3TryMaxRes = effectiveMaxRes;
@@ -8652,7 +8850,7 @@ public class MainActivity extends Activity {
             passTimerStartMs[0] = System.currentTimeMillis();
             long swBitrate = Math.max(MIN_VIDEO_BITRATE_BPS, Math.min(targetBitrate, 1_500_000L));
             String swRateArgs = "-b:v " + (swBitrate / 1000L) + "k -maxrate " + ((swBitrate * 11L / 10L) / 1000L) + "k -bufsize " + ((swBitrate * 2L) / 1000L) + "k";
-            String swScale = (preset.videoMaxRes > 0 && preset.videoMaxRes <= 1280) ? scaleArg : buildScaleFilter(1280);
+            String swScale = (effectiveMaxRes > 0 && effectiveMaxRes <= 1280) ? scaleArg : buildScaleFilter(1280, srcW, srcH);
             if (reporter != null) {
                 reporter.onUpdate(0.02, "Trying backup software encoder (720p, " + (swBitrate / 1000L) + "k)...", false);
             }
@@ -9847,7 +10045,20 @@ public class MainActivity extends Activity {
                 activePreset = p;
             }
             if (root.has(KEY_CUSTOM_PRESETS)) {
-                ed.putString(KEY_CUSTOM_PRESETS, root.getJSONArray(KEY_CUSTOM_PRESETS).toString());
+                JSONArray rawArr = root.getJSONArray(KEY_CUSTOM_PRESETS);
+                JSONArray cleanArr = new JSONArray();
+                Set<String> seenNames = new HashSet<>();
+                for (int i = 0; i < rawArr.length(); i++) {
+                    JSONObject obj = rawArr.optJSONObject(i);
+                    if (obj != null) {
+                        Preset cp = Preset.fromJson(obj);
+                        String key = cp.name.toLowerCase(Locale.US);
+                        if (!isBuiltInPresetName(cp.name) && seenNames.add(key)) {
+                            cleanArr.put(cp.toJson());
+                        }
+                    }
+                }
+                ed.putString(KEY_CUSTOM_PRESETS, cleanArr.toString());
             }
             if (root.has(KEY_CUSTOM_SAVE_PATH)) {
                 String cp = root.optString(KEY_CUSTOM_SAVE_PATH, "");
