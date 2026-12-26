@@ -123,7 +123,7 @@ public class MainActivity extends Activity {
     private static final String KEY_LAST_SEEN_VERSION_NAME = "last_seen_version_name";
     private static final String KEY_LAST_SEEN_CHANGELOG_REV = "last_seen_changelog_rev";
     private static final String KEY_HIDE_CHANGELOG_POPUP = "hide_changelog_popup";
-    private static final int CURRENT_CHANGELOG_REV = 7;
+    private static final int CURRENT_CHANGELOG_REV = 8;
     private static final String KEY_DEFAULT_PRESET = "default_preset_json";
     private static final String KEY_CUSTOM_PRESETS = "custom_presets_json";
     private static final String KEY_CUSTOM_SAVE_PATH = "custom_save_path";
@@ -641,6 +641,7 @@ public class MainActivity extends Activity {
     private Runnable pendingTrashCompleteCallback;
 
     private Runnable currentBackAction;
+    private long lastBackPressMs = 0L;
     private boolean isOnLauncherScreen = false;
     private boolean isOnSettingsScreen = false;
 
@@ -663,10 +664,14 @@ public class MainActivity extends Activity {
 
         requestNotificationPermissionIfNeeded();
         ensureSaveBaseDir();
+        if (hasStoragePermission()) {
+            getRecycleBinDir();
+        }
         new Thread(this::purgeExpiredRecycleBin).start();
 
         Intent intent = getIntent();
-        String action = intent != null ? intent.getAction() : null;
+        boolean launchedFromHistory = intent != null && (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
+        String action = (!launchedFromHistory && intent != null) ? intent.getAction() : null;
 
         if (Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action)) {
             if (!hasStoragePermission()) {
@@ -723,7 +728,25 @@ public class MainActivity extends Activity {
             currentBackAction.run();
             return;
         }
-        super.onBackPressed();
+        if (isOnLauncherScreen) {
+            long now = System.currentTimeMillis();
+            if (now - lastBackPressMs <= 2000L) {
+                lastBackPressMs = 0L;
+                super.onBackPressed();
+            } else {
+                lastBackPressMs = now;
+                Toast.makeText(this, "Press back again to exit", Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
+        buildLauncherMenu();
+    }
+
+    private void clearShareIntent() {
+        Intent clean = new Intent(this, MainActivity.class);
+        clean.setAction(Intent.ACTION_MAIN);
+        clean.addCategory(Intent.CATEGORY_LAUNCHER);
+        setIntent(clean);
     }
 
     @Override
@@ -1088,10 +1111,6 @@ public class MainActivity extends Activity {
         settingsBtn.setOnClickListener(v -> showSettingsScreen());
         root.addView(settingsBtn, createButtonLayoutParams());
 
-        Button changelogBtn = createStyledButton("What's New / Changelog", BTN_SLATE, BTN_SLATE_PRESSED, Color.WHITE);
-        changelogBtn.setOnClickListener(v -> showChangelogDialogManual());
-        root.addView(changelogBtn, createButtonLayoutParams());
-
         statusText = new TextView(this);
         statusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         statusText.setGravity(Gravity.CENTER);
@@ -1141,6 +1160,14 @@ public class MainActivity extends Activity {
     }
 
     private static final ChangelogEntry[] CHANGELOG_ENTRIES = new ChangelogEntry[]{
+            new ChangelogEntry(
+                    8,
+                    "Update 8 — Non-Hog File Handling, Clean Home & Back Guard",
+                    "• Already-OK (non-hog) files are now copied to your target folder; when Delete Originals is ON, the file is moved to the target folder and a restorable copy is saved in the 30-day Recycle Bin (with .nomedia always ensured).\n"
+                    + "• Removed the What's New button from the Home screen (still available in Settings → About).\n"
+                    + "• Tapping Done after conversion now resets the task to the Home screen so reopening from Recents always opens Home.\n"
+                    + "• Pressing Back now steps back or returns to Home, and exiting from Home requires pressing Back again after a toast prompt."
+            ),
             new ChangelogEntry(
                     7,
                     "Update 7 — Custom & Built-In Preset Audit Fixes",
@@ -1460,6 +1487,7 @@ public class MainActivity extends Activity {
     private LinearLayout createSubScreenBase(String screenTitle, Runnable onBack, LinearLayout outContentHost) {
         isOnLauncherScreen = false;
         isOnSettingsScreen = false;
+        lastBackPressMs = 0L;
         mainSaveFolderLabel = null;
         setTitle(screenTitle);
         currentBackAction = onBack;
@@ -3768,7 +3796,12 @@ public class MainActivity extends Activity {
             boolean checkBeforeInitial
     ) {
         final boolean runningNow = isProcessing;
-        Runnable cancelAction = runningNow ? this::returnToActiveProgressScreen : this::finish;
+        Runnable cancelAction = runningNow
+                ? this::returnToActiveProgressScreen
+                : () -> {
+                    clearShareIntent();
+                    buildLauncherMenu();
+                };
         LinearLayout content = new LinearLayout(this);
         LinearLayout screen = createSubScreenBase(
                 runningNow ? "Add to Queue — Super Compressor" : "Share to Super Compressor",
@@ -4039,7 +4072,7 @@ public class MainActivity extends Activity {
                 refreshQueueBanner();
             }
         } else {
-            finish();
+            buildLauncherMenu();
         }
     }
 
@@ -4731,9 +4764,11 @@ public class MainActivity extends Activity {
             }
         }
 
+        clearShareIntent();
+
         if (rawUris.isEmpty()) {
             Toast.makeText(this, "No supported photo, video, or .ts files found.", Toast.LENGTH_SHORT).show();
-            finish();
+            buildLauncherMenu();
             return;
         }
 
@@ -5598,6 +5633,8 @@ public class MainActivity extends Activity {
             long totalOutputBytes = 0;
             int alreadyConvertedCount = 0;
             int okSkippedCount = 0;
+            int okAutoTrashedCount = 0;
+            int okBinSeq = 0;
             int brokenCount = 0;
             int suspectCount = 0;
             int truncatedCount = 0;
@@ -5878,7 +5915,78 @@ public class MainActivity extends Activity {
                             uiHandler.post(pushUiSnapshot);
                         } else if ("OK".equals(check.status) && (item.mediaType != MediaType.VIDEO || ".mp4".equalsIgnoreCase(ext))) {
                             okSkippedCount++;
-                            currentFileStageHolder[0] = "Skipped (already good compression — " + check.detail + ")";
+                            if (!outDir.exists()) outDir.mkdirs();
+                            ensureNoMediaFile(outDir);
+                            String okBase = stripExtension(origName);
+                            if (okBase.isEmpty()) okBase = "file_" + System.currentTimeMillis();
+                            String okExt = (ext != null && !ext.isEmpty()) ? ext : (item.mediaType == MediaType.VIDEO ? ".mp4" : ".jpg");
+                            File origLocal = (resolvedOrigPath != null && !resolvedOrigPath.isEmpty()) ? new File(resolvedOrigPath) : null;
+                            boolean sameFolder = origLocal != null && origLocal.exists() && origLocal.getParentFile() != null
+                                    && origLocal.getParentFile().getAbsolutePath().equalsIgnoreCase(outDir.getAbsolutePath());
+                            File okDest = sameFolder ? origLocal : getUniqueOutputFile(outDir, okBase, okExt);
+                            boolean copiedToTarget = sameFolder || copyFile(inputFile, okDest);
+                            boolean movedWithBin = false;
+                            if (copiedToTarget) {
+                                if (!sameFolder) {
+                                    if (preserveMeta && origLastModifiedMs > 0) {
+                                        applyFileTimestamp(okDest, origLastModifiedMs);
+                                    }
+                                    scanAndSyncTimestamp(appCtx, okDest, preserveMeta ? origLastModifiedMs : 0L);
+                                }
+                                String okItemId = batchId + "_" + createdRecords.size();
+                                boolean binCopySaved = false;
+                                if (deleteOriginalsToBin && !sameFolder) {
+                                    synchronized (recycleLock) {
+                                        JSONArray binArr = loadRecycleBinArray();
+                                        if (origLocal != null && origLocal.exists()
+                                                && !origLocal.getAbsolutePath().equalsIgnoreCase(okDest.getAbsolutePath())) {
+                                            if (moveCopyToRecycleBinAndDeleteOrig(origLocal, okDest, origLocal.getAbsolutePath(), origName, okItemId, binArr, okBinSeq++)) {
+                                                saveRecycleBinArray(binArr);
+                                                movedWithBin = true;
+                                                binCopySaved = true;
+                                                okAutoTrashedCount++;
+                                            }
+                                        } else if (item.uri != null) {
+                                            String restorePath = (resolvedOrigPath != null && !resolvedOrigPath.isEmpty()) ? resolvedOrigPath : origName;
+                                            if (copyFileToRecycleBinEntry(okDest, restorePath, origName, true, okItemId, binArr, okBinSeq++)) {
+                                                saveRecycleBinArray(binArr);
+                                                binCopySaved = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                ProcessedRecord okRec = new ProcessedRecord();
+                                okRec.itemId = okItemId;
+                                okRec.origName = origName;
+                                okRec.origPath = resolvedOrigPath != null ? resolvedOrigPath : "";
+                                okRec.origUri = item.uri != null ? item.uri.toString() : "";
+                                okRec.origSize = originalSize;
+                                okRec.origDeleted = movedWithBin;
+                                okRec.newName = okDest.getName();
+                                okRec.newPath = okDest.getAbsolutePath();
+                                okRec.newSize = okDest.length();
+                                okRec.movedToOriginal = false;
+                                okRec.method = sameFolder
+                                        ? "Kept in place (Already OK)"
+                                        : ((movedWithBin || binCopySaved) ? "Moved (Already OK)" : "Copied (Already OK)");
+                                okRec.elapsedMs = 0L;
+                                okRec.encodeElapsedMs = 0L;
+                                okRec.durationMs = (item.mediaType == MediaType.VIDEO && probe != null && probe.durationMs > 0L) ? probe.durationMs : 0L;
+                                okRec.speedX = 0.0;
+                                okRec.encodeSpeedX = 0.0;
+                                okRec.fallbackNote = check.detail != null ? check.detail : "";
+                                createdRecords.add(okRec);
+                                destinationPaths.add(outDir.getAbsolutePath());
+                                totalOriginalBytes += originalSize;
+                                totalOutputBytes += okDest.length();
+                                currentFileStageHolder[0] = (movedWithBin || binCopySaved)
+                                        ? "Moved to target & copied to Recycle Bin (already OK — " + check.detail + ")"
+                                        : (sameFolder
+                                            ? "Already in target folder (already OK — " + check.detail + ")"
+                                            : "Copied to target (already OK — " + check.detail + ")");
+                            } else {
+                                currentFileStageHolder[0] = "Skipped (already OK, could not copy — " + check.detail + ")";
+                            }
                             if (deleteTempInputAfter) inputFile.delete();
                             completedWeightHolder[0] += thisWeight;
                             completedFilesHolder[0] = currentFileNum;
@@ -5890,7 +5998,60 @@ public class MainActivity extends Activity {
                         double safMbPerMin = computeVideoMbPerMin(originalSize, probe.durationMs, probe.realBitrateBps);
                         if (safMbPerMin > 0.0 && safMbPerMin < VID_MINIHOG_MB_PER_MIN && ".mp4".equalsIgnoreCase(ext)) {
                             okSkippedCount++;
-                            currentFileStageHolder[0] = String.format(Locale.US, "Skipped (already good compression — %.1f MB/min)", safMbPerMin);
+                            if (!outDir.exists()) outDir.mkdirs();
+                            ensureNoMediaFile(outDir);
+                            String okBase = stripExtension(origName);
+                            if (okBase.isEmpty()) okBase = "file_" + System.currentTimeMillis();
+                            File okDest = getUniqueOutputFile(outDir, okBase, ".mp4");
+                            boolean copiedToTarget = false;
+                            if (directSafVideoUri != null) {
+                                copiedToTarget = copyUriToFile(appCtx, directSafVideoUri, okDest);
+                            }
+                            if (copiedToTarget) {
+                                if (preserveMeta && origLastModifiedMs > 0) {
+                                    applyFileTimestamp(okDest, origLastModifiedMs);
+                                }
+                                scanAndSyncTimestamp(appCtx, okDest, preserveMeta ? origLastModifiedMs : 0L);
+                                String okItemId = batchId + "_" + createdRecords.size();
+                                boolean binCopySaved = false;
+                                if (deleteOriginalsToBin) {
+                                    synchronized (recycleLock) {
+                                        JSONArray binArr = loadRecycleBinArray();
+                                        if (copyFileToRecycleBinEntry(okDest, (resolvedOrigPath != null && !resolvedOrigPath.isEmpty()) ? resolvedOrigPath : origName, origName, true, okItemId, binArr, okBinSeq++)) {
+                                            saveRecycleBinArray(binArr);
+                                            binCopySaved = true;
+                                        }
+                                    }
+                                }
+                                ProcessedRecord okRec = new ProcessedRecord();
+                                okRec.itemId = okItemId;
+                                okRec.origName = origName;
+                                okRec.origPath = resolvedOrigPath != null ? resolvedOrigPath : "";
+                                okRec.origUri = item.uri != null ? item.uri.toString() : "";
+                                okRec.origSize = originalSize;
+                                okRec.origDeleted = false;
+                                okRec.newName = okDest.getName();
+                                okRec.newPath = okDest.getAbsolutePath();
+                                okRec.newSize = okDest.length();
+                                okRec.movedToOriginal = false;
+                                okRec.method = binCopySaved ? "Moved (Already OK)" : "Copied (Already OK)";
+                                okRec.elapsedMs = 0L;
+                                okRec.encodeElapsedMs = 0L;
+                                okRec.durationMs = (probe != null && probe.durationMs > 0L) ? probe.durationMs : 0L;
+                                okRec.speedX = 0.0;
+                                okRec.encodeSpeedX = 0.0;
+                                okRec.fallbackNote = String.format(Locale.US, "%.1f MB/min", safMbPerMin);
+                                createdRecords.add(okRec);
+                                destinationPaths.add(outDir.getAbsolutePath());
+                                totalOriginalBytes += originalSize;
+                                totalOutputBytes += okDest.length();
+                                currentFileStageHolder[0] = String.format(Locale.US,
+                                        binCopySaved ? "Moved to target & copied to Recycle Bin (already OK — %.1f MB/min)"
+                                                : "Copied to target (already OK — %.1f MB/min)",
+                                        safMbPerMin);
+                            } else {
+                                currentFileStageHolder[0] = String.format(Locale.US, "Skipped (already OK, could not copy — %.1f MB/min)", safMbPerMin);
+                            }
                             completedWeightHolder[0] += thisWeight;
                             completedFilesHolder[0] = currentFileNum;
                             currentFileFracHolder[0] = 1.0;
@@ -6101,15 +6262,16 @@ public class MainActivity extends Activity {
                 );
             }
 
-            int autoTrashed = 0;
+            int autoTrashed = okAutoTrashedCount;
             final ArrayList<Uri> pendingAutoMediaUris = new ArrayList<>();
             final ArrayList<ProcessedRecord> pendingAutoMediaRecords = new ArrayList<>();
             if (deleteOriginalsToBin && !createdRecords.isEmpty()) {
                 Set<String> movedIds = new HashSet<>();
                 synchronized (recycleLock) {
                     JSONArray binArr = loadRecycleBinArray();
-                    int seq = 0;
+                    int seq = okBinSeq;
                     for (ProcessedRecord rec : createdRecords) {
+                        if (rec.origDeleted) continue;
                         boolean moved = false;
                         if (rec.origPath != null && !rec.origPath.isEmpty()) {
                             File origF = new File(rec.origPath);
@@ -6146,7 +6308,7 @@ public class MainActivity extends Activity {
                 if (!movedIds.isEmpty()) {
                     markHistoryOriginalsDeleted(movedIds);
                 }
-                autoTrashed = movedIds.size();
+                autoTrashed += movedIds.size();
             }
 
             final boolean finalError = hasError;
@@ -6237,10 +6399,10 @@ public class MainActivity extends Activity {
 
                 if (!wasStopped && createdRecords.isEmpty() && allAlreadyConverted.isEmpty() && finalAlready == 0 && finalOkSkipped == 0 && finalBroken == 0 && finalSuspect == 0 && finalTruncated == 0 && allSessionErrors.isEmpty()) {
                     Toast.makeText(ui, "No files succeeded. Check error_log.txt", Toast.LENGTH_LONG).show();
+                    ui.clearShareIntent();
+                    ui.buildLauncherMenu();
                     if (finishAfter) {
-                        ui.finish();
-                    } else {
-                        ui.buildLauncherMenu();
+                        ui.moveTaskToBack(true);
                     }
                     return;
                 }
@@ -6412,12 +6574,22 @@ public class MainActivity extends Activity {
             List<ProcessedRecord> skippedOriginalRecords,
             long totalElapsedMs
     ) {
-        Runnable onDone = finishOnDone ? this::finish : this::buildLauncherMenu;
+        Runnable onBackToHome = () -> {
+            clearShareIntent();
+            buildLauncherMenu();
+        };
+        Runnable onDone = () -> {
+            clearShareIntent();
+            buildLauncherMenu();
+            if (finishOnDone) {
+                moveTaskToBack(true);
+            }
+        };
         String screenHeading = wasStopped
                 ? "Compression Stopped"
                 : (records.isEmpty() && alreadyConvertedCount > 0 ? "Already Converted" : "Compression Complete");
         LinearLayout content = new LinearLayout(this);
-        LinearLayout screen = createSubScreenBase(screenHeading, onDone, content);
+        LinearLayout screen = createSubScreenBase(screenHeading, onBackToHome, content);
 
         int existingOrigCount = 0;
         int deletedOrigCount = 0;
@@ -6462,7 +6634,7 @@ public class MainActivity extends Activity {
             extraSb.append("\nExcluded (already converted earlier): ").append(alreadyConvertedCount);
         }
         if (okSkippedCount > 0) {
-            extraSb.append("\nSkipped (already OK by hog check): ").append(okSkippedCount);
+            extraSb.append("\nAlready OK (copied/moved to target): ").append(okSkippedCount);
         }
         if (brokenCount > 0) {
             extraSb.append("\nBroken / flagged files attempted: ").append(brokenCount).append(" (see error list below)");
@@ -9642,6 +9814,100 @@ public class MainActivity extends Activity {
         entry.deletedAt = now;
         binArr.put(entry.toJson());
         return true;
+    }
+
+    private boolean copyFileToRecycleBinEntry(
+            File srcFile,
+            String origPath,
+            String origName,
+            boolean isOriginal,
+            String historyItemId,
+            JSONArray binArr,
+            int seqIndex
+    ) {
+        if (srcFile == null || !srcFile.exists()) return false;
+        File binDir = getRecycleBinDir();
+        long now = System.currentTimeMillis();
+        long size = srcFile.length();
+        String safeName = sanitizeFolderName(origName != null && !origName.isEmpty() ? origName : srcFile.getName());
+        if (safeName.isEmpty()) safeName = "file";
+        String base = stripExtension(safeName);
+        String ext = getExtensionLower(safeName);
+        File dest = getUniqueOutputFile(binDir, "bin_" + now + "_" + seqIndex + "_" + base, ext);
+        if (!copyFile(srcFile, dest) || !dest.exists() || dest.length() <= 0) {
+            if (dest.exists()) dest.delete();
+            return false;
+        }
+        RecycleEntry entry = new RecycleEntry();
+        entry.trashId = "trash_" + now + "_" + seqIndex;
+        entry.historyItemId = historyItemId != null ? historyItemId : "";
+        entry.isOriginal = isOriginal;
+        entry.origName = origName != null && !origName.isEmpty() ? origName : srcFile.getName();
+        entry.origPath = origPath != null && !origPath.isEmpty() ? origPath : srcFile.getAbsolutePath();
+        entry.trashedPath = dest.getAbsolutePath();
+        entry.sizeBytes = size;
+        entry.deletedAt = now;
+        binArr.put(entry.toJson());
+        return true;
+    }
+
+    private boolean moveCopyToRecycleBinAndDeleteOrig(
+            File origFile,
+            File targetCopyFile,
+            String origPath,
+            String origName,
+            String historyItemId,
+            JSONArray binArr,
+            int seqIndex
+    ) {
+        File binSource = (origFile != null && origFile.exists()) ? origFile : targetCopyFile;
+        if (binSource == null || !binSource.exists()) return false;
+        File binDir = getRecycleBinDir();
+        long now = System.currentTimeMillis();
+        long size = binSource.length();
+        String safeName = sanitizeFolderName(origName != null && !origName.isEmpty() ? origName : binSource.getName());
+        if (safeName.isEmpty()) safeName = "file";
+        String base = stripExtension(safeName);
+        String ext = getExtensionLower(safeName);
+        File binDest = getUniqueOutputFile(binDir, "bin_" + now + "_" + seqIndex + "_" + base, ext);
+        if (!copyFile(binSource, binDest) || !binDest.exists() || binDest.length() <= 0) {
+            if (binDest.exists()) binDest.delete();
+            return false;
+        }
+        if (origFile == null || !origFile.exists() || !origFile.delete()) {
+            binDest.delete();
+            return false;
+        }
+        MediaScannerConnection.scanFile(this, new String[]{origFile.getAbsolutePath()}, null, null);
+        RecycleEntry entry = new RecycleEntry();
+        entry.trashId = "trash_" + now + "_" + seqIndex;
+        entry.historyItemId = historyItemId != null ? historyItemId : "";
+        entry.isOriginal = true;
+        entry.origName = origName != null && !origName.isEmpty() ? origName : origFile.getName();
+        entry.origPath = origPath != null && !origPath.isEmpty() ? origPath : origFile.getAbsolutePath();
+        entry.trashedPath = binDest.getAbsolutePath();
+        entry.sizeBytes = size;
+        entry.deletedAt = now;
+        binArr.put(entry.toJson());
+        return true;
+    }
+
+    private boolean copyUriToFile(Context ctx, Uri srcUri, File dst) {
+        if (ctx == null || srcUri == null || dst == null) return false;
+        try (InputStream in = ctx.getContentResolver().openInputStream(srcUri);
+             OutputStream out = new FileOutputStream(dst)) {
+            if (in == null) return false;
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            out.flush();
+            return dst.exists() && dst.length() > 0;
+        } catch (Exception ignored) {
+            if (dst.exists()) dst.delete();
+            return false;
+        }
     }
 
     private void unmarkHistoryOriginalsRestored(Set<String> itemIds) {
