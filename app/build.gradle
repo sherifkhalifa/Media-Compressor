@@ -16,7 +16,7 @@ android {
         minSdk 24
         targetSdk 34
         versionCode ciVersionCode
-        versionName "1.0.${ciVersionCode}"
+        versionName "2.0.${ciVersionCode}"
     }
 
     signingConfigs {

@@ -74,8 +74,8 @@ jobs:
       - name: Create Android APK Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: Android APK v1.0.${{ github.run_number }}
+          tag_name: v2.0.${{ github.run_number }}
+          name: Android APK v2.0.${{ github.run_number }}
           make_latest: true
           generate_release_notes: true
           files: |

@@ -124,6 +124,7 @@ public class MainActivity extends Activity {
     private static final String KEY_LAST_SEEN_CHANGELOG_REV = "last_seen_changelog_rev";
     private static final String KEY_HIDE_CHANGELOG_POPUP = "hide_changelog_popup_v2";
     private static final int CURRENT_CHANGELOG_REV = 9;
+    private static final int MENU_ID_SPONSOR = 1001;
     private static final String SPONSOR_URL = "https://github.com/sponsors/sherifkhalifa";
     private static final String KEY_DEFAULT_PRESET = "default_preset_json";
     private static final String KEY_CUSTOM_PRESETS = "custom_presets_json";
@@ -745,6 +746,62 @@ public class MainActivity extends Activity {
         buildLauncherMenu();
     }
 
+    @Override
+    public boolean onCreateOptionsMenu(android.view.Menu menu) {
+        if (!isOnLauncherScreen) {
+            return super.onCreateOptionsMenu(menu);
+        }
+        android.view.MenuItem sponsorItem = menu.add(android.view.Menu.NONE, MENU_ID_SPONSOR, android.view.Menu.NONE, "Sponsor on GitHub ↗");
+        sponsorItem.setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_ALWAYS);
+
+        android.widget.FrameLayout actionWrap = new android.widget.FrameLayout(this);
+        actionWrap.setPadding(dp(4), dp(6), dp(12), dp(6));
+
+        LinearLayout sponsorPill = new LinearLayout(this);
+        sponsorPill.setOrientation(LinearLayout.HORIZONTAL);
+        sponsorPill.setGravity(Gravity.CENTER);
+        sponsorPill.setPadding(dp(9), dp(4), dp(8), dp(4));
+        sponsorPill.setContentDescription("Sponsor on GitHub (opens webpage)");
+        GradientDrawable pillBg = new GradientDrawable();
+        pillBg.setShape(GradientDrawable.RECTANGLE);
+        pillBg.setCornerRadius(dp(16));
+        pillBg.setColor(0xFFFFF1F2);
+        pillBg.setStroke(dp(1), 0xFFFDA4AF);
+        sponsorPill.setBackground(pillBg);
+        sponsorPill.setClickable(true);
+        sponsorPill.setFocusable(true);
+        sponsorPill.setOnClickListener(v -> openExternalUrl(SPONSOR_URL));
+
+        TextView heartTv = new TextView(this);
+        heartTv.setText("♥");
+        heartTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        heartTv.setTextColor(0xFFE11D48);
+        sponsorPill.addView(heartTv);
+
+        TextView arrowTv = new TextView(this);
+        arrowTv.setText(" ↗");
+        arrowTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        arrowTv.setTextColor(0xFF9F1239);
+        sponsorPill.addView(arrowTv);
+
+        actionWrap.addView(sponsorPill, new android.widget.FrameLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+        ));
+        sponsorItem.setActionView(actionWrap);
+        return true;
+    }
+
+    @Override
+    public boolean onOptionsItemSelected(android.view.MenuItem item) {
+        if (item != null && item.getItemId() == MENU_ID_SPONSOR) {
+            openExternalUrl(SPONSOR_URL);
+            return true;
+        }
+        return super.onOptionsItemSelected(item);
+    }
+
     private void clearShareIntent() {
         Intent clean = new Intent(this, MainActivity.class);
         clean.setAction(Intent.ACTION_MAIN);
@@ -993,6 +1050,7 @@ public class MainActivity extends Activity {
         currentBackAction = null;
         isOnLauncherScreen = true;
         isOnSettingsScreen = false;
+        invalidateOptionsMenu();
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -1001,13 +1059,13 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER_HORIZONTAL);
         int pad = dp(20);
-        root.setPadding(pad, dp(20), pad, dp(24));
+        root.setPadding(pad, dp(16), pad, dp(24));
 
         // Neat app icon + centered title header
         LinearLayout headerRow = new LinearLayout(this);
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER);
-        headerRow.setPadding(dp(36), dp(2), dp(36), dp(8));
+        headerRow.setPadding(0, dp(2), 0, dp(8));
 
         android.widget.ImageView appIconView = new android.widget.ImageView(this);
         appIconView.setImageResource(R.drawable.ic_launcher);
@@ -1124,51 +1182,7 @@ public class MainActivity extends Activity {
         root.addView(statusText);
 
         scroll.addView(root);
-
-        android.widget.FrameLayout homeWrapper = new android.widget.FrameLayout(this);
-        homeWrapper.addView(scroll, new android.widget.FrameLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.MATCH_PARENT
-        ));
-
-        LinearLayout sponsorChip = new LinearLayout(this);
-        sponsorChip.setOrientation(LinearLayout.HORIZONTAL);
-        sponsorChip.setGravity(Gravity.CENTER);
-        sponsorChip.setPadding(dp(9), dp(5), dp(8), dp(5));
-        sponsorChip.setContentDescription("Sponsor on GitHub (opens webpage)");
-        GradientDrawable heartBg = new GradientDrawable();
-        heartBg.setShape(GradientDrawable.RECTANGLE);
-        heartBg.setCornerRadius(dp(18));
-        heartBg.setColor(0xFFFFF1F2);
-        heartBg.setStroke(dp(1), 0xFFFDA4AF);
-        sponsorChip.setBackground(heartBg);
-        sponsorChip.setElevation(dp(2));
-        sponsorChip.setClickable(true);
-        sponsorChip.setFocusable(true);
-        sponsorChip.setOnClickListener(v -> openExternalUrl(SPONSOR_URL));
-
-        TextView heartIconTv = new TextView(this);
-        heartIconTv.setText("♥");
-        heartIconTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        heartIconTv.setTextColor(0xFFE11D48);
-        sponsorChip.addView(heartIconTv);
-
-        TextView extArrowTv = new TextView(this);
-        extArrowTv.setText(" ↗");
-        extArrowTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        extArrowTv.setTextColor(0xFF9F1239);
-        sponsorChip.addView(extArrowTv);
-
-        android.widget.FrameLayout.LayoutParams chipLp = new android.widget.FrameLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP | Gravity.END
-        );
-        chipLp.topMargin = dp(8);
-        chipLp.rightMargin = dp(10);
-        homeWrapper.addView(sponsorChip, chipLp);
-
-        setContentView(homeWrapper);
+        setContentView(scroll);
     }
 
     private long getAppVersionCode() {
@@ -1544,6 +1558,7 @@ public class MainActivity extends Activity {
     private LinearLayout createSubScreenBase(String screenTitle, Runnable onBack, LinearLayout outContentHost) {
         isOnLauncherScreen = false;
         isOnSettingsScreen = false;
+        invalidateOptionsMenu();
         lastBackPressMs = 0L;
         mainSaveFolderLabel = null;
         setTitle(screenTitle);
@@ -4180,6 +4195,7 @@ public class MainActivity extends Activity {
             } else {
                 isOnLauncherScreen = false;
                 isOnSettingsScreen = false;
+                invalidateOptionsMenu();
                 setTitle("Compressing Media");
                 currentBackAction = () -> Toast.makeText(this, "Compression in progress. Please wait...", Toast.LENGTH_SHORT).show();
                 setContentView(activeProgressScreenView);
@@ -5116,6 +5132,7 @@ public class MainActivity extends Activity {
     private void showCompressionProgressScreen(String presetName, int totalFiles) {
         isOnLauncherScreen = false;
         isOnSettingsScreen = false;
+        invalidateOptionsMenu();
         setTitle("Compressing Media");
         currentBackAction = () -> Toast.makeText(this, "Use Pause or Stop buttons to control compression.", Toast.LENGTH_SHORT).show();
 
