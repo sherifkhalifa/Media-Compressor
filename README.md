@@ -92,4 +92,4 @@ Add these in **GitHub Repo → Settings / About → Topics** so users find the p
 - Only source code, documentation, and repo branding (`docs/app-icon.svg`, `docs/app-icon.png`, `docs/hero-banner.svg`, `docs/social-preview.png`) are stored in this repository.
 - To show the custom preview card when sharing the repo link on GitHub, upload `docs/social-preview.png` under **Repo Settings → General → Social preview**.
 - Personal screenshots and chat attachments are **never** uploaded or committed here.
-- Signed Android releases use `Android APK v2.0.x` (**Latest**, reserved for Obtainium); Windows releases use `windows-v1.0.x`.
+- Signed Android releases use `Android APK v3.0.x` (**Latest**, reserved for Obtainium); Windows releases use `windows-v1.0.x`.

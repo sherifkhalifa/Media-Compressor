@@ -5,7 +5,7 @@ plugins {
 def ciVersionCode = System.getenv("VERSION_CODE")?.isInteger() ? System.getenv("VERSION_CODE").toInteger() : 1
 def ciVersionName = System.getenv("VERSION_NAME")
 if (!ciVersionName || ciVersionName.trim().isEmpty()) {
-    ciVersionName = "2.0.0"
+    ciVersionName = "3.0.0"
 }
 def ciKeystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/release.jks"
 def ciKeystorePassword = System.getenv("SIGNING_PASSWORD")

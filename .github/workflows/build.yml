@@ -43,21 +43,21 @@ jobs:
             exit 1
           fi
 
-      - name: Compute Version Name (v2.0.x)
+      - name: Compute Version Name (v3.0.x)
         id: version
         run: |
           git fetch --tags --force
           MAX_PATCH=-1
           while IFS= read -r tag; do
-            if [[ "$tag" =~ ^v2\.0\.([0-9]+)$ ]]; then
+            if [[ "$tag" =~ ^v3\.0\.([0-9]+)$ ]]; then
               p="${BASH_REMATCH[1]}"
               if [ "$p" -gt "$MAX_PATCH" ]; then
                 MAX_PATCH="$p"
               fi
             fi
-          done < <(git tag -l 'v2.0.*')
+          done < <(git tag -l 'v3.0.*')
           NEXT_PATCH=$((MAX_PATCH + 1))
-          VER="2.0.${NEXT_PATCH}"
+          VER="3.0.${NEXT_PATCH}"
           echo "version_name=${VER}" >> "$GITHUB_OUTPUT"
           echo "tag_name=v${VER}" >> "$GITHUB_OUTPUT"
           echo "Computed Android version: v${VER} (versionCode=${{ github.run_number }})"

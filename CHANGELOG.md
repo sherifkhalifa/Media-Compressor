@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to **Super Compressor** (Android & Windows) are documented here. Android release tags use `Android APK v2.0.x` (**Latest** for Obtainium) and Windows releases use `windows-v1.0.x`.
+All notable changes to **Super Compressor** (Android & Windows) are documented here. Android release tags use `Android APK v3.0.x` (**Latest** for Obtainium) and Windows releases use `windows-v1.0.x`.
 
 ## Unreleased / Latest Build (Media3 + Pre-Flight Speed Update)
 
