@@ -61,6 +61,13 @@ public class CompressionService extends Service {
         if (ctx == null) return;
         Context app = ctx.getApplicationContext();
         try {
+            NotificationManager nm = (NotificationManager) app.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(NOTIFY_ID);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
             app.stopService(new Intent(app, CompressionService.class));
         } catch (Throwable ignored) {
         }
@@ -147,15 +154,22 @@ public class CompressionService extends Service {
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
 
+        boolean isComplete = !indeterminate && permille >= 1000;
         builder.setContentTitle(title)
                 .setContentText(text)
                 .setSmallIcon(R.drawable.ic_stat_compress)
                 .setContentIntent(contentPi)
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .setProgress(1000, Math.max(0, Math.min(1000, permille)), indeterminate);
+                .setOngoing(!isComplete)
+                .setAutoCancel(isComplete)
+                .setOnlyAlertOnce(true);
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        if (isComplete) {
+            builder.setProgress(0, 0, false);
+        } else {
+            builder.setProgress(1000, Math.max(0, Math.min(1000, permille)), indeterminate);
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !isComplete) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }
         return builder.build();
@@ -190,6 +204,20 @@ public class CompressionService extends Service {
     @Override
     public void onDestroy() {
         releaseWakeLock();
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (notificationManager != null) {
+                notificationManager.cancel(NOTIFY_ID);
+            }
+        } catch (Throwable ignored) {
+        }
         isForeground = false;
         super.onDestroy();
     }

@@ -1201,7 +1201,8 @@ public class MainActivity extends Activity {
                     + "• Removed unused media permissions (READ_MEDIA_VIDEO / READ_MEDIA_IMAGES) and capped legacy storage permissions to Android 10.\n"
                     + "• Disabled the automatic What's New popup after updates by default (uncheck in Settings → About to show it).\n"
                     + "• Stopped showing already-OK skipped files inside the amber Notes box on the completion screen, keeping notes brief and expandable.\n"
-                    + "• Replaced long description paragraphs in Settings with compact tappable ? help icons."
+                    + "• Replaced long description paragraphs in Settings with compact tappable ? help icons.\n"
+                    + "• Fixed the notification showing a stuck 100% progress bar after completion."
             ),
             new ChangelogEntry(
                     8,
@@ -4288,13 +4289,15 @@ public class MainActivity extends Activity {
                 } catch (Throwable ignored) {
                 }
             }
-            CompressionService.startOrUpdate(
-                    getApplicationContext(),
-                    "Super Compressor (Paused — " + activeTotalPct + "%)",
-                    "Tap to resume compression",
-                    activeTotalPermille,
-                    false
-            );
+            if (isProcessing && activeTotalPermille < 1000) {
+                CompressionService.startOrUpdate(
+                        getApplicationContext(),
+                        "Super Compressor (Paused — " + activeTotalPct + "%)",
+                        "Tap to resume compression",
+                        activeTotalPermille,
+                        false
+                );
+            }
             Toast.makeText(this, "Paused. Current file will restart cleanly on Resume.", Toast.LENGTH_SHORT).show();
         } else {
             activeFileStage = "Resuming...";
@@ -5666,7 +5669,7 @@ public class MainActivity extends Activity {
             }
 
             long nowMs = System.currentTimeMillis();
-            if (nowMs - lastNotifPushMs[0] >= 500 || totalPermille >= 1000) {
+            if (isProcessing && totalPermille < 1000 && nowMs - lastNotifPushMs[0] >= 500) {
                 lastNotifPushMs[0] = nowMs;
                 int qCount;
                 synchronized (queueLock) {
