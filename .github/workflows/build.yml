@@ -43,11 +43,31 @@ jobs:
             exit 1
           fi
 
+      - name: Compute Version Name (v2.0.x)
+        id: version
+        run: |
+          git fetch --tags --force
+          MAX_PATCH=-1
+          while IFS= read -r tag; do
+            if [[ "$tag" =~ ^v2\.0\.([0-9]+)$ ]]; then
+              p="${BASH_REMATCH[1]}"
+              if [ "$p" -gt "$MAX_PATCH" ]; then
+                MAX_PATCH="$p"
+              fi
+            fi
+          done < <(git tag -l 'v2.0.*')
+          NEXT_PATCH=$((MAX_PATCH + 1))
+          VER="2.0.${NEXT_PATCH}"
+          echo "version_name=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=v${VER}" >> "$GITHUB_OUTPUT"
+          echo "Computed Android version: v${VER} (versionCode=${{ github.run_number }})"
+
       - name: Build Signed Release APKs
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/release.jks
           SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
           VERSION_CODE: ${{ github.run_number }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
         run: |
           if [ -z "$SIGNING_PASSWORD" ]; then
             echo "Error: SIGNING_PASSWORD secret is missing."
@@ -74,8 +94,8 @@ jobs:
       - name: Create Android APK Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v2.0.${{ github.run_number }}
-          name: Android APK v2.0.${{ github.run_number }}
+          tag_name: ${{ steps.version.outputs.tag_name }}
+          name: Android APK ${{ steps.version.outputs.tag_name }}
           make_latest: true
           generate_release_notes: true
           files: |
