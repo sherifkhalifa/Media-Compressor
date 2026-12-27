@@ -5,6 +5,11 @@ All notable changes to **Super Compressor** (Android & Windows) are documented h
 ## Unreleased / Latest Build (Media3 + Pre-Flight Speed Update)
 
 ### Android
+- **Added GitHub Sponsors support:** added a top-right heart button on the Home screen, a **Sponsor on GitHub** button at the bottom of **Settings**, a **Sponsor** badge in `README.md`, and `.github/FUNDING.yml` for the repo header Sponsor button.
+- **Removed unused permissions:** dropped `READ_MEDIA_VIDEO` and `READ_MEDIA_IMAGES` (unused) and capped `READ_EXTERNAL_STORAGE` / `WRITE_EXTERNAL_STORAGE` to `maxSdkVersion="29"`.
+- **Disabled What's New auto-popup by default:** uncheck the setting under **Settings → About** if you want the popup shown automatically after updates.
+- **Simplified completion notes:** stopped listing already-OK skipped files inside the amber **Engine Fallback / Notes** box (and kept any real fallback notes brief with a tap-to-expand toggle when there are more than 3).
+- **Cleaned up Settings screen:** replaced long inline helper paragraphs with small tappable `?` icons that open a brief description dialog.
 - **Updated non-hog (already OK) file handling:** files that pass the hog check are now copied to the selected target folder; when **Delete originals** is ON, the file is moved to the target folder and a restorable copy is placed in the 30-day Recycle Bin (with `.nomedia` always ensured at startup as well as on access).
 - **Removed What's New button from the Home screen** (still available under **Settings → About**).
 - **Fixed Recents reopen & Back button navigation:** tapping **Done** clears the share intent and switches to the Home screen before returning (so reopening from Recents always opens Home); pressing Back steps back or returns to Home, and exiting from Home requires pressing Back again after the `"Press back again to exit"` toast.

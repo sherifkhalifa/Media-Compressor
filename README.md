@@ -24,6 +24,10 @@
   <a href="https://github.com/sherifkhalifa/Media-Compressor/releases/latest">
     <img src="https://img.shields.io/badge/DOWNLOAD_ON-GITHUB-181717?style=for-the-badge&logo=github&logoColor=white" alt="Download on GitHub" height="52" />
   </a>
+  &nbsp;&nbsp;
+  <a href="https://github.com/sponsors/sherifkhalifa">
+    <img src="https://img.shields.io/badge/SPONSOR-GITHUB-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub" height="52" />
+  </a>
 </p>
 
 <p align="center">

@@ -122,8 +122,9 @@ public class MainActivity extends Activity {
     private static final String KEY_LAST_SEEN_VERSION_CODE = "last_seen_version_code";
     private static final String KEY_LAST_SEEN_VERSION_NAME = "last_seen_version_name";
     private static final String KEY_LAST_SEEN_CHANGELOG_REV = "last_seen_changelog_rev";
-    private static final String KEY_HIDE_CHANGELOG_POPUP = "hide_changelog_popup";
-    private static final int CURRENT_CHANGELOG_REV = 8;
+    private static final String KEY_HIDE_CHANGELOG_POPUP = "hide_changelog_popup_v2";
+    private static final int CURRENT_CHANGELOG_REV = 9;
+    private static final String SPONSOR_URL = "https://github.com/sponsors/sherifkhalifa";
     private static final String KEY_DEFAULT_PRESET = "default_preset_json";
     private static final String KEY_CUSTOM_PRESETS = "custom_presets_json";
     private static final String KEY_CUSTOM_SAVE_PATH = "custom_save_path";
@@ -206,6 +207,8 @@ public class MainActivity extends Activity {
     private static final int BTN_PAUSE_YELLOW_TEXT = 0xFF1E293B;
     private static final int BTN_DANGER_RED = 0xFFC62828;
     private static final int BTN_DANGER_RED_PRESSED = 0xFF8E0000;
+    private static final int BTN_SPONSOR_PINK = 0xFFDB2777;
+    private static final int BTN_SPONSOR_PINK_PRESSED = 0xFFBE185D;
     private static final int BTN_CARD_BG = 0xFFE8F0FE;
     private static final int BTN_CARD_PRESSED = 0xFFD2E3FC;
     private static final int BTN_CARD_BORDER = 0xFF1565C0;
@@ -1000,11 +1003,13 @@ public class MainActivity extends Activity {
         int pad = dp(20);
         root.setPadding(pad, dp(16), pad, dp(24));
 
-        // Neat app icon + title header
+        // Neat app icon + centered title header with top-right Sponsor heart button
+        android.widget.FrameLayout headerFrame = new android.widget.FrameLayout(this);
+        headerFrame.setPadding(0, dp(2), 0, dp(8));
+
         LinearLayout headerRow = new LinearLayout(this);
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER);
-        headerRow.setPadding(0, dp(2), 0, dp(8));
 
         android.widget.ImageView appIconView = new android.widget.ImageView(this);
         appIconView.setImageResource(R.drawable.ic_launcher);
@@ -1017,7 +1022,36 @@ public class MainActivity extends Activity {
         appTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21);
         appTitleView.setTypeface(Typeface.DEFAULT_BOLD);
         headerRow.addView(appTitleView);
-        root.addView(headerRow, createMatchWrapParams(dp(6)));
+
+        android.widget.FrameLayout.LayoutParams titleLp = new android.widget.FrameLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+        );
+        titleLp.leftMargin = dp(40);
+        titleLp.rightMargin = dp(40);
+        headerFrame.addView(headerRow, titleLp);
+
+        TextView sponsorHeartBtn = new TextView(this);
+        sponsorHeartBtn.setText("♥");
+        sponsorHeartBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        sponsorHeartBtn.setTextColor(0xFFE11D48);
+        sponsorHeartBtn.setGravity(Gravity.CENTER);
+        sponsorHeartBtn.setContentDescription("Sponsor on GitHub");
+        GradientDrawable heartBg = new GradientDrawable();
+        heartBg.setShape(GradientDrawable.OVAL);
+        heartBg.setColor(0xFFFFF1F2);
+        heartBg.setStroke(dp(1), 0xFFFDA4AF);
+        sponsorHeartBtn.setBackground(heartBg);
+        sponsorHeartBtn.setClickable(true);
+        sponsorHeartBtn.setFocusable(true);
+        sponsorHeartBtn.setOnClickListener(v -> openExternalUrl(SPONSOR_URL));
+        android.widget.FrameLayout.LayoutParams heartLp = new android.widget.FrameLayout.LayoutParams(
+                dp(36), dp(36), Gravity.END | Gravity.CENTER_VERTICAL
+        );
+        headerFrame.addView(sponsorHeartBtn, heartLp);
+
+        root.addView(headerFrame, createMatchWrapParams(dp(6)));
 
         LinearLayout summaryCard = new LinearLayout(this);
         summaryCard.setOrientation(LinearLayout.VERTICAL);
@@ -1161,6 +1195,15 @@ public class MainActivity extends Activity {
 
     private static final ChangelogEntry[] CHANGELOG_ENTRIES = new ChangelogEntry[]{
             new ChangelogEntry(
+                    9,
+                    "Update 9 — Sponsor Button, Cleaner Notes & Settings",
+                    "• Added a top-right heart Sponsor button on the Home screen and a Sponsor on GitHub button at the bottom of Settings.\n"
+                    + "• Removed unused media permissions (READ_MEDIA_VIDEO / READ_MEDIA_IMAGES) and capped legacy storage permissions to Android 10.\n"
+                    + "• Disabled the automatic What's New popup after updates by default (uncheck in Settings → About to show it).\n"
+                    + "• Stopped showing already-OK skipped files inside the amber Notes box on the completion screen, keeping notes brief and expandable.\n"
+                    + "• Replaced long description paragraphs in Settings with compact tappable ? help icons."
+            ),
+            new ChangelogEntry(
                     8,
                     "Update 8 — Non-Hog File Handling, Clean Home & Back Guard",
                     "• Already-OK (non-hog) files are now copied to your target folder; when Delete Originals is ON, the file is moved to the target folder and a restorable copy is saved in the 30-day Recycle Bin (with .nomedia always ensured).\n"
@@ -1231,7 +1274,7 @@ public class MainActivity extends Activity {
         long prevCode = prefs.getLong(KEY_LAST_SEEN_VERSION_CODE, -1L);
         String prevName = prefs.getString(KEY_LAST_SEEN_VERSION_NAME, "");
         int prevRev = prefs.getInt(KEY_LAST_SEEN_CHANGELOG_REV, -1);
-        boolean hidePopup = prefs.getBoolean(KEY_HIDE_CHANGELOG_POPUP, false);
+        boolean hidePopup = prefs.getBoolean(KEY_HIDE_CHANGELOG_POPUP, true);
         prefs.edit()
                 .putLong(KEY_LAST_SEEN_VERSION_CODE, currCode)
                 .putString(KEY_LAST_SEEN_VERSION_NAME, currName)
@@ -1319,8 +1362,8 @@ public class MainActivity extends Activity {
 
         final SharedPreferences prefs = prefs();
         CheckBox dontShowCb = new CheckBox(this);
-        dontShowCb.setText("Don't show automatically after updates");
-        dontShowCb.setChecked(prefs.getBoolean(KEY_HIDE_CHANGELOG_POPUP, false));
+        dontShowCb.setText("Disable What's New popup after updates (uncheck to show)");
+        dontShowCb.setChecked(prefs.getBoolean(KEY_HIDE_CHANGELOG_POPUP, true));
         dontShowCb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         dontShowCb.setPadding(0, dp(14), 0, dp(2));
         dontShowCb.setOnCheckedChangeListener((btn, isChecked) ->
@@ -1887,6 +1930,67 @@ public class MainActivity extends Activity {
         tv.setSingleLine(false);
         tv.setPadding(0, dp(12), 0, dp(4));
         return tv;
+    }
+
+    private void openExternalUrl(String url) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not open browser.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private TextView makeHelpIconButton(String title, String description, int borderColor, int textColor) {
+        TextView btn = new TextView(this);
+        btn.setText("?");
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        btn.setTextColor(textColor);
+        btn.setGravity(Gravity.CENTER);
+        btn.setContentDescription("Help: " + title);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(0xFFFFFFFF);
+        bg.setStroke(dp(1), borderColor);
+        btn.setBackground(bg);
+        btn.setClickable(true);
+        btn.setFocusable(true);
+        btn.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(description)
+                .setPositiveButton("OK", null)
+                .show());
+        return btn;
+    }
+
+    private LinearLayout makeRowWithHelp(View control, String helpTitle, String helpText, int borderColor, int textColor) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams ctrlLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        row.addView(control, ctrlLp);
+        LinearLayout.LayoutParams helpLp = new LinearLayout.LayoutParams(dp(26), dp(26));
+        helpLp.leftMargin = dp(8);
+        row.addView(makeHelpIconButton(helpTitle, helpText, borderColor, textColor), helpLp);
+        return row;
+    }
+
+    private LinearLayout makeSectionTitleWithHelp(String title, String helpText) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(12), 0, dp(4));
+        TextView tv = new TextView(this);
+        tv.setText(title);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        row.addView(tv, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams helpLp = new LinearLayout.LayoutParams(dp(24), dp(24));
+        helpLp.leftMargin = dp(8);
+        row.addView(makeHelpIconButton(title, helpText, 0xFF94A3B8, 0xFF475569), helpLp);
+        return row;
     }
 
     private RadioButton makeWrappedRadioButton(String text, int id) {
@@ -3467,14 +3571,13 @@ public class MainActivity extends Activity {
         checkBeforeSwitch.setSingleLine(false);
         checkBeforeSwitch.setChecked(isCheckBeforeConvertEnabled());
         checkBeforeSwitch.setOnCheckedChangeListener((b, isChecked) -> setCheckBeforeConvertEnabled(isChecked));
-        checkCard.addView(checkBeforeSwitch, createMatchWrapParams(dp(4)));
-
-        TextView checkNote = new TextView(this);
-        checkNote.setText("Default: ON. Matches VideoHogDetector rules (VID >= 15 MB/min, IMG >= 0.5 MB/MP, PNG >= 8 MB, BMP/TIF >= 2 MB, plus corrupt/decode/black-video checks). Short videos & hoggers are never skipped by size. Previously converted files are ALWAYS excluded even if this toggle is OFF.");
-        checkNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        checkNote.setTextColor(0xFF92400E);
-        checkNote.setSingleLine(false);
-        checkCard.addView(checkNote, createMatchWrapParams(0));
+        checkCard.addView(makeRowWithHelp(
+                checkBeforeSwitch,
+                "Pre-Conversion Check",
+                "Default: ON.\n\nMatches VideoHogDetector rules (VID >= 15 MB/min, IMG >= 0.5 MB/MP, PNG >= 8 MB, BMP/TIF >= 2 MB, plus corrupt/decode/black-video checks).\n\nShort videos & hoggers are never skipped by size. Previously converted files are always excluded even if this toggle is OFF.",
+                0xFFF59E0B,
+                0xFF92400E
+        ), createMatchWrapParams(0));
 
         content.addView(checkCard, createMatchWrapParams(dp(14)));
 
@@ -3498,14 +3601,13 @@ public class MainActivity extends Activity {
         preserveMetaCheck.setSingleLine(false);
         preserveMetaCheck.setChecked(isPreserveMetadataEnabled());
         preserveMetaCheck.setOnCheckedChangeListener((buttonView, isChecked) -> setPreserveMetadataEnabled(isChecked));
-        metaCard.addView(preserveMetaCheck, createMatchWrapParams(dp(4)));
-
-        TextView metaNote = new TextView(this);
-        metaNote.setText("Default: ON. Losslessly splices original image metadata blocks (JPEG APP1 EXIF/XMP, APP2 ICC, APP13, COM; PNG chunks with CRC check; WebP EXIF/XMP/ICCP + VP8X), copies video tags & chapters, and restores original Date Modified.");
-        metaNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        metaNote.setTextColor(0xFF166534);
-        metaNote.setSingleLine(false);
-        metaCard.addView(metaNote, createMatchWrapParams(0));
+        metaCard.addView(makeRowWithHelp(
+                preserveMetaCheck,
+                "File Dates & Metadata",
+                "Default: ON.\n\nLosslessly splices original image metadata blocks (JPEG APP1 EXIF/XMP, APP2 ICC, APP13, COM; PNG chunks with CRC check; WebP EXIF/XMP/ICCP + VP8X), copies video tags & chapters, and restores original Date Modified.",
+                0xFF4ADE80,
+                0xFF166534
+        ), createMatchWrapParams(0));
 
         content.addView(metaCard, createMatchWrapParams(dp(14)));
 
@@ -3556,14 +3658,13 @@ public class MainActivity extends Activity {
                 setDeleteOriginalDefault(false);
             }
         });
-        delCard.addView(deleteOrigSwitch, createMatchWrapParams(dp(4)));
-
-        TextView delNote = new TextView(this);
-        delNote.setText("Deleted originals go to the 30-day Recycle Bin (History → Recycle Bin tab) where you can restore them anytime before automatic removal.");
-        delNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        delNote.setTextColor(0xFF991B1B);
-        delNote.setSingleLine(false);
-        delCard.addView(delNote, createMatchWrapParams(0));
+        delCard.addView(makeRowWithHelp(
+                deleteOrigSwitch,
+                "Delete Originals",
+                "Deleted originals go to the 30-day Recycle Bin (History → Recycle Bin tab) where you can restore them to their original location anytime before automatic removal.",
+                0xFFF87171,
+                0xFF991B1B
+        ), createMatchWrapParams(0));
 
         content.addView(delCard, createMatchWrapParams(dp(14)));
 
@@ -3661,14 +3762,10 @@ public class MainActivity extends Activity {
         content.addView(settingsBackgroundBtn, createButtonLayoutParams());
 
         // 4. Backup & Restore
-        content.addView(makeSectionTitle("Backup & Restore"));
-
-        TextView backupDesc = new TextView(this);
-        backupDesc.setText("Export your default preset, custom saved presets, dates/tags setting, delete originals default, folder options (.nomedia & parent folder), share auto-start toggle, and save location to a JSON file—or restore them from a previous backup.");
-        backupDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        backupDesc.setSingleLine(false);
-        backupDesc.setPadding(0, 0, 0, dp(10));
-        content.addView(backupDesc);
+        content.addView(makeSectionTitleWithHelp(
+                "Backup & Restore",
+                "Export your default preset, custom saved presets, dates/tags setting, delete originals default, folder options (.nomedia & parent folder), share auto-start toggle, and save location to a JSON file—or restore them from a previous backup."
+        ));
 
         Button exportBtn = createStyledButton("Export Settings Backup (.json)", BTN_TEAL, BTN_TEAL_PRESSED, Color.WHITE);
         exportBtn.setOnClickListener(v -> {
@@ -3764,13 +3861,17 @@ public class MainActivity extends Activity {
         content.addView(settingsWhatsNewBtn, createButtonLayoutParams());
 
         CheckBox hideChangelogCb = new CheckBox(this);
-        hideChangelogCb.setText("Don't show What's New automatically after updates");
-        hideChangelogCb.setChecked(prefs().getBoolean(KEY_HIDE_CHANGELOG_POPUP, false));
+        hideChangelogCb.setText("Disable What's New popup after updates (uncheck to show)");
+        hideChangelogCb.setChecked(prefs().getBoolean(KEY_HIDE_CHANGELOG_POPUP, true));
         hideChangelogCb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        hideChangelogCb.setPadding(0, dp(4), 0, dp(12));
+        hideChangelogCb.setPadding(0, dp(4), 0, dp(10));
         hideChangelogCb.setOnCheckedChangeListener((btn, isChecked) ->
                 prefs().edit().putBoolean(KEY_HIDE_CHANGELOG_POPUP, isChecked).apply());
         content.addView(hideChangelogCb, createMatchWrapParams(dp(6)));
+
+        Button sponsorSettingsBtn = createStyledButton("♥  Sponsor on GitHub", BTN_SPONSOR_PINK, BTN_SPONSOR_PINK_PRESSED, Color.WHITE);
+        sponsorSettingsBtn.setOnClickListener(v -> openExternalUrl(SPONSOR_URL));
+        content.addView(sponsorSettingsBtn, createButtonLayoutParams());
 
         setContentView(screen);
     }
@@ -5974,7 +6075,7 @@ public class MainActivity extends Activity {
                                 okRec.durationMs = (item.mediaType == MediaType.VIDEO && probe != null && probe.durationMs > 0L) ? probe.durationMs : 0L;
                                 okRec.speedX = 0.0;
                                 okRec.encodeSpeedX = 0.0;
-                                okRec.fallbackNote = check.detail != null ? check.detail : "";
+                                okRec.fallbackNote = "";
                                 createdRecords.add(okRec);
                                 destinationPaths.add(outDir.getAbsolutePath());
                                 totalOriginalBytes += originalSize;
@@ -6040,7 +6141,7 @@ public class MainActivity extends Activity {
                                 okRec.durationMs = (probe != null && probe.durationMs > 0L) ? probe.durationMs : 0L;
                                 okRec.speedX = 0.0;
                                 okRec.encodeSpeedX = 0.0;
-                                okRec.fallbackNote = String.format(Locale.US, "%.1f MB/min", safMbPerMin);
+                                okRec.fallbackNote = "";
                                 createdRecords.add(okRec);
                                 destinationPaths.add(outDir.getAbsolutePath());
                                 totalOriginalBytes += originalSize;
@@ -6634,7 +6735,7 @@ public class MainActivity extends Activity {
             extraSb.append("\nExcluded (already converted earlier): ").append(alreadyConvertedCount);
         }
         if (okSkippedCount > 0) {
-            extraSb.append("\nAlready OK (copied/moved to target): ").append(okSkippedCount);
+            extraSb.append("\nAlready OK (copied/moved): ").append(okSkippedCount);
         }
         if (brokenCount > 0) {
             extraSb.append("\nBroken / flagged files attempted: ").append(brokenCount).append(" (see error list below)");
@@ -6695,7 +6796,8 @@ public class MainActivity extends Activity {
                     methodCounts.put(r.method, methodCounts.get(r.method) + 1);
                 }
             }
-            if (r.fallbackNote != null && !r.fallbackNote.isEmpty()) {
+            boolean isAlreadyOkRec = r.method != null && r.method.contains("(Already OK)");
+            if (!isAlreadyOkRec && r.fallbackNote != null && !r.fallbackNote.isEmpty()) {
                 fallbackSummaries.add((r.origName != null ? r.origName : "video") + ": " + r.fallbackNote);
             }
         }
@@ -6759,24 +6861,51 @@ public class MainActivity extends Activity {
             fbCard.setPadding(dp(14), dp(12), dp(14), dp(12));
 
             TextView fbTitle = new TextView(this);
-            fbTitle.setText("Engine Fallback / Notes (" + fallbackSummaries.size() + ")");
+            fbTitle.setText("Notes (" + fallbackSummaries.size() + ")");
             fbTitle.setTextColor(0xFF92400E);
             fbTitle.setTypeface(null, Typeface.BOLD);
             fbTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
             fbCard.addView(fbTitle);
 
-            StringBuilder fbSb = new StringBuilder();
+            final int maxPreview = 3;
+            StringBuilder shortSb = new StringBuilder();
+            StringBuilder fullSb = new StringBuilder();
             for (int fi = 0; fi < fallbackSummaries.size(); fi++) {
-                if (fi > 0) fbSb.append("\n");
-                fbSb.append("• ").append(fallbackSummaries.get(fi));
+                if (fi > 0) fullSb.append("\n");
+                fullSb.append("• ").append(fallbackSummaries.get(fi));
+                if (fi < maxPreview) {
+                    if (fi > 0) shortSb.append("\n");
+                    shortSb.append("• ").append(fallbackSummaries.get(fi));
+                }
             }
+            final String shortText = shortSb.toString();
+            final String fullText = fullSb.toString();
+
             TextView fbBody = new TextView(this);
-            fbBody.setText(fbSb.toString());
+            fbBody.setText(fallbackSummaries.size() > maxPreview ? shortText : fullText);
             fbBody.setTextColor(0xFF78350F);
             fbBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
             fbBody.setSingleLine(false);
             fbBody.setPadding(0, dp(4), 0, 0);
             fbCard.addView(fbBody);
+
+            if (fallbackSummaries.size() > maxPreview) {
+                final boolean[] expanded = new boolean[]{false};
+                TextView toggleTv = new TextView(this);
+                toggleTv.setText("Show all " + fallbackSummaries.size() + " notes");
+                toggleTv.setTextColor(0xFFB45309);
+                toggleTv.setTypeface(null, Typeface.BOLD);
+                toggleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                toggleTv.setPadding(0, dp(6), 0, 0);
+                toggleTv.setClickable(true);
+                toggleTv.setFocusable(true);
+                toggleTv.setOnClickListener(v -> {
+                    expanded[0] = !expanded[0];
+                    fbBody.setText(expanded[0] ? fullText : shortText);
+                    toggleTv.setText(expanded[0] ? "Show fewer" : ("Show all " + fallbackSummaries.size() + " notes"));
+                });
+                fbCard.addView(toggleTv);
+            }
             content.addView(fbCard, createMatchWrapParams(dp(12)));
         }
 
@@ -6853,7 +6982,8 @@ public class MainActivity extends Activity {
                 rMetaTv.setSingleLine(false);
                 detailsCard.addView(rMetaTv);
 
-                if (r.fallbackNote != null && !r.fallbackNote.isEmpty()) {
+                boolean isAlreadyOkDetail = r.method != null && r.method.contains("(Already OK)");
+                if (!isAlreadyOkDetail && r.fallbackNote != null && !r.fallbackNote.isEmpty()) {
                     TextView rFbTv = new TextView(this);
                     rFbTv.setText("Note: " + r.fallbackNote);
                     rFbTv.setTextColor(0xFF92400E);
