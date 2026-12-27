@@ -1001,15 +1001,13 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER_HORIZONTAL);
         int pad = dp(20);
-        root.setPadding(pad, dp(16), pad, dp(24));
+        root.setPadding(pad, dp(20), pad, dp(24));
 
-        // Neat app icon + centered title header with top-right Sponsor heart button
-        android.widget.FrameLayout headerFrame = new android.widget.FrameLayout(this);
-        headerFrame.setPadding(0, dp(2), 0, dp(8));
-
+        // Neat app icon + centered title header
         LinearLayout headerRow = new LinearLayout(this);
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER);
+        headerRow.setPadding(dp(36), dp(2), dp(36), dp(8));
 
         android.widget.ImageView appIconView = new android.widget.ImageView(this);
         appIconView.setImageResource(R.drawable.ic_launcher);
@@ -1022,36 +1020,7 @@ public class MainActivity extends Activity {
         appTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21);
         appTitleView.setTypeface(Typeface.DEFAULT_BOLD);
         headerRow.addView(appTitleView);
-
-        android.widget.FrameLayout.LayoutParams titleLp = new android.widget.FrameLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
-        );
-        titleLp.leftMargin = dp(40);
-        titleLp.rightMargin = dp(40);
-        headerFrame.addView(headerRow, titleLp);
-
-        TextView sponsorHeartBtn = new TextView(this);
-        sponsorHeartBtn.setText("♥");
-        sponsorHeartBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-        sponsorHeartBtn.setTextColor(0xFFE11D48);
-        sponsorHeartBtn.setGravity(Gravity.CENTER);
-        sponsorHeartBtn.setContentDescription("Sponsor on GitHub");
-        GradientDrawable heartBg = new GradientDrawable();
-        heartBg.setShape(GradientDrawable.OVAL);
-        heartBg.setColor(0xFFFFF1F2);
-        heartBg.setStroke(dp(1), 0xFFFDA4AF);
-        sponsorHeartBtn.setBackground(heartBg);
-        sponsorHeartBtn.setClickable(true);
-        sponsorHeartBtn.setFocusable(true);
-        sponsorHeartBtn.setOnClickListener(v -> openExternalUrl(SPONSOR_URL));
-        android.widget.FrameLayout.LayoutParams heartLp = new android.widget.FrameLayout.LayoutParams(
-                dp(36), dp(36), Gravity.END | Gravity.CENTER_VERTICAL
-        );
-        headerFrame.addView(sponsorHeartBtn, heartLp);
-
-        root.addView(headerFrame, createMatchWrapParams(dp(6)));
+        root.addView(headerRow, createMatchWrapParams(dp(6)));
 
         LinearLayout summaryCard = new LinearLayout(this);
         summaryCard.setOrientation(LinearLayout.VERTICAL);
@@ -1155,7 +1124,51 @@ public class MainActivity extends Activity {
         root.addView(statusText);
 
         scroll.addView(root);
-        setContentView(scroll);
+
+        android.widget.FrameLayout homeWrapper = new android.widget.FrameLayout(this);
+        homeWrapper.addView(scroll, new android.widget.FrameLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+        ));
+
+        LinearLayout sponsorChip = new LinearLayout(this);
+        sponsorChip.setOrientation(LinearLayout.HORIZONTAL);
+        sponsorChip.setGravity(Gravity.CENTER);
+        sponsorChip.setPadding(dp(9), dp(5), dp(8), dp(5));
+        sponsorChip.setContentDescription("Sponsor on GitHub (opens webpage)");
+        GradientDrawable heartBg = new GradientDrawable();
+        heartBg.setShape(GradientDrawable.RECTANGLE);
+        heartBg.setCornerRadius(dp(18));
+        heartBg.setColor(0xFFFFF1F2);
+        heartBg.setStroke(dp(1), 0xFFFDA4AF);
+        sponsorChip.setBackground(heartBg);
+        sponsorChip.setElevation(dp(2));
+        sponsorChip.setClickable(true);
+        sponsorChip.setFocusable(true);
+        sponsorChip.setOnClickListener(v -> openExternalUrl(SPONSOR_URL));
+
+        TextView heartIconTv = new TextView(this);
+        heartIconTv.setText("♥");
+        heartIconTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        heartIconTv.setTextColor(0xFFE11D48);
+        sponsorChip.addView(heartIconTv);
+
+        TextView extArrowTv = new TextView(this);
+        extArrowTv.setText(" ↗");
+        extArrowTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        extArrowTv.setTextColor(0xFF9F1239);
+        sponsorChip.addView(extArrowTv);
+
+        android.widget.FrameLayout.LayoutParams chipLp = new android.widget.FrameLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.END
+        );
+        chipLp.topMargin = dp(8);
+        chipLp.rightMargin = dp(10);
+        homeWrapper.addView(sponsorChip, chipLp);
+
+        setContentView(homeWrapper);
     }
 
     private long getAppVersionCode() {
@@ -3870,7 +3883,7 @@ public class MainActivity extends Activity {
                 prefs().edit().putBoolean(KEY_HIDE_CHANGELOG_POPUP, isChecked).apply());
         content.addView(hideChangelogCb, createMatchWrapParams(dp(6)));
 
-        Button sponsorSettingsBtn = createStyledButton("♥  Sponsor on GitHub", BTN_SPONSOR_PINK, BTN_SPONSOR_PINK_PRESSED, Color.WHITE);
+        Button sponsorSettingsBtn = createStyledButton("♥  Sponsor on GitHub  ↗", BTN_SPONSOR_PINK, BTN_SPONSOR_PINK_PRESSED, Color.WHITE);
         sponsorSettingsBtn.setOnClickListener(v -> openExternalUrl(SPONSOR_URL));
         content.addView(sponsorSettingsBtn, createButtonLayoutParams());
 
