@@ -1229,7 +1229,8 @@ public class MainActivity extends Activity {
                     + "• Disabled the automatic What's New popup after updates by default (uncheck in Settings → About to show it).\n"
                     + "• Stopped showing already-OK skipped files inside the amber Notes box on the completion screen, keeping notes brief and expandable.\n"
                     + "• Replaced long description paragraphs in Settings with compact tappable ? help icons.\n"
-                    + "• Fixed the notification showing a stuck 100% progress bar after completion."
+                    + "• Fixed the notification showing a stuck 100% progress bar after completion.\n"
+                    + "• Hardened FFmpeg fallbacks for odd-dimension/legacy AVIs (even dimensions + yuv420p) and reduced early batch ETA spikes on tiny first clips."
             ),
             new ChangelogEntry(
                     8,
@@ -5624,13 +5625,10 @@ public class MainActivity extends Activity {
             int remFiles = Math.max(0, totalFiles - completedFilesHolder[0]);
             long elapsedMs = System.currentTimeMillis() - batchStartMs;
             String allEtaPart;
-            if ((totalFrac >= 0.02 && elapsedMs >= 1500) || completedFilesHolder[0] >= 1) {
-                if (totalFrac > 0.005) {
-                    long remMs = (long) (elapsedMs * ((1.0 - totalFrac) / totalFrac));
-                    allEtaPart = "Time for all " + remFiles + " left: ~" + formatDurationShort(remMs);
-                } else {
-                    allEtaPart = "Time for all " + remFiles + " left: calculating...";
-                }
+            if ((totalFrac >= 0.05 && elapsedMs >= 5000)
+                    || (completedFilesHolder[0] >= 3 && totalFrac >= 0.02 && elapsedMs >= 5000)) {
+                long remMs = (long) (elapsedMs * ((1.0 - totalFrac) / totalFrac));
+                allEtaPart = "Time for all " + remFiles + " left: ~" + formatDurationShort(remMs);
             } else {
                 allEtaPart = "Time for all " + remFiles + " left: calculating...";
             }
@@ -7241,10 +7239,18 @@ public class MainActivity extends Activity {
 
     private String buildScaleFilter(int maxSide, int srcW, int srcH) {
         if (maxSide <= 0) return "";
-        if (srcW > 0 && srcH > 0 && Math.max(srcW, srcH) <= maxSide) {
-            return ""; // already within target resolution; skip CPU scaling completely
+        boolean hasOddDims = (srcW > 0 && (srcW & 1) != 0) || (srcH > 0 && (srcH & 1) != 0);
+        if (!hasOddDims && srcW > 0 && srcH > 0 && Math.max(srcW, srcH) <= maxSide) {
+            return ""; // already within target resolution and even-sized; skip CPU scaling completely
         }
-        return " -vf \"scale='if(gte(iw,ih),min(" + maxSide + ",iw),-2)':'if(lt(iw,ih),min(" + maxSide + ",ih),-2)':flags=fast_bilinear\"";
+        return " -vf \"scale='if(gte(iw,ih),trunc(min(" + maxSide + ",iw)/2)*2,-2)':'if(lt(iw,ih),trunc(min(" + maxSide + ",ih)/2)*2,-2)':flags=fast_bilinear\"";
+    }
+
+    private String buildSafeEvenScaleFilter(int maxSide, int srcW, int srcH) {
+        if (maxSide > 0 && !(srcW > 0 && srcH > 0 && Math.max(srcW, srcH) <= maxSide)) {
+            return " -vf \"scale='if(gte(iw,ih),trunc(min(" + maxSide + ",iw)/2)*2,-2)':'if(lt(iw,ih),trunc(min(" + maxSide + ",ih)/2)*2,-2)':flags=fast_bilinear,format=yuv420p\"";
+        }
+        return " -vf \"scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=fast_bilinear,format=yuv420p\"";
     }
 
     private File compressImageWithPreset(
@@ -9058,6 +9064,35 @@ public class MainActivity extends Activity {
         }
         String basePrefix = "";
 
+        // Pass 1c: explicit even-dimension + yuv420p retry if primary CPU-decode failed (fixes legacy msvideo1/pal8/rgb & odd-sized AVIs)
+        if (!ok) {
+            tempMp4.delete();
+            maxVidFrac[0] = 0.02;
+            activeEngineLabel[0] = "FFmpeg safe " + codecShort;
+            passTimerStartMs[0] = System.currentTimeMillis();
+            String safeIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
+            if (safeIn != null) {
+                String safeScale = buildSafeEvenScaleFilter(effectiveMaxRes, srcW, srcH);
+                basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + safeIn + safeScale;
+                session = executeTrackedFfmpeg(basePrefix + fullMetaArg + " -c:v " + primaryCodec + " " + rateControlArgs + " " + audioArg + " " + outQuoted, tempMp4);
+                if (isPaused || isStopRequested) {
+                    tempMp4.delete();
+                    FFmpegKitConfig.enableStatisticsCallback(null);
+                    return null;
+                }
+                ok = session != null && ReturnCode.isSuccess(session.getReturnCode()) && tempMp4.exists() && tempMp4.length() > 0;
+                if (ok) {
+                    winningEncodeMs = Math.max(1L, System.currentTimeMillis() - passTimerStartMs[0]);
+                }
+                outMbPerMin = ok && totalDurationMs > 0 ? computeVideoMbPerMin(tempMp4.length(), totalDurationMs, 0L) : 0.0;
+                bloated = ok && ((originalSize > 0 && tempMp4.length() >= originalSize) || (totalDurationMs > 0 && outMbPerMin >= VID_MINIHOG_MB_PER_MIN));
+                if (bloated) {
+                    lastBadBytes = tempMp4.length();
+                    lastBadMbPerMin = outMbPerMin;
+                }
+            }
+        }
+
         // Pass 2: audio compatibility retry if copy failed
         if ((!ok) && !forceAacForBudget && AUDIO_COPY.equals(preset.audioMode)) {
             tempMp4.delete();
@@ -9185,14 +9220,15 @@ public class MainActivity extends Activity {
             passTimerStartMs[0] = System.currentTimeMillis();
             long swBitrate = Math.max(MIN_VIDEO_BITRATE_BPS, Math.min(targetBitrate, 1_500_000L));
             String swRateArgs = "-b:v " + (swBitrate / 1000L) + "k -maxrate " + ((swBitrate * 11L / 10L) / 1000L) + "k -bufsize " + ((swBitrate * 2L) / 1000L) + "k";
-            String swScale = (effectiveMaxRes > 0 && effectiveMaxRes <= 1280) ? scaleArg : buildScaleFilter(1280, srcW, srcH);
+            int swMaxRes = (effectiveMaxRes > 0 && effectiveMaxRes <= 1280) ? effectiveMaxRes : 1280;
+            String swScale = buildSafeEvenScaleFilter(swMaxRes, srcW, srcH);
             if (reporter != null) {
                 reporter.onUpdate(0.02, "Trying backup software encoder (720p, " + (swBitrate / 1000L) + "k)...", false);
             }
             String pIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
             if (pIn != null) {
                 basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pIn + swScale;
-                session = executeTrackedFfmpeg(basePrefix + (preserveMeta ? simpleMetaArg : minTagArg) + " -c:v " + CODEC_MPEG4_FALLBACK + " -pix_fmt yuv420p " + swRateArgs + " -qmin 2 -qmax 31 -c:a aac -b:a 128k " + outQuoted, tempMp4);
+                session = executeTrackedFfmpeg(basePrefix + (preserveMeta ? simpleMetaArg : minTagArg) + " -c:v " + CODEC_MPEG4_FALLBACK + " " + swRateArgs + " -qmin 2 -qmax 31 -c:a aac -b:a 128k " + outQuoted, tempMp4);
                 if (isPaused || isStopRequested) {
                     tempMp4.delete();
                     FFmpegKitConfig.enableStatisticsCallback(null);
@@ -9219,7 +9255,8 @@ public class MainActivity extends Activity {
             String pIn = buildVideoInputQuoted(inputFile, appCtx, safSourceUri);
             if (pIn != null) {
                 passTimerStartMs[0] = System.currentTimeMillis();
-                basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pIn + scaleArg;
+                String lastScale = buildSafeEvenScaleFilter(effectiveMaxRes, srcW, srcH);
+                basePrefix = "-y -hide_banner -loglevel error -fflags +genpts -i " + pIn + lastScale;
                 session = executeTrackedFfmpeg(basePrefix + minTagArg + " -c:v " + primaryCodec + " " + rateControlArgs + " -c:a aac -b:a 128k " + outQuoted, tempMp4);
                 if (isPaused || isStopRequested) {
                     tempMp4.delete();
