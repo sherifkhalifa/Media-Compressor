@@ -1007,8 +1007,8 @@ exit /b 0
 :ScanFolder
 set "CUR_BASE_OUT=%SCAN_DIR%\compressed-bat"
 setlocal enabledelayedexpansion
-echo(!SCAN_DIR!\| find /i "\compressed-bat\" >nul
-if not errorlevel 1 (
+set "SCAN_CHK=!SCAN_DIR!\"
+if /I not "!SCAN_CHK:\compressed-bat\=!"=="!SCAN_CHK!" (
     endlocal
     exit /b 0
 )
@@ -1035,8 +1035,7 @@ for %%X in (.jpg .jpeg .png .bmp .webp .heic .heif .tif .tiff) do (
 )
 if "%isVideo%"=="0" if "%isImage%"=="0" exit /b 0
 setlocal enabledelayedexpansion
-echo(!Q_DIR!| find /i "\compressed-bat\" >nul
-if not errorlevel 1 (
+if /I not "!Q_DIR:\compressed-bat\=!"=="!Q_DIR!" (
     endlocal
     set /a PRE_EXCLUDED_COUNT+=1
     exit /b 0
